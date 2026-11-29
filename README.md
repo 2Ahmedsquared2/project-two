@@ -16,6 +16,7 @@ against; this repository starts there.
 | `hl-order`     | Testnet-only signer and order client: limit order (Alo/Gtc/Ioc), cancel by oid, `scheduleCancel`. Byte-identical to the Python SDK by golden vectors; no transport, nothing sent. Mainnet is not constructible. [docs/ORDER_CLIENT.md](docs/ORDER_CLIENT.md). |
 | `hl-replay`    | End-to-end replay harness: node line seen -> parsed -> book -> decision -> signed -> bytes handed to a loopback socket, timed into HDR histograms (p50 to p99.99, max, count) per runtime arm (busy-poll, tokio, compio, file tailing). Loopback only; stages labelled real / stub / prototype. [docs/REPLAY_HARNESS.md](docs/REPLAY_HARNESS.md). |
 | `book-check`   | Replays a dataset through one candidate book per asset and reports the first divergence: block, coin, side, price level and the field that differs (size, order count, queue position). Exits non-zero on divergence. `--replay` replays raw signed actions per [docs/ACTION_ORDERING.md](docs/ACTION_ORDERING.md) (the spec of record). |
+| `hl-feed`      | Fast market-data reader over the node's output files: follows `node_raw_book_diffs` and `node_fills`, keeps an L2 book per coin and reports best bid/offer changes and trades to an in-process sink or as JSON lines. Reads only, no block re-execution. Measurements and limits: [docs/NODE_FEED.md](docs/NODE_FEED.md). |
 | `hl-node-convert` | Converts `hl-node` output (raw book diffs, order statuses, `l4Snapshots` seed and check books) into a v2 dataset of per-order ops that `book-check` verifies. Schemas, sources and open questions: [docs/dataset-format.md](docs/dataset-format.md#converting-hl-node-output-hl-node-convert). |
 
 `golden/` holds hand-built datasets (L4 and L2) with known expected books and
@@ -67,3 +68,4 @@ Dual-licensed under MIT or Apache-2.0, at your option. See
 - HFT path (node output to strategy ring to order, tick-to-order measurement): [docs/HFT_PATH.md](docs/HFT_PATH.md).
 - NautilusTrader feed interface: [docs/NAUTILUS_FEED.md](docs/NAUTILUS_FEED.md).
 - Testnet order path, step 1 (offline signer, nothing sent): [docs/ORDER_CLIENT.md](docs/ORDER_CLIENT.md), crate `hl-order`.
+- Node market-data reader (book and trades from the node's files) and public API latency: [docs/NODE_FEED.md](docs/NODE_FEED.md), crate `hl-feed`.
