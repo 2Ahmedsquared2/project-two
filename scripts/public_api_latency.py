@@ -59,7 +59,10 @@ def frame_time_ms(msg):
     if channel in ("l2Book", "bbo") and isinstance(data, dict):
         return channel, data.get("coin"), data.get("time")
     if channel == "trades" and isinstance(data, list) and data:
-        return channel, data[0].get("coin"), max(t["time"] for t in data)
+        times = [t["time"] for t in data if isinstance(t, dict) and "time" in t]
+        if not times:
+            return None
+        return channel, data[0].get("coin"), max(times)
     return None
 
 

@@ -38,8 +38,6 @@ pub use parse::{
     naive_utc_ns, parse_line, DiffEvent, Fill, FillEvent, Header, ParseError, RawDiff, Side,
 };
 
-use hl_latency::{scan_node_header, CompleteLine};
-
 /// One trade, from the fill of the side that crossed the spread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Trade<'a> {
@@ -103,10 +101,6 @@ pub struct Engine {
     stats: EngineStats,
 }
 
-fn block_number(line: &[u8]) -> Option<u64> {
-    scan_node_header(CompleteLine::assume_newline_seen(line)).map(|(_, height)| height)
-}
-
 impl Engine {
     /// An engine over `books` (which carries the coin filter).
     #[must_use]
@@ -150,18 +144,19 @@ impl Engine {
     }
 
     /// Reports the trades of one complete `node_fills` line.
+    ///
+    /// Trades are held until the whole line has parsed, so that a torn line
+    /// (one that still ends in `}`) cannot lend its trades a block number:
+    /// they are reported, like a torn diff line's events, without one.
     pub fn on_fill_line<'a, S: FeedSink + ?Sized>(
         &mut self,
         line: &'a [u8],
         recv_ns: u64,
         sink: &mut S,
     ) -> Result<Header<'a>, ParseError> {
-        let info = LineInfo {
-            block_number: block_number(line),
-            recv_ns,
-        };
         let (books, stats) = (&self.books, &mut self.stats);
-        let parsed = parse_line(line, |FillEvent(_user, fill): FillEvent<'_>| {
+        let mut trades = Vec::new();
+        let parsed = parse_line(line, |FillEvent(_user, fill): FillEvent<'a>| {
             stats.fills += 1;
             if !fill.crossed || !books.follows(&fill.coin) {
                 return;
@@ -171,18 +166,23 @@ impl Engine {
                 return;
             };
             stats.trades += 1;
-            sink.trade(
-                &Trade {
-                    coin: &fill.coin,
-                    side: fill.side,
-                    px,
-                    sz,
-                    time_ms: fill.time,
-                    tid: fill.tid,
-                },
-                info,
-            );
+            trades.push((fill.coin, fill.side, px, sz, fill.time, fill.tid));
         });
+        let info = LineInfo {
+            block_number: parsed.as_ref().ok().map(|h| h.block_number),
+            recv_ns,
+        };
+        for (coin, side, px, sz, time_ms, tid) in &trades {
+            let trade = Trade {
+                coin,
+                side: *side,
+                px: *px,
+                sz: *sz,
+                time_ms: *time_ms,
+                tid: *tid,
+            };
+            sink.trade(&trade, info);
+        }
         match parsed {
             Ok(_) => self.stats.fill_lines += 1,
             Err(_) => self.stats.bad_lines += 1,

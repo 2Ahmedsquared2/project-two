@@ -80,7 +80,25 @@ the disk had to be attached to a second instance to delete files.
 - `host/prune-node-data.sh` from cron every 5 minutes (`host/p2-prune.cron`,
   installed on the Tokyo box on 30 Nov as `/etc/cron.d/p2-prune`): deletes
   `replica_cmds` and `periodic_abci_states` older than an hour, and the
-  oldest hourly output only while free space is under 250 GB.
+  oldest hourly output only while free space is under 250 GB. Under that
+  pressure `replica_cmds` and `periodic_abci_states` are in the oldest-first
+  list too, so they go at 20 minutes (`--hot-min`), not 60. A file younger
+  than `--hot-min` is never deleted.
+- The job runs as user `hl`, not root: `hl` writes the data dir, and a root
+  job reading names `hl` controls let `hl` make root delete files (review of
+  PR #90). The script takes NUL-delimited file lists, never follows symlinks,
+  and re-checks each path before deleting it (regular file, no symlink in the
+  path, under a pruned folder, no `hyperliquid_data` component, still old
+  enough); anything else is skipped and shows as `skipped=` in the log line.
+  One-time install on the box, as root, from a checkout of the repo (the
+  script stays root-owned and not writable by `hl`; the log is owned by `hl`;
+  the lock is `/home/hl/.p2-prune.lock`):
+
+  ```bash
+  install -o root -g root -m 0755 host/prune-node-data.sh /usr/local/sbin/p2-prune-node-data.sh
+  touch /var/log/p2-prune.log && chown hl:hl /var/log/p2-prune.log && chmod 0644 /var/log/p2-prune.log
+  install -o root -g root -m 0644 host/p2-prune.cron /etc/cron.d/p2-prune
+  ```
 - The node's own latest state is `~/hl/hyperliquid_data/abci_state.rmp`; it
   is not touched.
 - After a stop of days the node does not replay: it finds its state "too

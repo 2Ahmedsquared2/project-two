@@ -1,4 +1,13 @@
 # /etc/cron.d/p2-prune on the node box: keep hl-node's output from filling the
-# disk. The script is host/prune-node-data.sh installed as
-# /usr/local/sbin/p2-prune-node-data.sh. flock stops two runs overlapping.
-*/5 * * * * root flock -n /run/p2-prune.lock /usr/local/sbin/p2-prune-node-data.sh >> /var/log/p2-prune.log 2>&1
+# disk. Runs as user hl (the node and its data dir belong to hl), never root:
+# the data dir is written by hl, so a root job parsing its names is a way for
+# hl to make root delete files. The script is host/prune-node-data.sh. flock
+# stops two runs overlapping; the lock and the log must be writable by hl.
+#
+# One-time install, as root, from a checkout of this repo:
+#   install -o root -g root -m 0755 host/prune-node-data.sh /usr/local/sbin/p2-prune-node-data.sh
+#   touch /var/log/p2-prune.log && chown hl:hl /var/log/p2-prune.log && chmod 0644 /var/log/p2-prune.log
+#   install -o root -g root -m 0644 host/p2-prune.cron /etc/cron.d/p2-prune
+# The script stays root-owned and not writable by hl (cron runs whatever is at
+# that path); the lock is /home/hl/.p2-prune.lock, created by flock on first run.
+*/5 * * * * hl flock -n /home/hl/.p2-prune.lock /usr/local/sbin/p2-prune-node-data.sh >> /var/log/p2-prune.log 2>&1

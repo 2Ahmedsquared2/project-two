@@ -199,6 +199,45 @@ fn a_torn_line_is_counted_and_what_came_before_the_tear_is_reported() {
     assert_eq!(seen.bbo[0].2, None);
 }
 
+/// A fill line torn right after an event's closing brace still ends in `}`, so
+/// a scan of its raw header would accept it. Its trades are reported (like a
+/// torn diff line's) but must not carry a block number.
+#[test]
+fn a_torn_fill_line_is_counted_and_its_trades_carry_no_block() {
+    #[derive(Default)]
+    struct Blocks(Vec<Option<u64>>);
+    impl FeedSink for Blocks {
+        fn bbo(&mut self, _: &str, _: &Bbo, _: LineInfo) {}
+        fn trade(&mut self, _: &Trade<'_>, line: LineInfo) {
+            self.0.push(line.block_number);
+        }
+    }
+    let fill = |tid: u64, crossed: bool| {
+        format!(
+            r#"["0xbb",{{"coin":"BTC","px":"100010.0","sz":"0.1","side":"B","time":1795089600100,"crossed":{crossed},"tid":{tid},"oid":40}}]"#
+        )
+    };
+    let whole = format!(
+        r#"{{"local_time":"2026-11-19T12:00:00.140","block_time":"2026-11-19T12:00:00.100","block_number":1002,"events":[{},{}]}}"#,
+        fill(77, true),
+        fill(78, false)
+    );
+    // Whole: the trade carries its block.
+    let mut engine = Engine::new(Books::all_coins());
+    let mut seen = Blocks::default();
+    engine.on_fill_line(whole.as_bytes(), 0, &mut seen).unwrap();
+    assert_eq!(seen.0, vec![Some(1002)]);
+    // Torn after the second event's closing brace: ends in `}`, is not valid.
+    let torn = &whole.as_bytes()[..whole.len() - 3];
+    assert_eq!(torn.last(), Some(&b'}'));
+    let mut engine = Engine::new(Books::all_coins());
+    let mut seen = Blocks::default();
+    assert!(engine.on_fill_line(torn, 0, &mut seen).is_err());
+    assert_eq!(engine.stats().bad_lines, 1);
+    assert_eq!(engine.stats().fill_lines, 0);
+    assert_eq!(seen.0, vec![None], "a torn line has no trusted block");
+}
+
 /// The repo's synthetic node fixture: every line parses, and the BTC book
 /// equals a slow replay of the same events done with `serde_json::Value`.
 #[test]
