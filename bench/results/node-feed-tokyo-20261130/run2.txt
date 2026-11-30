@@ -1,0 +1,86 @@
+OUT=/var/p2/feed/run-20261130T025832Z
+   8504 /var/p2/feed/run-20261130T025832Z/node.jsonl
+  19684 /var/p2/feed/run-20261130T025832Z/ws.jsonl
+  28188 total
+== feed-report.json
+{"detect":"busy-poll","ready":true}
+{"abandoned_lines":0,"bad_fills":0,"bad_lines":0,"bbo_updates":17617,"book":{"applied":845181,"bad_events":0,"duplicate_news":0,"filtered":7494372,"known_orders":7063,"learned_updates":535,"underflows":0,"unknown_removes":8870},"diff_events":8348423,"diff_lines":8504,"diff_reads":43521,"fill_lines":8502,"fills":79540,"node_lag_ns":{"dropped":0,"max":2683531213,"min":127140571,"n":8504,"p50":175610953,"p90":201064767,"p99":466145666,"p999":2379412617},"oversized_lines":0,"proc_ns":{"dropped":0,"max":2963384,"min":615,"n":8504,"p50":225955,"p90":581851,"p99":1302450,"p999":2126478},"read_lag_ns":{"dropped":0,"max":273454121,"min":62335,"n":8504,"p50":450381,"p90":64802656,"p99":106642865,"p999":146135864},"rotations":1,"stop_signal":null,"total_lag_ns":{"dropped":0,"max":2683961313,"min":132860379,"n":8504,"p50":178929074,"p90":245390228,"p99":468264766,"p999":2439801776},"trades":4452}
+
+== capture-report.json
+
+== ws-report.json
+{"host": "api.hyperliquid.xyz", "coins": ["BTC", "ETH", "SOL", "HYPE"], "duration_s": 600.0, "ws": {"frames": 19723, "snapshots_dropped": 8, "lag_ms": {"l2Book": {"n": 196, "min": 223.2, "p50": 252.7, "p90": 338.0, "p99": 406.3, "max": 406.3}, "trades": {"n": 1899, "min": 155.0, "p50": 225.7, "p90": 289.4, "p99": 460.9, "max": 1061.9}, "bbo": {"n": 17589, "min": 151.8, "p50": 213.2, "p90": 276.9, "p99": 446.9, "max": 1078.1}}}, "rest": {"calls": 30, "round_trip_ms": {"n": 30, "min": 9.4, "p50": 12.0, "p90": 39.1, "p99": 76.8, "max": 76.8}, "book_age_ms": {"n": 30, "min": 205.6, "p50": 479.4, "p90": 689.0, "p99": 774.3, "max": 774.3}}}
+
+== lead.json
+{
+  "matched": 6822,
+  "node_only": 1682,
+  "ws_only": 2,
+  "key_collisions": 0,
+  "ambiguous": 0,
+  "node_first": 6616,
+  "min_ns": -2493876839,
+  "p50_ns": 27325578,
+  "p90_ns": 75972096,
+  "p99_ns": 241630615,
+  "p999_ns": 342032547,
+  "max_ns": 471046303,
+  "per_hour": [
+    {
+      "hour_start_ms": 1796004000000,
+      "matched": 954,
+      "p50_ns": 25151341,
+      "p99_ns": 216074717,
+      "max_ns": 282957739
+    },
+    {
+      "hour_start_ms": 1796007600000,
+      "matched": 5868,
+      "p50_ns": 27535591,
+      "p99_ns": 246611587,
+      "max_ns": 471046303
+    }
+  ],
+  "strict_pass_applied": false,
+  "strict_dropped_observations": 0,
+  "strict_dropped_blocks": 0,
+  "strict_dropped_ws_arrivals": 0,
+  "strict_failures_listed": 0,
+  "strict_failures_unmatched": 0,
+  "strict_failures_omitted": 0,
+  "strict_drop_incomplete": false,
+  "strict_drop_by_line": false,
+  "strict_shifted_first_arrival": 0,
+  "strict_fallback_failures_listed": 0,
+  "strict_fallback_failures_unmatched": 0,
+  "strict_dropped_fallback_lines": 0,
+  "strict_fallback_lines_unchecked": false
+}
+
+== capture.err
+{"detect":{"requested":"busy-poll","live":"poll","fallback":"busy-poll needs a second CPU for the writer thread and only 1 CPU is available"}}
+{"ready":true}
+{"rotation":{"late_lines":5,"first_block_number":1239846315,"last_block_number":1239846319}}
+{"reader_stopped":true}
+{"lines":8504,"written":8504,"ring_dropped":0,"bad_lines":0,"oversized_lines":0,"scan_fallbacks":0,"height_breaks":0,"height_repeats":0,"height_gaps":0,"height_backwards":0,"rotations":1,"post_rotation_lines":5,"rescans":601,"reads":23990,"stop_signal":null}
+
+== ws.err
+
+== lead.err
+
+== chrony-before.txt
+Reference ID    : A9FEA97B (169.254.169.123)
+System time     : 0.000000261 seconds fast of NTP time
+RMS offset      : 0.000001551 seconds
+
+== chrony-after.txt
+System time     : 0.000001593 seconds fast of NTP time
+RMS offset      : 0.000002501 seconds
+
+== load-before.txt
+ 02:58:32 up  1:01,  0 user,  load average: 5.49, 3.21, 2.60
+
+== load-after.txt
+ 03:08:39 up  1:11,  0 user,  load average: 2.32, 2.61, 2.56
+
+

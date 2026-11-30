@@ -1,0 +1,4 @@
+# /etc/cron.d/p2-prune on the node box: keep hl-node's output from filling the
+# disk. The script is host/prune-node-data.sh installed as
+# /usr/local/sbin/p2-prune-node-data.sh. flock stops two runs overlapping.
+*/5 * * * * root flock -n /run/p2-prune.lock /usr/local/sbin/p2-prune-node-data.sh >> /var/log/p2-prune.log 2>&1

@@ -67,6 +67,31 @@ and the validators also sets it).
 - Live once logs show `applied block X`. Crash logs:
   `~/hl/data/visor_child_stderr/{date}/{node_binary_index}`.
 
+## Disk (measured on the Tokyo box, 26 and 30 Nov 2026)
+
+With our flags the node writes about 87 GB an hour and deletes nothing:
+`node_order_statuses_by_block` and `replica_cmds` about 34 GB/h each,
+`periodic_abci_states` about 11 GB/h (a 2 GB state file every 10,000 blocks),
+`node_raw_book_diffs_by_block` about 9 GB/h. On 26 Nov it filled the 1 TB
+root disk in under 12 running hours; after that the box booted but could not
+run a remote command (cloud-init and the SSM agent both need to write), and
+the disk had to be attached to a second instance to delete files.
+
+- `host/prune-node-data.sh` from cron every 5 minutes (`host/p2-prune.cron`,
+  installed on the Tokyo box on 30 Nov as `/etc/cron.d/p2-prune`): deletes
+  `replica_cmds` and `periodic_abci_states` older than an hour, and the
+  oldest hourly output only while free space is under 250 GB.
+- The node's own latest state is `~/hl/hyperliquid_data/abci_state.rmp`; it
+  is not touched.
+- After a stop of days the node does not replay: it finds its state "too
+  far behind", takes a snapshot (1.4 GB) from a peer and applies blocks from
+  there. On 30 Nov that took 28 minutes from boot to live, about 13 of them
+  trying peers that timed out. A restart with state a few minutes old was live in
+  2.5 minutes.
+- A reader that needs only book and trades does not need
+  `--write-order-statuses` or `--replica-cmds-style actions-and-responses`;
+  dropping them would remove about 68 of the 87 GB/h. Not tried.
+
 ## First-hour acceptance (INFERENCE: our checklist)
 
 1. `applied block` lines advance; height within a few blocks of the public API.
