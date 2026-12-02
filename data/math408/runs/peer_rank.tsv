@@ -1,0 +1,2 @@
+run	arm	peer	n_matched	lead_p50_ms	lead_p90_ms	lead_p99_ms	node_first_pct	feed_age_p50_ms	feed_age_p90_ms	secs_restart_to_live	gossip_ips	note
+run19_C	C	172.111.180.250	3093	-20.5	43.4	219.6	33.7	224.8	250.0	331	172.111.180.250,206.223.226.137,	gv=pin2 served_top=172.111.180.250

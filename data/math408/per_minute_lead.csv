@@ -1,0 +1,347 @@
+run,minute,coins,n,p10,p50,p90,btc_method
+run01_C,0,all,436,-1810.08,-40.63,39.61,
+run01_C,1,all,409,-504.80,-37.88,27.33,
+run01_C,2,all,417,-51.53,-34.03,22.06,
+run01_C,3,all,427,-49.18,-32.59,16.96,
+run01_C,4,all,400,-46.43,-32.42,25.03,
+run01_C,5,all,381,-45.31,-32.66,25.16,
+run01_C,6,all,389,-51.97,-32.31,21.53,
+run01_C,7,all,350,-1023.46,-45.97,6.57,
+run01_C,8,all,361,-45.93,-31.69,25.21,
+run01_C,9,all,377,-46.30,-33.87,16.13,
+run01_C,0,BTC,123,-2140.77,-43.24,45.16,APPROX: block lead joined on height (coins file has no lead)
+run01_C,1,BTC,91,-487.69,-36.90,59.12,APPROX: block lead joined on height (coins file has no lead)
+run01_C,2,BTC,83,-170.31,-22.70,15.81,APPROX: block lead joined on height (coins file has no lead)
+run01_C,3,BTC,96,-44.98,-22.27,27.31,APPROX: block lead joined on height (coins file has no lead)
+run01_C,4,BTC,68,-44.92,-30.65,29.52,APPROX: block lead joined on height (coins file has no lead)
+run01_C,5,BTC,81,-44.14,-25.45,22.40,APPROX: block lead joined on height (coins file has no lead)
+run01_C,6,BTC,63,-46.98,-2.13,69.93,APPROX: block lead joined on height (coins file has no lead)
+run01_C,7,BTC,77,-975.66,-44.65,18.14,APPROX: block lead joined on height (coins file has no lead)
+run01_C,8,BTC,91,-44.66,-27.69,41.24,APPROX: block lead joined on height (coins file has no lead)
+run01_C,9,BTC,97,-44.45,-26.74,12.25,APPROX: block lead joined on height (coins file has no lead)
+run03_B,0,all,455,-496.39,-193.80,-16.02,
+run03_B,1,all,467,-491.29,-203.10,-52.59,
+run03_B,2,all,467,-510.32,-210.65,-52.05,
+run03_B,3,all,497,-443.69,-188.24,-26.69,
+run03_B,0,BTC,72,-441.13,-161.73,12.49,APPROX: block lead joined on height (coins file has no lead)
+run03_B,1,BTC,80,-412.26,-195.98,-51.96,APPROX: block lead joined on height (coins file has no lead)
+run03_B,2,BTC,48,-476.44,-173.85,-25.93,APPROX: block lead joined on height (coins file has no lead)
+run03_B,3,BTC,61,-560.01,-202.30,-45.75,APPROX: block lead joined on height (coins file has no lead)
+run06_C,0,all,394,-45.83,-29.40,37.44,
+run06_C,1,all,394,-53.03,-32.51,30.86,
+run06_C,2,all,398,-46.92,-31.87,28.19,
+run06_C,3,all,402,-55.69,-32.24,27.82,
+run06_C,4,all,408,-49.25,-30.62,38.72,
+run06_C,5,all,378,-48.92,-33.00,27.09,
+run06_C,6,all,461,-125.26,-35.16,31.47,
+run06_C,7,all,429,-47.88,-32.02,29.95,
+run06_C,8,all,388,-49.56,-35.15,29.55,
+run06_C,9,all,414,-47.80,-30.95,25.88,
+run06_C,0,BTC,59,-45.68,-13.69,30.74,APPROX: block lead joined on height (coins file has no lead)
+run06_C,1,BTC,49,-145.09,-24.24,18.05,APPROX: block lead joined on height (coins file has no lead)
+run06_C,2,BTC,53,-46.17,-9.79,16.30,APPROX: block lead joined on height (coins file has no lead)
+run06_C,3,BTC,59,-57.97,-17.27,68.10,APPROX: block lead joined on height (coins file has no lead)
+run06_C,4,BTC,72,-45.00,-21.71,31.23,APPROX: block lead joined on height (coins file has no lead)
+run06_C,5,BTC,68,-44.77,-13.01,39.99,APPROX: block lead joined on height (coins file has no lead)
+run06_C,6,BTC,125,-184.15,-32.43,36.28,APPROX: block lead joined on height (coins file has no lead)
+run06_C,7,BTC,65,-44.51,-24.11,52.82,APPROX: block lead joined on height (coins file has no lead)
+run06_C,8,BTC,59,-44.39,-13.20,38.25,APPROX: block lead joined on height (coins file has no lead)
+run06_C,9,BTC,76,-44.16,-20.56,36.62,APPROX: block lead joined on height (coins file has no lead)
+run07_B,0,all,467,-378.08,-178.62,-39.37,
+run07_B,1,all,502,-415.63,-181.88,-42.09,
+run07_B,2,all,441,-1596.27,-266.06,-68.64,
+run07_B,3,all,401,-597.67,-246.79,-90.62,
+run07_B,4,all,399,-497.96,-214.34,-37.73,
+run07_B,5,all,423,-472.96,-217.73,-71.30,
+run07_B,6,all,472,-425.68,-197.54,-67.27,
+run07_B,7,all,511,-337.95,-157.77,-33.84,
+run07_B,8,all,444,-452.98,-186.25,-39.99,
+run07_B,9,all,448,-454.84,-230.24,-43.75,
+run07_B,10,all,1,-43.85,-43.85,-43.85,
+run07_B,0,BTC,200,-384.80,-182.76,-42.17,APPROX: block lead joined on height (coins file has no lead)
+run07_B,1,BTC,156,-410.31,-180.93,-39.77,APPROX: block lead joined on height (coins file has no lead)
+run07_B,2,BTC,119,-1439.82,-299.32,-70.71,APPROX: block lead joined on height (coins file has no lead)
+run07_B,3,BTC,93,-587.12,-242.40,-57.08,APPROX: block lead joined on height (coins file has no lead)
+run07_B,4,BTC,78,-461.62,-232.61,-54.01,APPROX: block lead joined on height (coins file has no lead)
+run07_B,5,BTC,77,-468.76,-232.40,-57.83,APPROX: block lead joined on height (coins file has no lead)
+run07_B,6,BTC,89,-452.25,-211.89,-26.86,APPROX: block lead joined on height (coins file has no lead)
+run07_B,7,BTC,116,-360.09,-118.16,-16.32,APPROX: block lead joined on height (coins file has no lead)
+run07_B,8,BTC,94,-452.14,-171.05,16.36,APPROX: block lead joined on height (coins file has no lead)
+run07_B,9,BTC,88,-410.74,-203.44,-37.85,APPROX: block lead joined on height (coins file has no lead)
+run08_C,0,all,399,-124.94,-32.36,30.34,
+run08_C,1,all,447,-245.88,-35.74,26.34,
+run08_C,2,all,390,-72.20,-32.04,29.09,
+run08_C,3,all,368,-96.73,-31.27,39.89,
+run08_C,4,all,408,-149.62,-31.58,33.27,
+run08_C,5,all,442,-545.79,-33.66,23.98,
+run08_C,6,all,491,-172.74,-36.16,27.13,
+run08_C,7,all,437,-107.43,-32.79,30.15,
+run08_C,8,all,408,-53.47,-30.91,31.23,
+run08_C,9,all,422,-59.93,-30.06,36.31,
+run08_C,0,BTC,74,-89.53,-22.57,33.25,APPROX: block lead joined on height (coins file has no lead)
+run08_C,1,BTC,63,-272.64,-33.01,48.19,APPROX: block lead joined on height (coins file has no lead)
+run08_C,2,BTC,69,-75.42,-20.89,58.67,APPROX: block lead joined on height (coins file has no lead)
+run08_C,3,BTC,61,-67.73,-20.12,41.64,APPROX: block lead joined on height (coins file has no lead)
+run08_C,4,BTC,79,-259.83,-28.01,51.07,APPROX: block lead joined on height (coins file has no lead)
+run08_C,5,BTC,92,-1067.49,-29.86,30.41,APPROX: block lead joined on height (coins file has no lead)
+run08_C,6,BTC,89,-177.52,-37.31,48.39,APPROX: block lead joined on height (coins file has no lead)
+run08_C,7,BTC,93,-63.12,-20.17,39.64,APPROX: block lead joined on height (coins file has no lead)
+run08_C,8,BTC,68,-71.77,-29.69,32.11,APPROX: block lead joined on height (coins file has no lead)
+run08_C,9,BTC,76,-102.82,-18.41,28.78,APPROX: block lead joined on height (coins file has no lead)
+run09_B,0,all,326,-491.35,-215.35,-76.11,
+run09_B,1,all,354,-436.63,-209.28,-59.62,
+run09_B,2,all,372,-520.35,-218.91,-70.33,
+run09_B,3,all,369,-500.98,-208.13,-71.65,
+run09_B,4,all,351,-465.84,-195.32,-32.80,
+run09_B,5,all,332,-382.30,-176.90,-58.84,
+run09_B,6,all,323,-390.64,-179.99,-32.34,
+run09_B,7,all,347,-400.87,-170.08,-59.18,
+run09_B,8,all,356,-448.95,-220.53,-72.75,
+run09_B,9,all,403,-498.60,-220.35,-61.13,
+run09_B,10,all,1,-8.08,-8.08,-8.08,
+run09_B,0,BTC,49,-480.84,-255.18,-76.21,APPROX: block lead joined on height (coins file has no lead)
+run09_B,1,BTC,65,-411.89,-160.01,-29.47,APPROX: block lead joined on height (coins file has no lead)
+run09_B,2,BTC,66,-519.50,-185.33,-32.35,APPROX: block lead joined on height (coins file has no lead)
+run09_B,3,BTC,53,-454.10,-170.73,-45.55,APPROX: block lead joined on height (coins file has no lead)
+run09_B,4,BTC,77,-424.78,-170.98,-16.22,APPROX: block lead joined on height (coins file has no lead)
+run09_B,5,BTC,63,-353.68,-162.50,-39.42,APPROX: block lead joined on height (coins file has no lead)
+run09_B,6,BTC,48,-388.17,-161.70,-8.18,APPROX: block lead joined on height (coins file has no lead)
+run09_B,7,BTC,42,-354.94,-167.93,-33.13,APPROX: block lead joined on height (coins file has no lead)
+run09_B,8,BTC,67,-443.52,-167.20,-67.43,APPROX: block lead joined on height (coins file has no lead)
+run09_B,9,BTC,71,-480.74,-193.40,-40.39,APPROX: block lead joined on height (coins file has no lead)
+run09_B,10,BTC,1,-8.08,-8.08,-8.08,APPROX: block lead joined on height (coins file has no lead)
+run11_C,0,all,316,-47.03,-29.01,35.53,
+run11_C,1,all,322,-47.56,-34.63,15.14,
+run11_C,2,all,358,-63.60,-35.58,16.91,
+run11_C,3,all,375,-167.42,-36.59,17.06,
+run11_C,4,all,333,-129.11,-38.01,19.55,
+run11_C,5,all,347,-47.33,-31.76,17.38,
+run11_C,6,all,332,-48.08,-31.22,21.90,
+run11_C,7,all,350,-48.42,-34.21,16.98,
+run11_C,8,all,363,-47.65,-33.75,24.21,
+run11_C,9,all,350,-48.20,-31.09,26.06,
+run11_C,0,BTC,43,-42.77,-7.99,57.25,APPROX: block lead joined on height (coins file has no lead)
+run11_C,1,BTC,36,-48.40,-16.76,38.99,APPROX: block lead joined on height (coins file has no lead)
+run11_C,2,BTC,44,-59.68,-7.04,19.67,APPROX: block lead joined on height (coins file has no lead)
+run11_C,3,BTC,57,-55.69,-13.41,27.75,APPROX: block lead joined on height (coins file has no lead)
+run11_C,4,BTC,49,-117.78,-19.91,27.49,APPROX: block lead joined on height (coins file has no lead)
+run11_C,5,BTC,52,-41.63,-25.10,25.21,APPROX: block lead joined on height (coins file has no lead)
+run11_C,6,BTC,52,-46.87,-8.23,27.54,APPROX: block lead joined on height (coins file has no lead)
+run11_C,7,BTC,66,-44.48,-23.93,22.60,APPROX: block lead joined on height (coins file has no lead)
+run11_C,8,BTC,66,-46.63,-27.27,29.08,APPROX: block lead joined on height (coins file has no lead)
+run11_C,9,BTC,64,-47.85,-24.75,37.67,APPROX: block lead joined on height (coins file has no lead)
+run12_B,0,all,401,-504.74,-219.69,-48.21,
+run12_B,1,all,375,-476.40,-223.98,-55.42,
+run12_B,2,all,418,-397.58,-186.32,-46.93,
+run12_B,3,all,360,-452.88,-203.20,-57.93,
+run12_B,4,all,406,-490.98,-214.74,-50.20,
+run12_B,5,all,370,-591.43,-254.81,-68.04,
+run12_B,6,all,374,-527.54,-228.49,-63.76,
+run12_B,7,all,405,-430.02,-182.31,-55.70,
+run12_B,8,all,391,-449.36,-192.84,-62.29,
+run12_B,9,all,378,-676.55,-231.04,-56.59,
+run12_B,0,BTC,52,-569.85,-212.35,-67.96,coin-level lead (coins file)
+run12_B,1,BTC,59,-443.82,-191.59,12.33,coin-level lead (coins file)
+run12_B,2,BTC,73,-439.10,-191.59,-36.20,coin-level lead (coins file)
+run12_B,3,BTC,82,-374.51,-192.23,-62.48,coin-level lead (coins file)
+run12_B,4,BTC,77,-549.24,-167.98,-1.57,coin-level lead (coins file)
+run12_B,5,BTC,59,-495.41,-199.07,-17.36,coin-level lead (coins file)
+run12_B,6,BTC,42,-509.00,-212.51,-25.39,coin-level lead (coins file)
+run12_B,7,BTC,91,-440.79,-220.48,-14.07,coin-level lead (coins file)
+run12_B,8,BTC,75,-548.96,-214.12,-67.74,coin-level lead (coins file)
+run12_B,9,BTC,87,-831.70,-238.07,-69.78,coin-level lead (coins file)
+run13_C,0,all,362,-110.31,-27.09,29.08,
+run13_C,1,all,365,-45.91,-26.86,31.37,
+run13_C,2,all,339,-42.27,-24.98,46.99,
+run13_C,3,all,369,-106.84,-30.86,23.50,
+run13_C,4,all,391,-49.41,-27.94,27.14,
+run13_C,5,all,383,-38.99,-22.59,30.14,
+run13_C,6,all,374,-42.60,-25.91,28.73,
+run13_C,7,all,347,-40.70,-26.16,22.73,
+run13_C,8,all,369,-44.12,-25.95,22.07,
+run13_C,9,all,417,-48.05,-26.28,40.09,
+run13_C,0,BTC,75,-337.64,-17.60,29.00,coin-level lead (coins file)
+run13_C,1,BTC,76,-51.03,-27.22,31.28,coin-level lead (coins file)
+run13_C,2,BTC,66,-40.79,-25.02,59.80,coin-level lead (coins file)
+run13_C,3,BTC,71,-137.63,-30.81,23.28,coin-level lead (coins file)
+run13_C,4,BTC,75,-47.07,-22.05,32.16,coin-level lead (coins file)
+run13_C,5,BTC,58,-40.52,-18.72,37.03,coin-level lead (coins file)
+run13_C,6,BTC,59,-40.80,0.35,62.86,coin-level lead (coins file)
+run13_C,7,BTC,59,-40.51,-3.27,29.03,coin-level lead (coins file)
+run13_C,8,BTC,92,-44.18,-25.15,19.11,coin-level lead (coins file)
+run13_C,9,BTC,87,-58.14,-22.55,35.44,coin-level lead (coins file)
+run14_B,0,all,352,-487.51,-194.66,-11.57,
+run14_B,1,all,354,-5512.18,-378.08,-86.22,
+run14_B,2,all,391,-471.26,-178.70,-26.77,
+run14_B,3,all,443,-403.02,-158.81,-19.32,
+run14_B,4,all,438,-405.49,-171.90,-11.71,
+run14_B,5,all,485,-364.28,-167.88,-21.43,
+run14_B,6,all,536,-416.87,-154.06,5.80,
+run14_B,7,all,530,-409.91,-177.08,-16.80,
+run14_B,8,all,480,-409.16,-173.09,-25.68,
+run14_B,9,all,495,-1054.26,-258.02,-44.32,
+run14_B,0,BTC,54,-381.24,-170.93,5.87,coin-level lead (coins file)
+run14_B,1,BTC,64,-7155.16,-304.23,1.60,coin-level lead (coins file)
+run14_B,2,BTC,61,-434.84,-140.83,-5.98,coin-level lead (coins file)
+run14_B,3,BTC,70,-419.28,-169.91,-9.06,coin-level lead (coins file)
+run14_B,4,BTC,71,-394.98,-123.45,21.20,coin-level lead (coins file)
+run14_B,5,BTC,104,-354.72,-162.78,-11.91,coin-level lead (coins file)
+run14_B,6,BTC,202,-398.29,-144.66,19.80,coin-level lead (coins file)
+run14_B,7,BTC,226,-395.09,-162.76,4.66,coin-level lead (coins file)
+run14_B,8,BTC,164,-404.09,-173.93,-43.44,coin-level lead (coins file)
+run14_B,9,BTC,154,-1271.25,-277.60,-30.33,coin-level lead (coins file)
+run15_C,0,all,463,-49.42,-32.08,36.20,
+run15_C,1,all,369,-48.80,-33.19,32.19,
+run15_C,2,all,404,-53.19,-33.90,32.86,
+run15_C,3,all,390,-57.92,-36.87,28.90,
+run15_C,4,all,389,-96.05,-35.98,34.54,
+run15_C,5,all,384,-50.16,-33.21,33.38,
+run15_C,6,all,399,-50.10,-31.79,49.29,
+run15_C,7,all,440,-166.42,-38.44,23.33,
+run15_C,8,all,463,-57.72,-34.45,41.35,
+run15_C,9,all,398,-48.42,-35.20,30.58,
+run15_C,0,BTC,109,-48.89,-22.94,33.25,coin-level lead (coins file)
+run15_C,1,BTC,59,-47.89,-10.85,27.87,coin-level lead (coins file)
+run15_C,2,BTC,91,-55.43,-31.95,48.53,coin-level lead (coins file)
+run15_C,3,BTC,86,-59.67,-34.37,36.13,coin-level lead (coins file)
+run15_C,4,BTC,68,-100.17,-33.86,50.52,coin-level lead (coins file)
+run15_C,5,BTC,56,-53.18,-4.74,95.53,coin-level lead (coins file)
+run15_C,6,BTC,96,-48.24,-22.15,73.72,coin-level lead (coins file)
+run15_C,7,BTC,91,-244.16,-35.50,35.14,coin-level lead (coins file)
+run15_C,8,BTC,88,-61.29,-26.74,45.32,coin-level lead (coins file)
+run15_C,9,BTC,93,-47.52,-16.77,46.93,coin-level lead (coins file)
+run16_B,0,all,348,-584.61,-219.22,-2.13,
+run16_B,1,all,368,-515.22,-201.06,-28.78,
+run16_B,2,all,400,-509.55,-202.01,-14.92,
+run16_B,3,all,372,-454.62,-154.78,-5.88,
+run16_B,4,all,372,-450.45,-164.38,-4.45,
+run16_B,5,all,416,-283.88,-99.29,38.66,
+run16_B,6,all,513,-299.46,-114.89,17.56,
+run16_B,7,all,404,-381.80,-167.43,-13.03,
+run16_B,8,all,406,-387.83,-148.72,1.40,
+run16_B,9,all,359,-373.16,-157.12,14.33,
+run16_B,0,BTC,61,-471.93,-184.90,34.28,coin-level lead (coins file)
+run16_B,1,BTC,62,-511.30,-137.04,22.83,coin-level lead (coins file)
+run16_B,2,BTC,79,-469.18,-156.82,45.13,coin-level lead (coins file)
+run16_B,3,BTC,59,-387.28,-139.74,25.77,coin-level lead (coins file)
+run16_B,4,BTC,53,-454.81,-153.77,66.86,coin-level lead (coins file)
+run16_B,5,BTC,85,-244.19,-70.57,64.82,coin-level lead (coins file)
+run16_B,6,BTC,172,-247.15,-101.20,28.38,coin-level lead (coins file)
+run16_B,7,BTC,120,-304.39,-155.89,-13.56,coin-level lead (coins file)
+run16_B,8,BTC,65,-321.03,-136.30,-7.09,coin-level lead (coins file)
+run16_B,9,BTC,85,-332.26,-136.37,8.23,coin-level lead (coins file)
+run17_C,0,all,390,-26.09,2.91,107.26,
+run17_C,1,all,410,-25.56,4.64,86.45,
+run17_C,2,all,473,-25.41,9.77,106.30,
+run17_C,3,all,443,-27.55,5.36,89.87,
+run17_C,4,all,515,-818.35,-8.61,66.40,
+run17_C,5,all,485,-27.53,4.72,83.62,
+run17_C,6,all,419,-30.00,7.21,91.91,
+run17_C,7,all,395,-28.93,8.29,90.85,
+run17_C,8,all,498,-985.87,-2.45,79.65,
+run17_C,9,all,460,-134.52,-0.84,79.48,
+run17_C,10,all,1,-21.72,-21.72,-21.72,
+run17_C,0,BTC,82,-13.03,21.26,132.20,coin-level lead (coins file)
+run17_C,1,BTC,65,-12.68,38.19,91.11,coin-level lead (coins file)
+run17_C,2,BTC,172,-14.26,14.24,137.52,coin-level lead (coins file)
+run17_C,3,BTC,103,-20.20,22.39,113.28,coin-level lead (coins file)
+run17_C,4,BTC,169,-1110.94,-8.41,79.19,coin-level lead (coins file)
+run17_C,5,BTC,146,-18.20,12.59,104.62,coin-level lead (coins file)
+run17_C,6,BTC,107,-15.58,16.96,112.18,coin-level lead (coins file)
+run17_C,7,BTC,114,-20.88,9.25,91.37,coin-level lead (coins file)
+run17_C,8,BTC,192,-1123.86,1.58,93.80,coin-level lead (coins file)
+run17_C,9,BTC,103,-212.07,14.72,151.96,coin-level lead (coins file)
+run17_C,10,BTC,1,-21.72,-21.72,-21.72,coin-level lead (coins file)
+run18_B,0,all,368,-507.88,-220.12,-24.63,
+run18_B,1,all,419,-564.01,-249.02,-62.42,
+run18_B,2,all,416,-587.21,-240.70,-66.81,
+run18_B,3,all,389,-521.19,-228.82,-27.86,
+run18_B,4,all,392,-570.70,-246.80,-54.02,
+run18_B,5,all,352,-542.35,-231.88,-56.50,
+run18_B,6,all,413,-413.40,-164.68,-9.99,
+run18_B,7,all,383,-530.68,-221.65,-61.98,
+run18_B,8,all,369,-597.28,-240.50,-71.80,
+run18_B,9,all,369,-495.79,-208.06,-57.32,
+run18_B,0,BTC,67,-454.35,-181.20,-31.23,coin-level lead (coins file)
+run18_B,1,BTC,75,-544.02,-264.01,-78.73,coin-level lead (coins file)
+run18_B,2,BTC,80,-635.25,-237.00,-61.45,coin-level lead (coins file)
+run18_B,3,BTC,82,-536.10,-266.55,-12.18,coin-level lead (coins file)
+run18_B,4,BTC,57,-480.08,-221.04,3.23,coin-level lead (coins file)
+run18_B,5,BTC,46,-489.45,-190.35,-9.82,coin-level lead (coins file)
+run18_B,6,BTC,82,-359.25,-124.95,13.35,coin-level lead (coins file)
+run18_B,7,BTC,57,-421.09,-193.23,-48.86,coin-level lead (coins file)
+run18_B,8,BTC,55,-713.96,-206.63,-35.60,coin-level lead (coins file)
+run18_B,9,BTC,79,-548.68,-206.37,-22.89,coin-level lead (coins file)
+run19_C,0,all,403,-40.90,-16.62,51.88,
+run19_C,1,all,402,-40.34,-20.02,44.44,
+run19_C,2,all,386,-38.06,-20.75,58.47,
+run19_C,3,all,409,-145.59,-21.93,38.43,
+run19_C,4,all,426,-39.81,-18.69,34.51,
+run19_C,5,all,381,-40.55,-20.41,38.90,
+run19_C,6,all,362,-43.02,-25.07,32.51,
+run19_C,7,all,324,-39.58,-20.21,50.12,
+run19_C,0,BTC,60,-30.24,5.84,56.42,coin-level lead (coins file)
+run19_C,1,BTC,70,-32.18,-9.41,62.52,coin-level lead (coins file)
+run19_C,2,BTC,91,-32.87,-7.91,58.26,coin-level lead (coins file)
+run19_C,3,BTC,94,-219.41,-7.49,50.76,coin-level lead (coins file)
+run19_C,4,BTC,81,-31.99,-11.45,61.52,coin-level lead (coins file)
+run19_C,5,BTC,74,-28.66,3.41,51.26,coin-level lead (coins file)
+run19_C,6,BTC,59,-32.30,2.81,38.19,coin-level lead (coins file)
+run19_C,7,BTC,54,-32.53,-8.47,57.71,coin-level lead (coins file)
+run20_F,0,all,360,-47.23,-30.44,29.70,
+run20_F,1,all,355,-71.04,-36.09,29.51,
+run20_F,2,all,354,-46.97,-33.44,23.47,
+run20_F,3,all,305,-49.47,-35.21,32.76,
+run20_F,4,all,347,-47.86,-33.49,39.85,
+run20_F,5,all,379,-47.33,-34.12,22.20,
+run20_F,6,all,374,-101.90,-36.10,26.83,
+run20_F,7,all,340,-47.81,-32.08,26.14,
+run20_F,0,BTC,57,-43.87,15.24,59.03,coin-level lead (coins file)
+run20_F,1,BTC,52,-498.74,-0.87,69.48,coin-level lead (coins file)
+run20_F,2,BTC,66,-46.75,-10.67,74.28,coin-level lead (coins file)
+run20_F,3,BTC,49,-45.37,0.16,52.84,coin-level lead (coins file)
+run20_F,4,BTC,47,-45.66,-2.80,37.40,coin-level lead (coins file)
+run20_F,5,BTC,60,-47.09,-10.79,59.01,coin-level lead (coins file)
+run20_F,6,BTC,47,-44.37,8.87,114.73,coin-level lead (coins file)
+run20_F,7,BTC,56,-44.54,-14.54,36.06,coin-level lead (coins file)
+run25_B,0,all,356,-501.40,-221.54,-66.93,
+run25_B,1,all,347,-589.70,-241.96,-77.54,
+run25_B,2,all,325,-618.08,-247.30,-58.38,
+run25_B,3,all,444,-708.42,-221.16,-72.00,
+run25_B,4,all,355,-575.25,-256.12,-88.55,
+run25_B,5,all,410,-542.80,-239.53,-76.88,
+run25_B,6,all,348,-675.83,-292.50,-92.12,
+run25_B,7,all,347,-666.41,-293.04,-101.84,
+run25_B,8,all,348,-727.95,-305.26,-100.28,
+run25_B,9,all,310,-735.13,-350.37,-122.55,
+run25_B,10,all,1,-372.12,-372.12,-372.12,
+run25_B,0,BTC,77,-483.67,-248.16,-104.09,coin-level lead (coins file)
+run25_B,1,BTC,79,-636.58,-237.67,-76.98,coin-level lead (coins file)
+run25_B,2,BTC,60,-473.49,-256.89,-52.59,coin-level lead (coins file)
+run25_B,3,BTC,81,-1050.85,-244.93,-37.32,coin-level lead (coins file)
+run25_B,4,BTC,59,-585.68,-244.49,-65.64,coin-level lead (coins file)
+run25_B,5,BTC,81,-513.46,-232.09,-94.36,coin-level lead (coins file)
+run25_B,6,BTC,90,-628.85,-247.49,-97.24,coin-level lead (coins file)
+run25_B,7,BTC,75,-677.07,-364.04,-111.33,coin-level lead (coins file)
+run25_B,8,BTC,48,-731.24,-322.81,-17.64,coin-level lead (coins file)
+run25_B,9,BTC,46,-965.95,-432.02,-142.99,coin-level lead (coins file)
+run26_H,0,all,346,-522.78,-229.69,-58.63,
+run26_H,1,all,304,-556.94,-263.68,-89.38,
+run26_H,2,all,356,-599.11,-263.82,-72.24,
+run26_H,3,all,351,-641.07,-279.64,-60.26,
+run26_H,4,all,327,-636.15,-284.65,-79.68,
+run26_H,5,all,329,-624.91,-309.29,-102.21,
+run26_H,6,all,361,-615.92,-271.62,-75.74,
+run26_H,7,all,377,-3529.09,-324.26,-94.55,
+run26_H,8,all,345,-537.67,-239.39,-70.47,
+run26_H,9,all,350,-587.13,-271.11,-80.50,
+run26_H,0,BTC,75,-519.30,-229.02,-65.72,coin-level lead (coins file)
+run26_H,1,BTC,60,-595.34,-319.84,-87.21,coin-level lead (coins file)
+run26_H,2,BTC,85,-572.11,-231.88,-40.93,coin-level lead (coins file)
+run26_H,3,BTC,87,-614.68,-270.41,-47.05,coin-level lead (coins file)
+run26_H,4,BTC,49,-579.40,-263.55,-33.52,coin-level lead (coins file)
+run26_H,5,BTC,53,-717.62,-386.00,-87.50,coin-level lead (coins file)
+run26_H,6,BTC,81,-551.07,-289.94,-36.25,coin-level lead (coins file)
+run26_H,7,BTC,106,-3754.53,-485.98,-88.39,coin-level lead (coins file)
+run26_H,8,BTC,75,-497.04,-255.24,-44.03,coin-level lead (coins file)
+run26_H,9,BTC,62,-642.93,-291.82,-53.68,coin-level lead (coins file)

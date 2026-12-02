@@ -1,0 +1,275 @@
+2026-12-01T23:07:20Z orchestrator start; deadline 2026-12-02T04:25:00Z
+2026-12-01T23:16:38Z helper: orch v1 stopped before any capture; starting v2 (arms A-E, 18 runs)
+2026-12-01T23:16:38Z orchestrator start; deadline 2026-12-02T04:25:00Z
+2026-12-01T23:18:33Z helper: DEFAULT-PEER FIRST SYNC DATA POINT: boot 22:59:26Z, default gossip config + batch-by-block, still not live now; abci_stream 60 s deadline timeouts so far=13. Stopping orch v2 before any capture; starting v3 (smoke + run 1 on pinned 172.111.180.250 streaming; 17 runs C5 E4 B3 D3 A2)
+2026-12-01T23:18:33Z orchestrator start; deadline 2026-12-02T04:25:00Z
+2026-12-01T23:18:33Z set_arm C gossip=pin1 restarted hl-visor
+2026-12-01T23:26:03Z smoke: node live on pin1 streaming after 450 s (0.331 0.110 1242100954 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261201/23)
+2026-12-01T23:27:15Z smoke rc=0 {"run": "smoke", "blocks": 609, "with_ws": 450, "ws_frames": 1015, "ws_trades": 1835, "node_lines": 7312, "ws_reconnects": 0} stderr=
+put smoke.csv 200
+put smoke.meta.json 200
+put smoke.notes.txt 200
+put orch.log 200
+2026-12-01T23:27:15Z SMOKE PASSED
+2026-12-01T23:27:35Z run01_C live (0.254 0.026 1242102204 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261201/23); settle 120 s
+2026-12-01T23:39:52Z run01_C done rc=0 {"run": "run01_C", "blocks": 5803, "with_ws": 3947, "ws_frames": 6651, "ws_trades": 11948, "node_lines": 60490, "ws_reconnects": 0}
+put run01_C.csv 200
+put run01_C.meta.json 200
+put run01_C.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-01T23:39:53Z set_arm E gossip=pin3 restarted hl-visor
+2026-12-01T23:47:53Z run02_E not live after 480 s on pin3 (479.828 479.615 1242112649 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261201/23)
+2026-12-01T23:47:53Z run02_E FAILED: not live on pin3 (206.223.226.137 only) after 480 s
+put run02_E.notes.txt 200
+put orch.log 200
+2026-12-01T23:47:54Z set_arm B gossip=pin1 restarted hl-visor
+2026-12-01T23:48:59Z v4 start (adopt): v3 orchestrator stopped during its wait for run03; no capture was running
+2026-12-01T23:48:59Z v4 plan: B D A C B D A C B E D A C B D A C B D A (first index 3); deadline 2026-12-02T04:25:00Z
+2026-12-01T23:48:59Z plan: 3 min/run for 20 runs is under 4; dropping last planned run (A)
+2026-12-01T23:48:59Z run03_B start: 4 min planned; 19 runs left in plan (B D A C B D A C B E D A C B D A C B D); ovh_pin=600 ovh_def=600
+2026-12-01T23:48:59Z run03_B adopting hl-visor restarted at 2026-12-01T23:47:54Z by v3
+2026-12-01T23:52:24Z run03_B live (0.357 0.131 1242123176 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261201/23); settle 120 s
+2026-12-01T23:54:03Z v4 waiting: takes over when p2-math408-v4.service reaches 'set_arm D' after run03
+2026-12-01T23:58:41Z run03_B done rc=0 {"run": "run03_B", "blocks": 3442, "with_ws": 1886, "ws_frames": 3335, "ws_trades": 8021, "node_lines": 3442, "ws_reconnects": 0}
+2026-12-01T23:58:42Z run03_B stats {"file": "run03_B.csv", "blocks": 3442, "n_with_ws": 1886, "p50": -198.495, "p90": -34.232, "p99": 197.81, "p10": -490.511, "p01": -759.295, "node_first_pct": 5.8}
+put run03_B.csv 200
+put run03_B.meta.json 200
+put run03_B.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-01T23:58:42Z run04_D start: 5 min planned; 18 runs left in plan (D A C B D A C B E D A C B D A C B D); ovh_pin=500 ovh_def=600
+2026-12-01T23:58:42Z set_arm D gossip=orig restarted hl-visor
+2026-12-01T23:58:44Z v4 start: earlier orchestrator (p2-math408-v4.service) stopped between runs; no capture was running
+2026-12-01T23:58:44Z v4 plan: D A C B D A C B E D A C B D A C B D A (first index 4); deadline 2026-12-02T04:25:00Z
+2026-12-01T23:58:44Z run04_D start: 5 min planned; 19 runs left in plan (D A C B D A C B E D A C B D A C B D A); ovh_pin=420 ovh_def=600
+2026-12-01T23:58:44Z set_arm D gossip=orig restarted hl-visor
+2026-12-02T00:10:44Z run04_D FAILED: not live on default peers after 720 s
+put run04_D.notes.txt 200
+put orch.log 200
+2026-12-02T00:10:44Z run05_A start: 5 min planned; 18 runs left in plan (A C B D A C B E D A C B D A C B D A); ovh_pin=420 ovh_def=600
+2026-12-02T00:10:44Z set_arm A gossip=orig restarted hl-visor
+2026-12-02T00:22:44Z run05_A FAILED: not live on default peers after 720 s
+put run05_A.notes.txt 200
+put orch.log 200
+2026-12-02T00:22:44Z default peers not live twice in a row: dropped remaining A/D runs, added C B C B; plan now: D A C B C B E C B C B C B C B
+2026-12-02T00:22:44Z run06_C start: 10 min planned; 13 runs left in plan (C B C B E C B C B C B C B); ovh_pin=420 ovh_def=600
+2026-12-02T00:22:45Z set_arm C gossip=pin1 restarted hl-visor
+2026-12-02T00:28:46Z run06_C live (0.198 0.000 1242153894 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/0); settle 120 s
+2026-12-02T00:41:03Z run06_C done rc=0 {"run": "run06_C", "blocks": 6172, "with_ws": 4066, "ws_frames": 7153, "ws_trades": 13810, "node_lines": 76528, "ws_reconnects": 0}
+2026-12-02T00:41:03Z run06_C stats {"file": "run06_C.csv", "blocks": 6172, "n_with_ws": 4066, "p50": -32.194, "p90": 30.054, "p99": 195.661, "p10": -50.757, "p01": -316.62, "node_first_pct": 23.1}
+put run06_C.csv 200
+put run06_C.meta.json 200
+put run06_C.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T00:41:04Z run07_B start: 10 min planned; 12 runs left in plan (B C B E C B C B C B C B); ovh_pin=456 ovh_def=600
+2026-12-02T00:41:04Z set_arm B gossip=pin1 restarted hl-visor
+2026-12-02T00:44:45Z run07_B live (0.303 0.053 1242167329 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/0); settle 120 s
+2026-12-02T00:57:02Z run07_B done rc=0 {"run": "run07_B", "blocks": 8492, "with_ws": 4509, "ws_frames": 8405, "ws_trades": 16584, "node_lines": 8492, "ws_reconnects": 0}
+2026-12-02T00:57:02Z run07_B stats {"file": "run07_B.csv", "blocks": 8492, "n_with_ws": 4509, "p50": -201.893, "p90": -45.355, "p99": 89.518, "p10": -462.243, "p01": -1866.35, "node_first_pct": 3.3}
+put run07_B.csv 200
+put run07_B.meta.json 200
+put run07_B.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T00:57:02Z run08_C start: 10 min planned; 11 runs left in plan (C B E C B C B C B C B); ovh_pin=403 ovh_def=600
+2026-12-02T00:57:02Z set_arm C gossip=pin1 restarted hl-visor
+2026-12-02T01:02:54Z run08_C live (0.293 0.063 1242182646 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/1); settle 120 s
+2026-12-02T01:15:11Z run08_C done rc=0 {"run": "run08_C", "blocks": 6456, "with_ws": 4212, "ws_frames": 7758, "ws_trades": 15914, "node_lines": 93932, "ws_reconnects": 0}
+2026-12-02T01:15:11Z run08_C stats {"file": "run08_C.csv", "blocks": 6456, "n_with_ws": 4212, "p50": -32.482, "p90": 30.791, "p99": 200.892, "p10": -137.784, "p01": -845.425, "node_first_pct": 23.6}
+put run08_C.csv 200
+put run08_C.meta.json 200
+put run08_C.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T01:15:11Z run09_B start: 10 min planned; 10 runs left in plan (B E C B C B C B C B); ovh_pin=442 ovh_def=600
+2026-12-02T01:15:11Z set_arm B gossip=pin1 restarted hl-visor
+2026-12-02T01:18:53Z run09_B live (0.310 0.076 1242196190 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/1); settle 120 s
+2026-12-02T01:31:10Z run09_B done rc=0 {"run": "run09_B", "blocks": 8423, "with_ws": 3534, "ws_frames": 5858, "ws_trades": 10076, "node_lines": 8423, "ws_reconnects": 0}
+2026-12-02T01:31:10Z run09_B stats {"file": "run09_B.csv", "blocks": 8423, "n_with_ws": 3534, "p50": -200.407, "p90": -59.223, "p99": 57.298, "p10": -454.72, "p01": -740.133, "node_first_pct": 2.9}
+put run09_B.csv 200
+put run09_B.meta.json 200
+put run09_B.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T01:31:11Z run10_E start: 10 min planned; 9 runs left in plan (E C B C B C B C B); ovh_pin=397 ovh_def=600
+2026-12-02T01:31:11Z set_arm E gossip=pin3 restarted hl-visor
+2026-12-02T01:36:11Z run10_E FAILED: not live on pin3 (206.223.226.137 only) after 300 s
+put run10_E.notes.txt 200
+put orch.log 200
+2026-12-02T01:36:12Z run11_C start: 10 min planned; 8 runs left in plan (C B C B C B C B); ovh_pin=397 ovh_def=600
+2026-12-02T01:36:12Z set_arm C gossip=pin1 restarted hl-visor
+2026-12-02T01:44:03Z run11_C live (0.263 0.034 1242217235 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/1); settle 120 s
+2026-12-02T01:56:20Z run11_C done rc=0 {"run": "run11_C", "blocks": 6071, "with_ws": 3446, "ws_frames": 5831, "ws_trades": 10178, "node_lines": 67468, "ws_reconnects": 0}
+2026-12-02T01:56:20Z run11_C stats {"file": "run11_C.csv", "blocks": 6071, "n_with_ws": 3446, "p50": -33.879, "p90": 21.526, "p99": 171.401, "p10": -50.844, "p01": -338.225, "node_first_pct": 20.2}
+put run11_C.csv 200
+put run11_C.meta.json 200
+put run11_C.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T01:56:20Z run12_B start: 10 min planned; 7 runs left in plan (B C B C B C B); ovh_pin=499 ovh_def=600
+2026-12-02T01:56:20Z set_arm B gossip=pin1 restarted hl-visor
+2026-12-02T02:00:58Z run12_B live (0.348 0.128 1242231555 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/2); settle 120 s
+2026-12-02T02:13:15Z run12_B done rc=0 {"run": "run12_B", "blocks": 8481, "with_ws": 3878, "ws_frames": 6738, "ws_trades": 12235, "node_lines": 8481, "ws_reconnects": 0}
+2026-12-02T02:13:15Z run12_B stats {"file": "run12_B.csv", "blocks": 8481, "n_with_ws": 3878, "p50": -212.269, "p90": -56.781, "p99": 91.281, "p10": -491.462, "p01": -870.415, "node_first_pct": 3.8}
+put run12_B.csv 200
+put run12_B.meta.json 200
+put run12_B.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T02:13:15Z run13_C start: 10 min planned; 6 runs left in plan (C B C B C B); ovh_pin=453 ovh_def=600
+2026-12-02T02:13:16Z set_arm C gossip=pin1 restarted hl-visor
+2026-12-02T02:16:18Z run13_C live (0.248 0.029 1242244379 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/2); settle 120 s
+2026-12-02T02:28:35Z run13_C done rc=0 {"run": "run13_C", "blocks": 5780, "with_ws": 3716, "ws_frames": 6128, "ws_trades": 10397, "node_lines": 58838, "ws_reconnects": 0}
+2026-12-02T02:28:35Z run13_C stats {"file": "run13_C.csv", "blocks": 5780, "n_with_ws": 3716, "p50": -26.483, "p90": 29.884, "p99": 198.489, "p10": -44.511, "p01": -354.071, "node_first_pct": 26.4}
+put run13_C.csv 200
+put run13_C.meta.json 200
+put run13_C.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T02:28:36Z run14_B start: 10 min planned; 5 runs left in plan (B C B C B); ovh_pin=383 ovh_def=600
+2026-12-02T02:28:36Z set_arm B gossip=pin1 restarted hl-visor
+2026-12-02T02:32:14Z run14_B live (0.258 0.011 1242257839 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/2); settle 120 s
+2026-12-02T02:44:31Z run14_B done rc=0 {"run": "run14_B", "blocks": 8491, "with_ws": 4504, "ws_frames": 8545, "ws_trades": 19433, "node_lines": 8491, "ws_reconnects": 0}
+2026-12-02T02:44:31Z run14_B stats {"file": "run14_B.csv", "blocks": 8491, "n_with_ws": 4504, "p50": -185.302, "p90": -18.186, "p99": 146.618, "p10": -512.897, "p01": -4738.976, "node_first_pct": 6.9}
+put run14_B.csv 200
+put run14_B.meta.json 200
+put run14_B.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T02:44:32Z run15_C start: 10 min planned; 4 runs left in plan (C B C B); ovh_pin=365 ovh_def=600
+2026-12-02T02:44:32Z set_arm C gossip=pin1 restarted hl-visor
+2026-12-02T02:51:05Z run15_C live (0.261 0.030 1242273805 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/2); settle 120 s
+2026-12-02T03:03:22Z run15_C done rc=0 {"run": "run15_C", "blocks": 6287, "with_ws": 4099, "ws_frames": 7288, "ws_trades": 13749, "node_lines": 78656, "ws_reconnects": 0}
+2026-12-02T03:03:22Z run15_C stats {"file": "run15_C.csv", "blocks": 6287, "n_with_ws": 4099, "p50": -34.534, "p90": 34.035, "p99": 200.053, "p10": -53.606, "p01": -428.57, "node_first_pct": 24.2}
+put run15_C.csv 200
+put run15_C.meta.json 200
+put run15_C.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T03:03:23Z run16_B start: 10 min planned; 3 runs left in plan (B C B); ovh_pin=444 ovh_def=600
+2026-12-02T03:03:23Z set_arm B gossip=pin1 restarted hl-visor
+2026-12-02T03:07:11Z run16_B live (0.222 0.003 1242287437 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/3); settle 120 s
+2026-12-02T03:19:28Z run16_B done rc=0 {"run": "run16_B", "blocks": 8461, "with_ws": 3958, "ws_frames": 7047, "ws_trades": 14020, "node_lines": 8461, "ws_reconnects": 0}
+2026-12-02T03:19:28Z run16_B stats {"file": "run16_B.csv", "blocks": 8461, "n_with_ws": 3958, "p50": -155.697, "p90": 5.602, "p99": 198.827, "p10": -428.125, "p01": -756.074, "node_first_pct": 10.8}
+put run16_B.csv 200
+put run16_B.meta.json 200
+put run16_B.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T03:19:28Z run17_C start: 10 min planned; 2 runs left in plan (C B); ovh_pin=401 ovh_def=600
+2026-12-02T03:19:29Z set_arm C gossip=pin1 restarted hl-visor
+2026-12-02T03:25:16Z run17_C live (0.236 0.002 1242302686 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/3); settle 120 s
+2026-12-02T03:37:33Z run17_C done rc=0 {"run": "run17_C", "blocks": 6215, "with_ws": 4489, "ws_frames": 8750, "ws_trades": 20838, "node_lines": 87078, "ws_reconnects": 0}
+2026-12-02T03:37:33Z run17_C stats {"file": "run17_C.csv", "blocks": 6215, "n_with_ws": 4489, "p50": 3.239, "p90": 87.298, "p99": 306.645, "p10": -58.341, "p01": -1280.589, "node_first_pct": 53.5}
+put run17_C.csv 200
+put run17_C.meta.json 200
+put run17_C.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T03:37:34Z run18_B start: 10 min planned; 1 runs left in plan (B); ovh_pin=439 ovh_def=600
+2026-12-02T03:37:34Z set_arm B gossip=pin1 restarted hl-visor
+2026-12-02T03:41:08Z run18_B live (0.254 0.032 1242316108 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/3); settle 120 s
+2026-12-02T03:53:25Z run18_B done rc=0 {"run": "run18_B", "blocks": 8342, "with_ws": 3870, "ws_frames": 6748, "ws_trades": 12578, "node_lines": 8342, "ws_reconnects": 0}
+2026-12-02T03:53:25Z run18_B stats {"file": "run18_B.csv", "blocks": 8342, "n_with_ws": 3870, "p50": -227.048, "p90": -47.828, "p99": 116.549, "p10": -537.546, "p01": -866.384, "node_first_pct": 4.5}
+put run18_B.csv 200
+put run18_B.meta.json 200
+put run18_B.notes.txt 200
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T03:53:26Z orchestrator end; config left: fast-peers + streaming unit; shutting down (instance stop)
+put disk.tsv 200
+put p2-prune.log 200
+put orch.log 200
+2026-12-02T04:23:10Z v6 start on m8a.4xlarge (16 cpus): plan C F G G G M B H C F (first index 19); deadline 2026-12-02T06:27:52Z
+2026-12-02T04:23:28Z rtt probe: picked [('206.223.226.137', 4.0, 134), ('18.182.115.79', 0.3, 2), ('13.158.36.100', 0.4, 1), ('54.199.122.133', 0.4, 1), ('18.180.228.50', 0.4, 1), ('31.223.196.172', 0.4, 2)]
+put peer_rtt.tsv 200
+2026-12-02T04:23:28Z G candidates in order: 206.223.226.137 18.182.115.79 13.158.36.100 54.199.122.133 18.180.228.50 31.223.196.172
+2026-12-02T04:23:28Z plan: 7 min/run for 10 runs is under 8; dropping last planned run (F)
+2026-12-02T04:23:28Z run19_C start: 8 min planned; 9 runs left in plan (C F G G G M B H C); ovh_pin=420
+2026-12-02T04:23:28Z set_arm C gossip=pin1 restarted hl-visor
+2026-12-02T04:33:28Z run19_C not live after 600 s on pin1 (613.408 0.000 1242351516 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/4); trying pin2
+2026-12-02T04:33:28Z set_arm C gossip=pin2 restarted hl-visor
+2026-12-02T04:38:59Z run19_C live (0.220 0.000 1242364902 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/4); settle 120 s
+2026-12-02T04:49:16Z run19_C done rc=0 {"run": "run19_C", "blocks": 4390, "with_ws": 3093, "ws_frames": 5202, "ws_trades": 9398, "node_lines": 42850, "ws_reconnects": 0}
+2026-12-02T04:49:16Z run19_C stats {"file": "run19_C.csv", "blocks": 4390, "n_with_ws": 3093, "p50": -20.493, "p90": 43.374, "p99": 219.604, "p10": -41.035, "p01": -475.981, "node_first_pct": 33.7}
+put run19_C.csv 200
+put run19_C.meta.json 200
+put run19_C.notes.txt 200
+put disk.tsv 200
+put orch.log 200
+put peer_rank.tsv 200
+2026-12-02T04:49:16Z plan: 3 min/run for 8 runs is under 8; dropping last planned run (C)
+2026-12-02T04:49:17Z run20_F start: 8 min planned; 7 runs left in plan (F G G G M B H); ovh_pin=740
+2026-12-02T04:49:17Z affinity on: hl-node cpus now 0-11 (listener cpus when on: 14,15)
+2026-12-02T04:50:06Z run20_F live (0.256 0.030 1242374289 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/4); same node process as run19_C, affinity on
+2026-12-02T04:58:23Z run20_F done rc=0 {"run": "run20_F", "blocks": 4355, "with_ws": 2814, "ws_frames": 4666, "ws_trades": 8152, "node_lines": 45524, "ws_reconnects": 0}
+2026-12-02T04:58:23Z run20_F stats {"file": "run20_F.csv", "blocks": 4355, "n_with_ws": 2814, "p50": -33.775, "p90": 29.023, "p99": 178.787, "p10": -48.924, "p01": -533.059, "node_first_pct": 23.2}
+put run20_F.csv 200
+put run20_F.meta.json 200
+put run20_F.notes.txt 200
+put disk.tsv 200
+put orch.log 200
+2026-12-02T04:58:23Z run21_G start: 4 min planned; 6 runs left in plan (G G G M B H); ovh_pin=740
+2026-12-02T04:58:24Z set_arm G gossip=gpin restarted hl-visor
+2026-12-02T04:59:27Z run21_G peer 206.223.226.137 failed (Peer full); candidates used 1 of 6
+2026-12-02T04:59:38Z set_arm G gossip=gpin restarted hl-visor
+2026-12-02T05:00:42Z run21_G peer 18.182.115.79 failed (Peer full); candidates used 2 of 6
+2026-12-02T05:00:53Z set_arm G gossip=gpin restarted hl-visor
+2026-12-02T05:01:56Z run21_G peer 13.158.36.100 failed (Peer full); candidates used 3 of 6
+2026-12-02T05:01:56Z run21_G FAILED: no G candidate went live (tried 3, last 13.158.36.100)
+put run21_G.notes.txt 200
+put orch.log 200
+2026-12-02T05:01:56Z run22_G start: 4 min planned; 5 runs left in plan (G G M B H); ovh_pin=740
+2026-12-02T05:02:08Z set_arm G gossip=gpin restarted hl-visor
+2026-12-02T05:03:11Z run22_G peer 54.199.122.133 failed (Peer full); candidates used 4 of 6
+2026-12-02T05:03:22Z set_arm G gossip=gpin restarted hl-visor
+2026-12-02T05:04:26Z run22_G peer 18.180.228.50 failed (Peer full); candidates used 5 of 6
+2026-12-02T05:04:37Z set_arm G gossip=gpin restarted hl-visor
+2026-12-02T05:05:40Z run22_G peer 31.223.196.172 failed (Peer full); candidates used 6 of 6
+2026-12-02T05:05:40Z run22_G FAILED: no G candidate went live (tried 3, last 31.223.196.172)
+put run22_G.notes.txt 200
+put orch.log 200
+2026-12-02T05:05:40Z run23_G start: 4 min planned; 4 runs left in plan (G M B H); ovh_pin=740
+2026-12-02T05:05:40Z run23_G FAILED: no G candidate went live (tried 0, last 31.223.196.172)
+put run23_G.notes.txt 200
+put orch.log 200
+2026-12-02T05:05:41Z run24_M start: 10 min planned; 3 runs left in plan (M B H); ovh_pin=740
+2026-12-02T05:05:41Z run24_M skipped: fewer than 2 ranked peers so far
+2026-12-02T05:05:41Z run25_B start: 10 min planned; 2 runs left in plan (B H); ovh_pin=740
+2026-12-02T05:05:51Z set_arm B gossip=pin1 restarted hl-visor
+2026-12-02T05:09:46Z run25_B live (0.299 0.082 1242390612 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/5); settle 120 s
+2026-12-02T05:22:03Z run25_B done rc=0 {"run": "run25_B", "blocks": 8402, "with_ws": 3591, "ws_frames": 6164, "ws_trades": 9413, "node_lines": 8402, "ws_reconnects": 0}
+2026-12-02T05:22:03Z run25_B stats {"file": "run25_B.csv", "blocks": 8402, "n_with_ws": 3591, "p50": -258.066, "p90": -84.37, "p99": 37.259, "p10": -634.583, "p01": -1103.853, "node_first_pct": 1.8}
+put run25_B.csv 200
+put run25_B.meta.json 200
+put run25_B.notes.txt 200
+put disk.tsv 200
+put orch.log 200
+2026-12-02T05:22:04Z run26_H start: 10 min planned; 1 runs left in plan (H); ovh_pin=558
+2026-12-02T05:22:04Z affinity on: hl-node cpus now 0-11 (listener cpus when on: 14,15)
+2026-12-02T05:22:53Z run26_H live (0.268 0.043 1242401648 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/5); same node process as run25_B, affinity on
+2026-12-02T05:33:10Z run26_H done rc=0 {"run": "run26_H", "blocks": 8451, "with_ws": 3446, "ws_frames": 5815, "ws_trades": 9503, "node_lines": 8451, "ws_reconnects": 0}
+2026-12-02T05:33:10Z run26_H stats {"file": "run26_H.csv", "blocks": 8451, "n_with_ws": 3446, "p50": -267.133, "p90": -77.073, "p99": 81.725, "p10": -646.125, "p01": -3581.88, "node_first_pct": 2.6}
+put run26_H.csv 200
+put run26_H.meta.json 200
+put run26_H.notes.txt 200
+put disk.tsv 200
+put orch.log 200
+2026-12-02T05:33:11Z orchestrator end; config left: fast-peers + streaming unit; shutting down (instance stop)
+put disk.tsv 200
