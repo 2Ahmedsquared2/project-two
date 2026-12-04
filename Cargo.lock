@@ -903,6 +903,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hl-feed"
+version = "0.1.0"
+dependencies = [
+ "hl-capture",
+ "hl-latency",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "hl-latency"
 version = "0.1.0"
 dependencies = [

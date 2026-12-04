@@ -1,0 +1,24 @@
+[package]
+name = "hl-feed"
+description = "Fast market-data reader over a non-validator hl-node's output files: L2 book and best bid/offer from raw book diffs, trades from fills. Reads only; no block re-execution."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+# File following pieces (line splitter, newest hourly file, stop signals).
+hl-capture = { path = "../hl-capture", version = "0.1.0" }
+hl-latency = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true
