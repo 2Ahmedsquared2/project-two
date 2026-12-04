@@ -22,7 +22,7 @@ executes.
 
 Input: AWS upload `window/our-node/replica_first2000.jsonl.gz` (sha256
 `280ea6f4…09e07`, matches the uploaded SHA256SUMS), our node
-(i-03e94d5085a58895c, Tokyo), `--replica-cmds-style actions-and-responses`.
+(<instance-id>, Tokyo), `--replica-cmds-style actions-and-responses`.
 
 **Decoder.** Strict decoding first rejected 2000/2000 lines and so found three
 real differences from the published spec: a top-level `height`, `isFrontend`
