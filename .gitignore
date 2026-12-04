@@ -1,3 +1,13 @@
 /target
 **/*.rs.bk
 .DS_Store
+
+# secrets hygiene
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials
+credentials.json
+.aws/credentials
