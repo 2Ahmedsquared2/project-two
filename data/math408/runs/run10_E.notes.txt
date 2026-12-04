@@ -1,0 +1,7 @@
+FAILED: not live on pin3 (206.223.226.137 only) after 300 s ; last lag line: 1259.163 1258.934 1242193055 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/1
+plan=v4
+gossip_config={"root_node_ips": [{"Ip": "206.223.226.137"}], "try_new_peers": false, "chain": "Mainnet"}
+execstart=ExecStart=/home/hl/hl-visor run-non-validator --write-trades --write-fills --write-order-statuses --write-raw-book-diffs --stream-with-block-info --disable-output-file-buffering --replica-cmds-style actions-and-responses
+hl_visor_restart_at=2026-12-02T01:31:11Z secs_waited=300 abci_stream_timeouts_since_restart=0 peer_full_replies_since_restart=49
+journal_abci_stream_since_restart= 49 connected to abci stream from 206.223.226.137:4001;
+apply_summary={"run": "run10_E", "threshold_blocks_per_s": 14.0, "capture_samples": 0, "samples_with_2m_rate": 0, "apply_rate_2m_min": null, "apply_rate_2m_p50": null, "apply_rate_2m_max": null, "dipped_below_14": null, "samples_below_14": 0, "chain_rate_2m_p50": null, "chain_rate_2m_min": null, "apply_minus_chain_2m_min": null, "feed_age_s_min": null, "feed_age_s_p50": null, "feed_age_s_max": null, "sync_samples": 30, "sync_feed_age_s_max": 299.286, "note": "apply = newest block written to node_raw_book_diffs; rates are per 2 min; chain rate = same blocks over their block timestamps"}

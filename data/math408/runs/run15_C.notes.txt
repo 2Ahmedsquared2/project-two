@@ -1,0 +1,29 @@
+run=run15_C arm=C mode=streaming gossip_variant=pin1 minutes=10 peer_arg=172.111.180.250 plan=v4
+execstart=ExecStart=/home/hl/hl-visor run-non-validator --write-trades --write-fills --write-order-statuses --write-raw-book-diffs --stream-with-block-info --disable-output-file-buffering --replica-cmds-style actions-and-responses
+gossip_config={"root_node_ips": [{"Ip": "172.111.180.250"}], "try_new_peers": false, "chain": "Mainnet"}
+hl_visor_restart_at=2026-12-02T02:44:32Z
+live_line=0.261 0.030 1242273805 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/2
+secs_restart_to_live=393 abci_stream_timeouts_since_restart=0
+newest_fills_file=/home/hl/hl/data/node_fills_streaming/hourly/20261202/2
+journal_abci_stream_since_restart= 1 connected to abci stream from 172.111.180.250:4001;
+utc_start=2026-12-02T02:53:10.370384046Z
+lag_start(lag_block_s lag_write_s height file)=0.352 0.089 1242275558 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/2
+peer_by_rx_bytes_start={"top": "172.111.180.250", "conns": [{"remote": "172.111.180.250:4001", "local": "172.31.0.114:42000", "rx_bytes_5s": 12806120, "rx_total": 778026199}]}
+tcp_traffic_start=["2026-12-02T02:52:59.241968694",[[["In","172.111.180.250",4001],1.4458612058035465],[["Out","54.64.83.244",4001],1.4458595184896463],[["Out","13.158.11.24",4001],1.4458594894288852],[["Out","18.182.33.179",4001],0.21473633470473605],[["In","13.158.11.24",4002],5.599804400512232e-6],[["In","54.64.83.244",4002],4.19985308815901e-6],[["Out","172.111.180.250",4002],2.79990218579046e-6],[["Out","68.233.33.39",4002],1.8999336255654662e-6],[["Out","84.247.153.204",4002],9.66632914294103e-7],[["Out","5
+df_used_kb_free_kb_start=647259820 367365940
+chrony_start=Reference ID : A9FEA97B (169.254.169.123);System time : 0.000000803 seconds slow of NTP time;Last offset : -0.000001305 seconds;RMS offset : 0.000001161 seconds;
+loadavg_start=2.13 3.32 3.12 2/436 83182
+hl_node_cpu_start= 320 15010188    08:01 hl-node;
+utc_end=2026-12-02T03:03:17.284323262Z
+lag_end(lag_block_s lag_write_s height file)=0.252 0.029 1242284211 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/3
+peer_by_rx_bytes_end={"top": "172.111.180.250", "conns": [{"remote": "172.111.180.250:4001", "local": "172.31.0.114:42000", "rx_bytes_5s": 7337369, "rx_total": 1704698063}]}
+tcp_traffic_end=["2026-12-02T03:02:29.261684845",[[["In","172.111.180.250",4001],1.4426487523893592],[["Out","13.158.11.24",4001],1.4426483492524667],[["Out","103.1.226.142",4001],1.4426482776994705],[["Out","18.182.33.179",4001],0.20545142549263448],[["In","13.158.11.24",4002],5.599815166527477e-6],[["Out","172.111.180.250",4002],2.7999076806973097e-6],[["Out","65.21.25.225",4002],9.666347931732082e-7],[["In","103.1.226.142",4002],6.999769175378348e-7],[["Out","13.158.11.24",4002],5.99980220472071e-7],[["Out",
+df_used_kb_free_kb_end=659864292 354761468
+chrony_end=Reference ID : A9FEA97B (169.254.169.123);System time : 0.000000026 seconds fast of NTP time;Last offset : +0.000000281 seconds;RMS offset : 0.000001290 seconds;
+loadavg_end=4.98 4.73 3.83 4/432 84476
+hl_node_cpu_end= 216 17778708    18:08 hl-node;
+cap_rc=0
+cap_stdout={"run": "run15_C", "blocks": 6287, "with_ws": 4099, "ws_frames": 7288, "ws_trades": 13749, "node_lines": 78656, "ws_reconnects": 0}
+cap_stderr=
+lead_stats={"file": "run15_C.csv", "blocks": 6287, "n_with_ws": 4099, "p50": -34.534, "p90": 34.035, "p99": 200.053, "p10": -53.606, "p01": -428.57, "node_first_pct": 24.2}
+apply_summary={"run": "run15_C", "threshold_blocks_per_s": 14.0, "capture_samples": 60, "samples_with_2m_rate": 60, "apply_rate_2m_min": 13.817, "apply_rate_2m_p50": 14.225, "apply_rate_2m_max": 14.642, "dipped_below_14": true, "samples_below_14": 13, "chain_rate_2m_p50": 14.229, "chain_rate_2m_min": 13.813, "apply_minus_chain_2m_min": -0.051, "feed_age_s_min": 0.223, "feed_age_s_p50": 0.268, "feed_age_s_max": 0.704, "sync_samples": 39, "sync_feed_age_s_max": 646.787, "note": "apply = newest block written to node_raw_book_diffs; rates are per 2 min; chain rate = same blocks over their block timestamps"}

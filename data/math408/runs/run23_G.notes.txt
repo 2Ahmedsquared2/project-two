@@ -1,0 +1,6 @@
+FAILED: no G candidate went live (tried 0, last 31.223.196.172) ; last lag line: 436.797 436.582 1242381106 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/4
+plan=v6 instance_type=m8a.4xlarge
+gossip_config={"root_node_ips": [{"Ip": "31.223.196.172"}], "try_new_peers": false, "chain": "Mainnet"}
+execstart=ExecStart=/home/hl/hl-visor run-non-validator --write-trades --write-fills --write-order-statuses --write-raw-book-diffs --stream-with-block-info --disable-output-file-buffering --replica-cmds-style actions-and-responses
+hl_visor_restart_at=2026-12-02T05:04:37Z secs_waited=63 abci_stream_timeouts_since_restart=0 peer_full_replies_since_restart=3
+journal_abci_stream_since_restart= 3 connected to abci stream from 31.223.196.172:4001;
