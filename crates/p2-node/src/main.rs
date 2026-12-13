@@ -94,12 +94,13 @@ fn now_ns(t0: Instant) -> u64 {
     u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+type Command = fn(&Args) -> ExitCode;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
         return usage("no command");
     };
-    type Command = fn(&Args) -> ExitCode;
     let (run, valued, switches, files): (Command, &[&str], &[&str], usize) = match command.as_str()
     {
         "replay" => (
@@ -512,6 +513,24 @@ fn warm_trial(a: &Args) -> ExitCode {
     }
 }
 
+/// Minor faults, major faults and involuntary switches between two readings.
+/// Off Linux there is no per-thread getrusage: "na", never zeros.
+fn usage_columns(
+    before: Option<hl_warm::ThreadUsage>,
+    after: Option<hl_warm::ThreadUsage>,
+) -> String {
+    match (before, after) {
+        (Some(b), Some(n)) => {
+            let d = n.since(&b);
+            format!(
+                "{},{},{}",
+                d.minor_faults, d.major_faults, d.involuntary_switches
+            )
+        }
+        _ => "na,na,na".to_owned(),
+    }
+}
+
 /// The trial's CSV rows, or (exit code, why there are none).
 fn run_trial(a: &Args) -> Result<String, (u8, String)> {
     use p2_node::warmbench::{hot, steps};
@@ -604,17 +623,7 @@ fn run_trial(a: &Args) -> Result<String, (u8, String)> {
         sink ^= c;
         times.push(ns);
     }
-    // Off Linux there is no per-thread getrusage: print "na", never zeros.
-    let usage = match (before, hl_warm::ThreadUsage::now().ok()) {
-        (Some(b), Some(n)) => {
-            let d = n.since(&b);
-            format!(
-                "{},{},{}",
-                d.minor_faults, d.major_faults, d.involuntary_switches
-            )
-        }
-        _ => "na,na,na".to_owned(),
-    };
+    let usage = usage_columns(before, hl_warm::ThreadUsage::now().ok());
     // Checked after the measured blocks, the prewarm set read again for it, so
     // that the check changes neither the code nor the heap they ran on.
     measured.check_aligned().map_err(run_error)?;

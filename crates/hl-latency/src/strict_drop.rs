@@ -227,10 +227,10 @@ impl StrictFailures {
     }
 
     /// Every listed failure with the hourly file its path names, after
-    /// checking that each hourly file has one path.
-    /// Also returns every hourly file the pass covered: those and the files
-    /// its `file` lines name.
-    fn located_lines(&self) -> Result<(Vec<Located<'_>>, BTreeSet<(u32, u8)>), StrictDropError> {
+    /// checking that each hourly file has one path. Also returns every
+    /// hourly file the pass covered: those and the files its `file` lines
+    /// name.
+    fn located_lines(&self) -> Result<(Vec<Located<'_>>, Covered), StrictDropError> {
         // One path per hourly file, or an offset names more than one line.
         let mut paths: BTreeMap<(u32, u8), &str> = BTreeMap::new();
         // Failure lines first: a clash is reported against the failure's
@@ -437,6 +437,9 @@ fn node_key(o: &Observation) -> Option<(u64, u64)> {
 
 /// A listed failure with the `(date, hour)` its path names.
 type Located<'a> = ((u32, u8), &'a ListedLine);
+
+/// The hourly files, `(date, hour)`, a strict pass read.
+type Covered = BTreeSet<(u32, u8)>;
 
 /// One line of the node's output: `(file_date, file_hour, line_offset)`.
 type FileLineKey = (u32, u8, u64);

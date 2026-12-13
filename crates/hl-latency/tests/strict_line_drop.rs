@@ -257,8 +257,12 @@ fn the_line_is_named_by_date_hour_and_offset_together() {
         node_in(DATE, 9, 11, 1_070, 6, 0),
         node_in(DATE + 1, 9, 12, 1_140, 7, 0),
     ];
-    let (kept, report) =
-        drop_from(&[failure_in("/data/hourly/20250727/9", 0, 11, 1_070)], &obs).unwrap();
+    let lines = [
+        failure_in("/data/hourly/20250727/9", 0, 11, 1_070),
+        file("/data/hourly/20250727/8"),
+        file("/data/hourly/20250728/9"),
+    ];
+    let (kept, report) = drop_from(&lines, &obs).unwrap();
     assert_eq!(kept, [obs[0], obs[2]]);
     assert_eq!(report.strict_dropped_observations, 1);
 }
@@ -442,8 +446,8 @@ proptest! {
         obs.push(node(9, 630, 1, 10_000));
 
         // A listed index names that observation's line when it is a node
-        // line, else an offset nobody stamped.
-        let lines: Vec<String> = listed
+        // line, else an offset nobody stamped. The pass read the one file.
+        let mut lines: Vec<String> = listed
             .iter()
             .map(|&i| match obs.get(i) {
                 Some(o) if o.source == Source::Node => {
@@ -452,6 +456,7 @@ proptest! {
                 _ => failure(u64::try_from(i).unwrap() * 10 + 1, 1, 70),
             })
             .collect();
+        lines.push(file(PATH));
         let (kept, report) = drop_from(&lines, &obs).unwrap();
 
         let torn = |i: usize| {
@@ -645,6 +650,6 @@ fn a_strict_pass_over_another_hour_exits_2_with_no_summary() {
     let obs = [node(10, 1_000, 5, 0), ws(1_000, 50)];
     let o = run("other-hour", &obs, &[file("/data/hourly/20250727/9")]);
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
-    assert!(o.stdout.is_empty());
+    assert_eq!(o.stdout.len(), 0);
     assert!(stderr(&o).contains("did not cover"), "{}", stderr(&o));
 }

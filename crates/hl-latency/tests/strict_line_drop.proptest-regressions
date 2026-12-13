@@ -5,4 +5,3 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 96f17f14383451fdf8b3b63d38d9286332822ca5b39265dc16549fe123a75d34 # shrinks to raw = [(false, 0, 0)], listed = []
-cc 3486f75f63b84eafc8810313d5a6e9df9a8be87c4e9be3fcb051e9b2c5805e6d # shrinks to raw = [(false, 0, 0)], listed = []
