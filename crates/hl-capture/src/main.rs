@@ -79,8 +79,10 @@
 //! list, a newer file it cannot open) does not end the run: it is counted in
 //! `look_errors`, shown once as a `look_error` line, and tried again at the
 //! next look. Each directory and each file gets three tries at least
-//! `--rescan-ms` apart; then a later file that opens is taken. Each one left
-//! out gets a `file_skipped` line and is counted in `files_skipped`, and so is every newer file seen but not
+//! `--rescan-ms` apart; then a later file that opens is taken. It is also
+//! taken at the ninth such look in a row that waits for directories, however
+//! many fail in turn. Each file left out gets a `file_skipped` line and is
+//! counted in `files_skipped`, and so is every newer file seen but not
 //! started when the run ends (also one that only waited its turn). A run with
 //! `files_skipped` above 0 has a hole. One with `look_errors` above 0 may have
 //! one and needs a check of the `look_error` lines: files in a directory that

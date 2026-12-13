@@ -24,6 +24,9 @@
 //! hour must not cost every hour after it. Looks less than one
 //! timer interval apart are one try, so a burst of directory events does not
 //! use the tries up, and every directory and every file has its own three.
+//! A directory that is listed again starts afresh; so that several failing in
+//! turn do not hold later files back for ever, the ninth look in a row that
+//! would wait for directories goes on instead.
 //! Newer files not read when the capture ends are added to the skipped ones:
 //! those the reader had not started by [`Scout::hand_back`], those still not
 //! opened by [`Scout::finish`]. Files inside a directory that cannot be
@@ -47,7 +50,12 @@ const NO_FILE: Duration = Duration::from_millis(10);
 /// directory that cannot be listed, no longer holds back later files.
 const GIVE_UP: u32 = 3;
 
-/// Failed tries in a row, see [`GIVE_UP`].
+/// Looks that may wait for directories before the next file is handed over
+/// all the same. A directory that is listed again gets new tries, so without
+/// this bound two that fail in turn would hold later files back for ever.
+const GIVE_UP_WAITING: u32 = 3 * GIVE_UP;
+
+/// Failed tries in a row, see [`GIVE_UP`] and [`GIVE_UP_WAITING`].
 #[derive(Debug, Default)]
 struct Tries {
     failed: u32,
@@ -58,8 +66,9 @@ struct Tries {
 impl Tries {
     /// Takes note of a failed look at `now`. It is a new try only `every`
     /// after the last one: the reader can ask for many looks at once.
-    /// Returns whether later files should still wait.
-    fn fail(&mut self, now: Instant, every: Duration) -> bool {
+    /// Returns whether later files should still wait, which is until the
+    /// try number `give_up`.
+    fn fail(&mut self, now: Instant, every: Duration, give_up: u32) -> bool {
         if self
             .at
             .is_none_or(|at| now.saturating_duration_since(at) >= every)
@@ -67,7 +76,7 @@ impl Tries {
             self.failed = self.failed.saturating_add(1);
             self.at = Some(now);
         }
-        self.failed < GIVE_UP
+        self.failed < give_up
     }
 }
 
@@ -93,7 +102,7 @@ impl Fault {
         if self.kind.replace(e.kind()) != Some(e.kind()) {
             problems.push(format!("{}: {e}", path.display()));
         }
-        self.tries.fail(now, every)
+        self.tries.fail(now, every, GIVE_UP)
     }
 }
 
@@ -135,6 +144,9 @@ pub struct Scout {
     behind: bool,
     /// Every directory the latest look could not list, and no other.
     dirs: BTreeMap<PathBuf, Fault>,
+    /// Looks in a row that held a file back for a directory, since the last
+    /// one was handed over.
+    waits: Tries,
     /// Every newer file seen and not handed over. A deleted one stays: its
     /// records are missing all the same.
     unopened: BTreeMap<(Key, PathBuf), Fault>,
@@ -173,6 +185,7 @@ pub fn scout(root: impl Into<PathBuf>, every: Duration) -> (Scout, Arrivals) {
             last: None,
             behind: false,
             dirs: BTreeMap::new(),
+            waits: Tries::default(),
             unopened: BTreeMap::new(),
             look_errors: 0,
             files_skipped: 0,
@@ -264,10 +277,15 @@ impl Scout {
                 failed = true;
             }
         }
-        if wait {
+        if !wait {
+            self.waits = Tries::default();
+        } else if files.is_empty() || self.waits.fail(now, at.1, GIVE_UP_WAITING) {
             // Files may be hidden in there: later ones wait a few looks.
+            // With none to hold back, the look does not count as a wait.
             return Ok(());
         }
+        // From here on only an older file can make a later one wait.
+        wait = false;
         if self.tx.is_full() {
             // The reader has not taken the last one yet: that one stays
             // queued and these are found again once it has.
@@ -292,6 +310,7 @@ impl Scout {
                     if self.tx.push(Found { path, key, file }).is_ok() {
                         self.last = Some(key);
                         self.behind = i + 1 < count;
+                        self.waits = Tries::default();
                     }
                     break;
                 }

@@ -423,6 +423,41 @@ mod tries {
         }
     }
 
+    /// Two directories that fail in turn, as on a mount that comes and goes:
+    /// neither ever uses its three tries up, and no look lists both.
+    #[test]
+    fn directories_that_fail_in_turn_do_not_hold_later_hours_back_for_ever() {
+        let mut r = Rig::new();
+        let Some(one) = locked_date(r.dir.path(), "20261117") else {
+            return;
+        };
+        let two = locked_date(r.dir.path(), "20261120").unwrap();
+        let mut read = Vec::new();
+        for look in 0..30 {
+            if look == 12 {
+                // Looks with no hour to hold back do not count.
+                hour(r.dir.path(), "20261119", "9", &node_line(1));
+                hour(r.dir.path(), "20261119", "10", &node_line(2));
+            }
+            let (bad, good) = if look % 2 == 0 {
+                (&one, &two)
+            } else {
+                (&two, &one)
+            };
+            mode(good, 0o700);
+            mode(bad, 0o300);
+            read.push(r.after(EVERY).len());
+        }
+        mode(&one, 0o700);
+        mode(&two, 0o700);
+        let mut want = vec![0; 12 + 8];
+        want.extend([1; 9]);
+        want.push(2);
+        assert_eq!(read, want, "each hour is read at the ninth look");
+        assert_eq!(r.scout.look_errors(), 30);
+        assert_eq!(r.scout.files_skipped(), 0);
+    }
+
     /// The run ends while hour 9 is read. Hour 10 was taken from the scout
     /// or waits in the slot, hour 11 was never handed over.
     #[test]

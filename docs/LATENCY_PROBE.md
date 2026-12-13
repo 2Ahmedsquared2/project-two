@@ -322,7 +322,9 @@ goes on. Each directory and each file gets three tries of its own, at least
 taken. Each file left out is named on a `file_skipped` line and counted in
 `files_skipped`, and so is every newer file that was seen but not started when
 the run ends, also one that only waited its turn. A directory that is listed
-again and then fails again is named again, with three new tries.
+again and then fails again is named again, with three new tries. Directories
+that keep failing in turn hold the next file back for eight looks at most; it
+is taken at the ninth, and files hidden in them may then be missed.
 
 - `files_skipped` above 0: the run has a hole, or ended before it reached the
   last hours.
