@@ -162,7 +162,9 @@ zcat blocks_core.ndjson.gz | cargo run --release -p hl-dataset --bin hl-convert 
 - Every order and modify leg on a known asset is checked against the full tick
   rule (decimals and 5 significant figures, `AssetMeta::order_px_ticks`) and the
   lot rule; the counts and the first 20 violations are printed as JSON. With
-  `--strict` any violation or parse failure exits 1.
+  `--strict` any violation, parse failure or dropped L2 snapshot exits 1. The
+  output is written to a temporary file beside `--out` and renamed at the end;
+  `--out` may not be one of the inputs.
 
 ## Replaying raw actions (`book-check --replay`)
 
