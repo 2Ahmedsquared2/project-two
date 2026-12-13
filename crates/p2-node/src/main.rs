@@ -1,6 +1,6 @@
 //! `p2-node replay` and `p2-node gen`; see `--help` text in `USAGE`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -8,10 +8,11 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use hl_warm::{lock_memory, pin_current_thread, GateConfig, LockOutcome, WarmGate};
+use p2_node::engine::Engine;
 use p2_node::engines::{EchoEngine, NullEngine};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine};
-use p2_node::replay::{load_native_diffs, ReplayBlock};
-use p2_node::timing::{run_passes, Timed, TimingConfig};
+use p2_node::replay::{height_at, load_native_diffs, Misaligned, ReplayBlock, ReplayError};
+use p2_node::timing::{prewarm, run_passes, Timed, TimingConfig};
 
 const USAGE: &str = "usage:
   p2-node replay --blocks <replica_cmds file> --diffs <node_raw_book_diffs batch file> --snapshot-height <H>
@@ -20,22 +21,61 @@ const USAGE: &str = "usage:
   p2-node gen --blocks N --actions K --seed S --out-blocks F --out-diffs F
   p2-node warm-trial --config cold|warm|warm-no-pin|warm-no-arena|warm-no-prewarm
                  --blocks F --diffs F --prewarm-blocks F --prewarm-diffs F --n N [--prewarm R] [--core C]
-                 (one trial per process; prints one CSV line: config,event,ns,...)
+                 [--snapshot-height H] [--prewarm-snapshot-height H]
+                 (one trial per process; prints one CSV line per block: config,event,ns,...;
+                 each file's first block is height H+1, H is 0 when not given)
   p2-node native-times <node_fast_block_times file>
                  (native's own apply_duration per block: median/p90/p99/max/mean, ns)
 engines: null = executes nothing (driver overhead, honest coverage); echo = returns native's
 answers (harness oracle). Neither is an execution engine: no speed claim comes from them.
 exit: 0 ok, 1 run error, 2 usage";
 
-struct Args(Vec<String>);
+/// The arguments of one command, all of them known to it.
+#[derive(Default)]
+struct Args {
+    values: HashMap<String, String>,
+    switches: HashSet<String>,
+    files: Vec<String>,
+}
 
 impl Args {
+    /// Reads `args` for a command that takes the `valued` flags (one value
+    /// each), the `switches` and at most `files` bare arguments. Anything
+    /// else is an error: an option that is ignored changes what is measured.
+    fn parse(
+        args: &[String],
+        valued: &[&str],
+        switches: &[&str],
+        files: usize,
+    ) -> Result<Self, String> {
+        let mut out = Self::default();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let fresh = if valued.contains(&a.as_str()) {
+                match it.next() {
+                    Some(v) if !v.starts_with("--") => {
+                        out.values.insert(a.clone(), v.clone()).is_none()
+                    }
+                    _ => return Err(format!("{a} needs a value")),
+                }
+            } else if switches.contains(&a.as_str()) {
+                out.switches.insert(a.clone())
+            } else if a.starts_with('-') {
+                return Err(format!("unknown flag {a}"));
+            } else if out.files.len() == files {
+                return Err(format!("unexpected argument {a}"));
+            } else {
+                out.files.push(a.clone());
+                true
+            };
+            if !fresh {
+                return Err(format!("{a} given twice"));
+            }
+        }
+        Ok(out)
+    }
     fn get(&self, k: &str) -> Option<&str> {
-        self.0
-            .iter()
-            .position(|a| a == k)
-            .and_then(|i| self.0.get(i + 1))
-            .map(String::as_str)
+        self.values.get(k).map(String::as_str)
     }
     fn num(&self, k: &str, default: Option<u64>) -> Result<u64, String> {
         match self.get(k) {
@@ -55,13 +95,65 @@ fn now_ns(t0: Instant) -> u64 {
 }
 
 fn main() -> ExitCode {
-    let a = Args(std::env::args().skip(1).collect());
-    match a.0.first().map(String::as_str) {
-        Some("replay") => replay(&a),
-        Some("gen") => gen(&a),
-        Some("warm-trial") => warm_trial(&a),
-        Some("native-times") => native_times(&a),
-        _ => usage("no command"),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some((command, rest)) = args.split_first() else {
+        return usage("no command");
+    };
+    type Command = fn(&Args) -> ExitCode;
+    let (run, valued, switches, files): (Command, &[&str], &[&str], usize) = match command.as_str()
+    {
+        "replay" => (
+            replay,
+            &[
+                "--blocks",
+                "--diffs",
+                "--snapshot-height",
+                "--engine",
+                "--grids",
+                "--passes",
+                "--prewarm-passes",
+                "--window-blocks",
+                "--core",
+                "--out",
+            ],
+            &["--require-mlock"],
+            0,
+        ),
+        "gen" => (
+            gen,
+            &[
+                "--blocks",
+                "--actions",
+                "--seed",
+                "--out-blocks",
+                "--out-diffs",
+            ],
+            &[],
+            0,
+        ),
+        "warm-trial" => (
+            warm_trial,
+            &[
+                "--config",
+                "--blocks",
+                "--diffs",
+                "--snapshot-height",
+                "--prewarm-blocks",
+                "--prewarm-diffs",
+                "--prewarm-snapshot-height",
+                "--n",
+                "--prewarm",
+                "--core",
+            ],
+            &[],
+            0,
+        ),
+        "native-times" => (native_times, &[], &[], 1),
+        _ => return usage(&format!("unknown command {command}")),
+    };
+    match Args::parse(rest, valued, switches, files) {
+        Ok(a) => run(&a),
+        Err(e) => usage(&e),
     }
 }
 
@@ -86,6 +178,29 @@ fn gen(a: &Args) -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+/// Prewarms, passes that gate step once it is done, and runs the counted
+/// passes only if the gate then opens.
+fn gated_passes<E: Engine>(
+    new_engine: &mut impl FnMut() -> E,
+    (lines, blocks, snapshot): (&[String], &[ReplayBlock], u64),
+    cfg: TimingConfig,
+    gate: &mut WarmGate,
+    t0: Instant,
+) -> Result<Timed, String> {
+    if cfg.prewarm_passes > 0 {
+        prewarm(new_engine, lines, blocks, snapshot, &cfg).map_err(|e| e.to_string())?;
+        let _ = gate.pass("prewarm", now_ns(t0));
+    }
+    if gate.on_event(now_ns(t0)) != hl_warm::Phase::Measured {
+        return Err(format!("warm gate closed:\n{}", gate.report()));
+    }
+    let counted = TimingConfig {
+        prewarm_passes: 0,
+        ..cfg
+    };
+    run_passes(new_engine, lines, blocks, snapshot, &counted).map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -141,18 +256,39 @@ fn replay(a: &Args) -> ExitCode {
     };
 
     // Warm-up steps; the gate stays closed (and nothing is timed) until all pass.
+    // A step this run was not asked for is not a gate step: `not_steps` says
+    // so in the report, which never calls it passed.
+    let require_mlock = a.switches.contains("--require-mlock");
+    let mut steps = vec!["load"];
+    let mut not_steps = String::new();
+    if core.is_some() {
+        steps.push("pin");
+    } else {
+        not_steps.push_str("pin not requested (no --core)\n");
+    }
+    if require_mlock {
+        steps.push("mlock");
+    }
+    if prewarm > 0 {
+        steps.push("prewarm");
+    } else {
+        not_steps.push_str("prewarm not requested (--prewarm-passes 0)\n");
+    }
     let t0 = Instant::now();
     let mut gate = WarmGate::new(GateConfig {
-        steps: vec!["pin", "mlock", "load", "prewarm"],
+        steps,
         min_window_ns: 0,
         min_window_events: 0,
     });
-    match core {
-        Some(c) => match pin_current_thread(c) {
+    let mut failed = false;
+    if let Some(c) = core {
+        match pin_current_thread(c) {
             Ok(()) => drop(gate.pass("pin", now_ns(t0))),
-            Err(e) => gate.fail("pin", &e.to_string(), now_ns(t0)),
-        },
-        None => drop(gate.pass("pin", now_ns(t0))),
+            Err(e) => {
+                gate.fail("pin", &e.to_string(), now_ns(t0));
+                failed = true;
+            }
+        }
     }
     let mut warm = String::new();
     let _ = writeln!(warm, "pin core: {core:?}");
@@ -168,6 +304,10 @@ fn replay(a: &Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if lines.is_empty() {
+        eprintln!("{bpath}: no blocks");
+        return ExitCode::from(1);
+    }
     let diffs: HashMap<u64, (u64, Vec<_>)> = match std::fs::File::open(dpath).map(BufReader::new) {
         Ok(r) => match load_native_diffs(r) {
             Ok(d) => d,
@@ -211,10 +351,17 @@ fn replay(a: &Args) -> ExitCode {
     // passes --require-mlock there).
     let lock = lock_memory();
     let _ = writeln!(warm, "{lock}");
-    if a.0.iter().any(|x| x == "--require-mlock") && matches!(lock, LockOutcome::Refused(_)) {
+    if !require_mlock {
+        let _ = writeln!(not_steps, "mlock not required: {lock}");
+    } else if matches!(lock, LockOutcome::Refused(_)) {
         gate.fail("mlock", &lock.to_string(), now_ns(t0));
+        failed = true;
     } else {
         let _ = gate.pass("mlock", now_ns(t0));
+    }
+    if failed {
+        eprintln!("warm gate closed:\n{}{not_steps}", gate.report());
+        return ExitCode::from(1);
     }
     let native: Vec<_> = blocks
         .iter()
@@ -225,27 +372,17 @@ fn replay(a: &Args) -> ExitCode {
         prewarm_passes: prewarm,
         window_blocks: window,
     };
-    let _ = gate.pass("prewarm", now_ns(t0));
-    if !gate.on_event(now_ns(t0)).eq(&hl_warm::Phase::Measured) {
-        eprintln!("warm gate closed:\n{}", gate.report());
-        return ExitCode::from(1);
-    }
-    let timed: Result<Timed, _> = match engine {
-        "echo" => run_passes(
+    let input = (&lines[..], &blocks[..], snapshot);
+    let timed = match engine {
+        "echo" => gated_passes(
             &mut || EchoEngine::new(native.clone()),
-            &lines,
-            &blocks,
-            snapshot,
-            &cfg,
+            input,
+            cfg,
+            &mut gate,
+            t0,
         ),
-        "hl-exec" => run_passes(
-            &mut || HlExecEngine::new(&grids),
-            &lines,
-            &blocks,
-            snapshot,
-            &cfg,
-        ),
-        _ => run_passes(&mut || NullEngine, &lines, &blocks, snapshot, &cfg),
+        "hl-exec" => gated_passes(&mut || HlExecEngine::new(&grids), input, cfg, &mut gate, t0),
+        _ => gated_passes(&mut || NullEngine, input, cfg, &mut gate, t0),
     };
     let timed = match timed {
         Ok(t) => t,
@@ -254,7 +391,7 @@ fn replay(a: &Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let _ = write!(warm, "{}", gate.report());
+    let _ = write!(warm, "{}{not_steps}", gate.report());
     let first_pass = &timed.passes[0].replay;
     let mut report = String::new();
     let _ = writeln!(report, "engine {engine}  blocks {}  passes {passes}  prewarm {prewarm}  window {window}  core {core:?}", blocks.len());
@@ -294,26 +431,92 @@ fn replay(a: &Args) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn load_pair(
-    bp: &str,
-    dp: &str,
-) -> Result<(Vec<String>, Vec<Vec<hl_node_convert::node::BookDiff>>), String> {
-    let lines: Vec<String> = std::fs::read_to_string(bp)
-        .map_err(|e| format!("{bp}: {e}"))?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let f = std::fs::File::open(dp).map_err(|e| format!("{dp}: {e}"))?;
-    let mut d = load_native_diffs(BufReader::new(f)).map_err(|e| format!("{dp}: {e}"))?;
-    let diffs = (1..=u64::try_from(lines.len()).unwrap_or(0))
-        .map(|h| d.remove(&h).map(|x| x.1).unwrap_or_default())
-        .collect();
-    Ok((lines, diffs))
+/// A blocks file with native's diffs, one entry per block in each list.
+struct Pair {
+    path: String,
+    lines: Vec<String>,
+    diffs: Vec<Vec<hl_node_convert::node::BookDiff>>,
+    /// (height, block time of the diffs in ms).
+    ids: Vec<(u64, u64)>,
+}
+
+impl Pair {
+    /// Reads the two files; the first block is height `snapshot + 1`, as in
+    /// `replay`. Refuses no blocks and a height with no native diffs. Decodes
+    /// nothing: that would warm the code a cold trial measures.
+    fn load(bp: &str, dp: &str, snapshot: u64) -> Result<Self, String> {
+        let lines: Vec<String> = std::fs::read_to_string(bp)
+            .map_err(|e| format!("{bp}: {e}"))?
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_owned)
+            .collect();
+        if lines.is_empty() {
+            return Err(format!("{bp}: no blocks"));
+        }
+        let f = std::fs::File::open(dp).map_err(|e| format!("{dp}: {e}"))?;
+        let mut native = load_native_diffs(BufReader::new(f)).map_err(|e| format!("{dp}: {e}"))?;
+        let mut diffs = Vec::with_capacity(lines.len());
+        let mut ids = Vec::with_capacity(lines.len());
+        for i in 0..lines.len() {
+            let height = height_at(snapshot, i).map_err(|e| format!("{bp}: {e}"))?;
+            let (ms, d) = native
+                .remove(&height)
+                .ok_or_else(|| format!("{dp}: {}", ReplayError::NoNativeDiffs { height }))?;
+            diffs.push(d);
+            ids.push((height, ms));
+        }
+        Ok(Self {
+            path: bp.to_owned(),
+            lines,
+            diffs,
+            ids,
+        })
+    }
+
+    fn undecodable(&self, i: usize, e: &hl_block::BlockError) -> String {
+        format!("{}: height {}: {e}", self.path, self.ids[i].0)
+    }
+
+    /// Every line decodes and has the block time of its diffs. Decodes the
+    /// whole file, so it runs after the measured blocks.
+    fn check_aligned(&self) -> Result<(), String> {
+        for (i, (line, &(height, diffs_ms))) in self.lines.iter().zip(&self.ids).enumerate() {
+            let block = hl_block::decode_block(line).map_err(|e| self.undecodable(i, &e))?;
+            let block_ms = block.time_ns / 1_000_000;
+            if block_ms != diffs_ms {
+                let e = Misaligned {
+                    height,
+                    block_ms,
+                    diffs_ms,
+                };
+                return Err(format!("{}: {e}", self.path));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One cold-or-warm trial in this (fresh) process.
 fn warm_trial(a: &Args) -> ExitCode {
+    match run_trial(a) {
+        Ok(csv) => {
+            print!("{csv}");
+            ExitCode::SUCCESS
+        }
+        Err((1, e)) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+        Err((_, e)) => usage(&e),
+    }
+}
+
+/// The trial's CSV rows, or (exit code, why there are none).
+fn run_trial(a: &Args) -> Result<String, (u8, String)> {
     use p2_node::warmbench::{hot, steps};
+    let usage = |e: &str| Err((2, e.to_owned()));
+    let run_error = |e: String| (1, e);
     let Some(config) = a.get("--config") else {
         return usage("--config");
     };
@@ -328,26 +531,27 @@ fn warm_trial(a: &Args) -> ExitCode {
     ) else {
         return usage("warm-trial needs --blocks --diffs --prewarm-blocks --prewarm-diffs");
     };
-    let (Ok(n), Ok(rounds), Ok(core)) = (
-        a.num("--n", None),
-        a.num("--prewarm", Some(20)),
-        a.num("--core", Some(0)),
-    ) else {
-        return usage("bad --n/--prewarm/--core");
-    };
+    let num = |k, default| a.num(k, default).map_err(|e| (2, e));
+    let n = num("--n", None)?;
+    let rounds = num("--prewarm", Some(20))?;
+    let core = num("--core", Some(0))?;
+    let snapshot = num("--snapshot-height", Some(0))?;
+    let prewarm_snapshot = num("--prewarm-snapshot-height", Some(0))?;
+    if n == 0 {
+        return usage("--n must be at least 1");
+    }
+    if prewarm_on && rounds == 0 {
+        return usage("--prewarm 0 does not prewarm: use --config cold or warm-no-prewarm");
+    }
     let Ok(core) = usize::try_from(core) else {
         return usage("--core");
     };
     // Loading input is not part of any configuration: every trial reads its
     // files before the first measured block.
-    let (lines, diffs) = match load_pair(bp, dp) {
-        Ok(x) => x,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(1);
-        }
-    };
-    let n = usize::try_from(n).unwrap_or(usize::MAX).min(lines.len());
+    let measured = Pair::load(bp, dp, snapshot).map_err(run_error)?;
+    let n = usize::try_from(n)
+        .unwrap_or(usize::MAX)
+        .min(measured.lines.len());
     let mut times = Vec::with_capacity(n);
     let mut pin_state = "off".to_owned();
     if pin {
@@ -366,35 +570,37 @@ fn warm_trial(a: &Args) -> ExitCode {
         .map_or("none".to_owned(), |x| format!("{:?}", x.backing()));
     let mut sink = 0u64;
     if prewarm_on {
-        let (pl, pd) = match load_pair(pbp, pdp) {
-            Ok(x) => x,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
-        };
+        let set = Pair::load(pbp, pdp, prewarm_snapshot).map_err(run_error)?;
         for _ in 0..rounds {
             let mut book = hl_book_ref::Book::new();
-            for (l, d) in pl.iter().zip(&pd) {
+            for (i, (l, d)) in set.lines.iter().zip(&set.diffs).enumerate() {
                 sink ^= hot(
                     l,
                     d,
                     &mut book,
                     arena.as_mut().map(hl_warm::Arena::as_mut_slice),
                 )
+                .map_err(|e| (1, set.undecodable(i, &e)))?
                 .1;
             }
         }
     }
     let mut book = hl_book_ref::Book::new();
     let before = hl_warm::ThreadUsage::now().ok();
-    for (l, d) in lines.iter().zip(&diffs).take(n) {
+    for (i, (l, d)) in measured
+        .lines
+        .iter()
+        .zip(&measured.diffs)
+        .take(n)
+        .enumerate()
+    {
         let (ns, c) = hot(
             l,
             d,
             &mut book,
             arena.as_mut().map(hl_warm::Arena::as_mut_slice),
-        );
+        )
+        .map_err(|e| (1, measured.undecodable(i, &e)))?;
         sink ^= c;
         times.push(ns);
     }
@@ -409,17 +615,24 @@ fn warm_trial(a: &Args) -> ExitCode {
         }
         _ => "na,na,na".to_owned(),
     };
+    // Checked after the measured blocks, the prewarm set read again for it, so
+    // that the check changes neither the code nor the heap they ran on.
+    measured.check_aligned().map_err(run_error)?;
+    if prewarm_on {
+        Pair::load(pbp, pdp, prewarm_snapshot)
+            .and_then(|set| set.check_aligned())
+            .map_err(run_error)?;
+    }
     let mut out = String::new();
     for (i, t) in times.iter().enumerate() {
         let _ = writeln!(out, "{config},{i},{t},{pin_state},{backing},{usage},{sink}");
     }
-    print!("{out}");
-    ExitCode::SUCCESS
+    Ok(out)
 }
 
 /// Native's own per-block `apply_duration` (from `node_fast_block_times`).
 fn native_times(a: &Args) -> ExitCode {
-    let Some(path) = a.0.get(1) else {
+    let Some(path) = a.files.first() else {
         return usage("native-times needs a file");
     };
     let text = match std::fs::read_to_string(path) {
@@ -442,6 +655,10 @@ fn native_times(a: &Args) -> ExitCode {
                 return ExitCode::from(1);
             }
         }
+    }
+    if v.is_empty() {
+        eprintln!("{path}: no blocks");
+        return ExitCode::from(1);
     }
     let contiguous = v
         .windows(2)

@@ -617,3 +617,34 @@ fn a_partial_location_in_the_observation_file_exits_2_naming_the_line() {
     assert_eq!(o.stdout.len(), 0);
     assert!(stderr(&o).contains("line 2"), "{}", stderr(&o));
 }
+
+#[test]
+fn a_strict_pass_over_other_files_is_refused() {
+    let obs = [node(10, 1_000, 5, 0), ws(1_000, 50)];
+    // Another hour, another date, no file at all, and a path that names no hour.
+    for lines in [
+        vec![file("/data/hourly/20250727/9")],
+        vec![file("/data/hourly/20250728/8")],
+        vec![],
+        vec![file("/data/one-file.jsonl")],
+    ] {
+        let e = drop_from(&lines, &obs).expect_err("not covered");
+        assert!(e.to_string().contains("did not cover 20250727/8"), "{e}");
+    }
+    // One hour covered and one not.
+    let two = [obs[0], node_in(DATE, 9, 11, 1_070, 6, 0)];
+    let e = drop_from(&[file(PATH)], &two).expect_err("hour 9 not covered");
+    assert!(e.to_string().contains("did not cover 20250727/9"), "{e}");
+    // Covered: files beyond the observed ones are no problem.
+    let more = [file(PATH), file("/data/hourly/20250727/9")];
+    assert!(drop_from(&more, &obs).is_ok());
+}
+
+#[test]
+fn a_strict_pass_over_another_hour_exits_2_with_no_summary() {
+    let obs = [node(10, 1_000, 5, 0), ws(1_000, 50)];
+    let o = run("other-hour", &obs, &[file("/data/hourly/20250727/9")]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(o.stdout.is_empty());
+    assert!(stderr(&o).contains("did not cover"), "{}", stderr(&o));
+}
