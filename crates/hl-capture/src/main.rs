@@ -79,8 +79,8 @@
 //! look. After three failed looks in a row, a later file that opens is taken
 //! and the ones left out are counted in `files_skipped`; a run with that
 //! above 0 has a hole (files in a directory that cannot be listed are unknown
-//! and only show as `look_errors`).With no file to follow yet, such an error ends the run.
-//! When a newer file is found, the old one is read to its end once
+//! and only show as `look_errors`). With no file to follow yet, such an error
+//! ends the run. When a newer file is found, the old one is read to its end once
 //! more before the switch, so a line appended to it during the look is not
 //! lost. What the switching
 //! poll reads from a new file may be stamped up to that much late, so it is

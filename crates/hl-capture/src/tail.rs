@@ -397,8 +397,9 @@ impl NodeTailer {
     /// file, the old one is read to its end once more before the switch, so
     /// what the node appended to it up to the moment the new file was seen
     /// is kept. When several newer files exist, each look switches to the
-    /// oldest of them, so none is left out. (What it appends to the old file after that is not read:
-    /// the node is taken to finish a file before it starts the next.) Every other poll is `read` calls on the open
+    /// oldest of them, so none is left out. (What the node appends to the
+    /// old file after that is not read: the node is taken to finish a file
+    /// before it starts the next.) Every other poll is `read` calls on the open
     /// file and nothing else: it does not allocate, lines being parsed in
     /// place from the read buffer or the splitter's reserved buffer.
     pub fn poll_into<S: ObservationSink + ?Sized>(
