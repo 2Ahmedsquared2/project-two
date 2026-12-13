@@ -6,8 +6,9 @@
 //! limit leg handed to a book, in execution order (tx file order, then leg
 //! array order), whether the leg then rests, fills, is dropped as an IOC
 //! remainder or is rejected as a crossing ALO. The new leg of a modify takes a
-//! fresh oid. A tx with an `error`, a cancel, a trigger leg and a leg rejected
-//! before its book (tick/lot, unknown asset or tif) take none.
+//! fresh oid. A tx with an `error`, a cancel (by oid or cloid), a trigger leg, a
+//! leg rejected before its book (tick/lot, unknown asset or tif), an action that
+//! does not parse and an action of any other type take none.
 //!
 //! This is an assumption, not Hyperliquid's known rule. `ACTION_ORDERING.md`
 //! §5.2: "**UNVERIFIED** the exact assignment rule and what else consumes
@@ -16,19 +17,26 @@
 //! says that the code and the hand-built vector agree, nothing about the venue.
 //!
 //! What the golden data can pin: `replay.jsonl` shows oids only for orders that
-//! rest at the end of a block (1, 2, 3, 7, 8, 10, 11). Oids 4, 5, 6 and 9 are
-//! pinned by the gaps they leave; 12 is the last and leaves no trace, so only
-//! the hand-written table covers it. Trigger and rejected legs are not in the
-//! vector; a synthetic case covers them. `golden/node/` cannot pin the rule: it
-//! has no raw actions, and its oids are hand-picked inputs. The other users of
-//! oids are out of scope: `hl-book-ref` is handed its oids, and `hl-exec` has
-//! its own counter and tests.
+//! rest at the end of a block (1, 2, 3, 7, 8, 10, 11). The gaps fix how many
+//! oids the legs in between took (4 to 6: three among four legs; 9: one), not
+//! which leg took which. So the books refute a rule that differs for one kind of
+//! leg, but not one where two differences cancel out: that the rejected ALO took
+//! an oid and the errored tx did not rests on the hand-written table `PINNED`,
+//! not on the books. So does oid 12, the last, which leaves no trace.
+//!
+//! The vector has one asset, one leg per tx, and no trigger leg, leg rejected
+//! before its book, plain cancel, other action type or malformed action. The
+//! synthetic cases at the end cover those. Block `ops`, which raw-action replay
+//! ignores, are not covered. `golden/node/` cannot pin the rule: it has no raw
+//! actions, and its oids are hand-picked inputs. The other users of oids are out
+//! of scope: `hl-book-ref` is handed its oids, and `hl-exec` has its own counter
+//! and tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use book_check::replay::{OidRule, ReplayConfig, Replayer};
+use book_check::replay::{OidRule, ReplayConfig, ReplayStats, Replayer};
 use hl_book_ref::{Px, Side};
 use hl_dataset::action::{self, Action, LimitTif, OrderKind, OrderWire};
 use hl_dataset::{AssetMeta, Block, BookState, RawJson, Reader, Tx};
@@ -184,14 +192,15 @@ fn legs_and_code_oids(g: &Golden) -> (Vec<Leg>, Vec<Option<u64>>) {
     (legs, oids)
 }
 
-/// The rule written a second time, independently of the code: count from 1,
-/// one oid per leg unless its tx errored. `flipped` inverts the treatment of
-/// one kind of leg, which gives the rival rules.
-fn assign(legs: &[Leg], flipped: Option<Kind>) -> Vec<Option<u64>> {
+/// The rule written a second time: count from 1, one oid per leg unless its tx
+/// errored. The counting is independent of the code; the `RejectedAlo` kind is
+/// not, it comes from the replayer's own stats. `flipped` inverts the treatment
+/// of those kinds of leg, which gives the rival rules.
+fn assign(legs: &[Leg], flipped: &[Kind]) -> Vec<Option<u64>> {
     let mut next = 1;
     legs.iter()
         .map(|l| {
-            let takes = (l.kind != Kind::ErroredTx) != (flipped == Some(l.kind));
+            let takes = (l.kind != Kind::ErroredTx) != flipped.contains(&l.kind);
             takes.then(|| {
                 next += 1;
                 next - 1
@@ -201,8 +210,8 @@ fn assign(legs: &[Leg], flipped: Option<Kind>) -> Vec<Option<u64>> {
 }
 
 /// Checks an assignment against the recorded books alone: an oid first seen
-/// after block h must belong to a leg of block h on that side and price.
-/// Returns the oids anchored this way.
+/// after block h must belong to a leg of block h on that side and price. Two
+/// legs alike in all three are not told apart. Returns the oids anchored this way.
 fn anchor(g: &Golden, legs: &[Leg], oids: &[Option<u64>]) -> Result<BTreeSet<u64>, String> {
     let mut seen = BTreeSet::new();
     for book in &g.books {
@@ -244,16 +253,17 @@ fn the_assumed_rule_the_code_and_the_golden_vector_agree_leg_by_leg() {
         .map(|(l, oid)| (l.height, l.user.as_str(), *oid))
         .collect();
     assert_eq!(by_code, PINNED, "the oid rule or the vector changed");
-    assert_eq!(assign(&legs, None), code);
+    assert_eq!(assign(&legs, &[]), code);
     assert_eq!(
         anchor(&g, &legs, &code),
         Ok(BTreeSet::from([1, 2, 3, 7, 8, 10, 11]))
     );
 }
 
-/// The pin is live: every rival rule contradicts the recorded books.
+/// The pin is live: a rule that treats one kind of leg differently contradicts
+/// the recorded books. Rules that differ in two ways may not, see below.
 #[test]
-fn the_golden_books_refute_every_rival_rule() {
+fn the_golden_books_refute_every_single_kind_rival() {
     let g = load(&golden_text());
     let (legs, _) = legs_and_code_oids(&g);
     for kind in [
@@ -264,8 +274,35 @@ fn the_golden_books_refute_every_rival_rule() {
         Kind::Plain,
     ] {
         assert!(legs.iter().any(|l| l.kind == kind), "no {kind:?} leg");
-        let rival = assign(&legs, Some(kind));
+        let rival = assign(&legs, &[kind]);
         assert!(anchor(&g, &legs, &rival).is_err(), "{kind:?}: {rival:?}");
+    }
+}
+
+/// Known limit of the golden books: they fix how many oids the unseen legs took,
+/// not which leg took which. These two wrong assignments fit the books as well
+/// as the assumed rule does; `PINNED` is what rules them out.
+#[test]
+fn the_golden_books_cannot_tell_compensating_rivals_apart() {
+    let g = load(&golden_text());
+    let (legs, code) = legs_and_code_oids(&g);
+
+    // The rejected ALO takes none and the errored tx takes one.
+    let compensating = assign(&legs, &[Kind::RejectedAlo, Kind::ErroredTx]);
+    assert_eq!((compensating[3], compensating[4]), (None, Some(4)));
+
+    // Oids 9 and 10 swapped inside block 5.
+    let mut swapped = code.clone();
+    swapped.swap(9, 10);
+    assert_eq!((swapped[9], swapped[10]), (Some(10), Some(9)));
+
+    for rival in [compensating, swapped] {
+        assert_ne!(rival, code);
+        assert_eq!(
+            anchor(&g, &legs, &rival),
+            anchor(&g, &legs, &code),
+            "{rival:?}"
+        );
     }
 }
 
@@ -288,30 +325,112 @@ fn a_perturbed_vector_is_caught() {
     assert_eq!(code, (1..=13).map(Some).collect::<Vec<_>>());
 }
 
-/// Synthetic, not golden: the vector has no leg that is refused before it
-/// reaches a book.
+/// An `order` action with the given legs, each (asset, price, size, type).
+fn order(legs: &[(u32, &str, &str, &str)]) -> Tx {
+    let legs: Vec<_> = legs
+        .iter()
+        .map(|(a, p, s, t)| {
+            format!(r#"{{"a":{a},"b":true,"p":"{p}","s":"{s}","r":false,"t":{t}}}"#)
+        })
+        .collect();
+    let legs = legs.join(",");
+    tx(
+        "0xa",
+        &format!(r#"{{"type":"order","orders":[{legs}],"grouping":"na"}}"#),
+    )
+}
+
+const GTC: &str = r#"{"limit":{"tif":"Gtc"}}"#;
+
+/// A name, the tx, and the counter that shows which path it took.
+type Case = (&'static str, Tx, fn(&ReplayStats) -> u64);
+
+/// Synthetic, not golden: the vector has none of these. Each case names the
+/// counter that shows the replayer took the path meant.
 #[test]
-fn legs_that_never_reach_a_book_take_no_oid() {
+fn what_never_reaches_a_book_takes_no_oid() {
     let g = load(&golden_text());
-    let limit = r#"{"limit":{"tif":"Gtc"}}"#;
-    for (name, asset, px, t) in [
+    let trigger = r#"{"trigger":{"isMarket":true,"triggerPx":"99","tpsl":"sl"}}"#;
+    let unknown_tif = r#"{"limit":{"tif":"Nope"}}"#;
+    let cases: [Case; 10] = [
+        ("trigger", order(&[(0, "99", "1", trigger)]), |s| {
+            s.trigger_legs_skipped
+        }),
+        ("off-tick price", order(&[(0, "99.05", "1", GTC)]), |s| {
+            s.legs_invalid_tick_lot
+        }),
+        ("off-lot size", order(&[(0, "99", "0.000001", GTC)]), |s| {
+            s.legs_invalid_tick_lot
+        }),
+        ("zero size", order(&[(0, "99", "0", GTC)]), |s| {
+            s.legs_invalid_tick_lot
+        }),
+        ("unknown asset", order(&[(7, "99", "1", GTC)]), |s| {
+            s.legs_unknown_asset
+        }),
+        ("unknown tif", order(&[(0, "99", "1", unknown_tif)]), |s| {
+            s.legs_unknown_tif
+        }),
         (
-            "trigger",
-            0,
-            "99",
-            r#"{"trigger":{"isMarket":true,"triggerPx":"99","tpsl":"sl"}}"#,
+            "cancel by oid",
+            tx("0xa", r#"{"type":"cancel","cancels":[{"a":0,"o":1}]}"#),
+            |s| s.cancel_by_oid_unresolved,
         ),
-        ("off-tick price", 0, "99.05", limit),
-        ("unknown asset", 7, "99", limit),
-        ("unknown tif", 0, "99", r#"{"limit":{"tif":"Nope"}}"#),
-    ] {
-        let action = format!(
-            r#"{{"type":"order","orders":[{{"a":{asset},"b":true,"p":"{px}","s":"1","r":false,"t":{t}}}],"grouping":"na"}}"#
-        );
-        assert_eq!(next_oid(&g.assets, &[(1, tx("0xa", &action))]), 1, "{name}");
+        (
+            "cancel by a cloid that does not rest",
+            tx(
+                "0xa",
+                r#"{"type":"cancelByCloid","cancels":[{"asset":0,"cloid":"0xa1"}]}"#,
+            ),
+            |s| s.cancel_by_cloid_unresolved,
+        ),
+        (
+            "other action type",
+            tx("0xa", r#"{"type":"updateLeverage","asset":0}"#),
+            |s| s.other_actions.values().sum(),
+        ),
+        (
+            "malformed order",
+            tx("0xa", r#"{"type":"order","orders":[{"a":0}]}"#),
+            |s| s.parse_failures,
+        ),
+    ];
+    for (name, tx, counter) in cases {
+        let txs = [(1, tx)];
+        assert_eq!(counter(replay(&g.assets, &txs).stats()), 1, "{name}: path");
+        assert_eq!(next_oid(&g.assets, &txs), 1, "{name}");
     }
-    let valid = format!(
-        r#"{{"type":"order","orders":[{{"a":0,"b":true,"p":"99","s":"1","r":false,"t":{limit}}}],"grouping":"na"}}"#
-    );
-    assert_eq!(next_oid(&g.assets, &[(1, tx("0xa", &valid))]), 2);
+    let valid = order(&[(0, "99", "1", GTC)]);
+    assert_eq!(next_oid(&g.assets, &[(1, valid)]), 2);
+}
+
+/// Synthetic, not golden: every tx of the vector has one leg.
+#[test]
+fn legs_of_one_action_take_oids_in_array_order() {
+    let g = load(&golden_text());
+    let txs = [(1, order(&[(0, "98", "1", GTC), (0, "99", "1", GTC)]))];
+    let r = replay(&g.assets, &txs);
+    let oid_at = |px| {
+        r.book(0).unwrap().level(Side::Bid, Px(px)).unwrap().orders[0]
+            .0
+             .0
+    };
+    assert_eq!((oid_at(980), oid_at(990)), (1, 2));
+    assert_eq!(next_oid(&g.assets, &txs), 3);
+}
+
+/// Synthetic, not golden: the vector has one asset. A counter per book would
+/// give the probe on asset 0 oid 1.
+#[test]
+fn all_books_share_one_counter() {
+    let mut assets = load(&golden_text()).assets;
+    let second = AssetMeta {
+        asset_index: 1,
+        name: "SECOND".to_owned(),
+        ..assets[0].clone()
+    };
+    assets.push(second);
+    let txs = [(1, order(&[(1, "99", "1", GTC)]))];
+    assert_eq!(replay(&assets, &txs).stats().legs_rested, 1);
+    assert_eq!(next_oid(&assets, &txs), 2);
 }
