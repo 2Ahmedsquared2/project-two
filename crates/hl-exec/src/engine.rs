@@ -122,6 +122,8 @@ pub enum ResyncError {
     UnknownAsset(usize, Asset),
     /// A `New` for an oid that already rests.
     DuplicateOid(usize, Oid),
+    /// A `New` with the largest possible oid: none is left to assign next.
+    NoOidLeft(usize, Oid),
     /// An `Update` / `Remove` for an oid that does not rest.
     UnknownOid(usize, Oid),
     /// An `Update` to size 0 (a full fill) whose `Remove` does not follow in
@@ -756,18 +758,21 @@ impl Engine {
             cloid_journal,
             ..
         } = self;
+        let mut back: Vec<(Oid, u32, u32)> = Vec::new();
         for &b in touched.iter() {
             books[ix(b)].rollback(|r| match r {
                 Restored::Unrested(n) => {
-                    // Not if another book's rollback already put it back.
-                    if oids.get(&n.oid).is_some_and(|&(ob, _)| ob == b) {
-                        oids.remove(&n.oid);
-                    }
+                    oids.remove(&n.oid);
                 }
-                Restored::Back(n, slot) => {
-                    oids.insert(n.oid, (b, slot));
-                }
+                Restored::Back(n, slot) => back.push((n.oid, b, slot)),
             });
+        }
+        // Native's diffs can move an oid between books and back, so which
+        // orders rest is known only once every book is rolled back.
+        for (oid, b, slot) in back {
+            if books[ix(b)].node(slot).is_some_and(|n| n.oid == oid) {
+                oids.insert(oid, (b, slot));
+            }
         }
         // Undo the block's cloid index changes newest first, so an entry a
         // new order overwrote comes back too.
@@ -816,6 +821,8 @@ impl Engine {
                     if self.oids.contains_key(&d.oid) {
                         return Err(ResyncError::DuplicateOid(i, d.oid));
                     }
+                    let after = d.oid.0.checked_add(1);
+                    let after = after.ok_or(ResyncError::NoOidLeft(i, d.oid))?;
                     let anchor = match insert_before {
                         Some(a) => Some(
                             self.oids
@@ -842,7 +849,7 @@ impl Engine {
                         )
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
                     self.index_rest(b, slot, d.user, d.cloid, d.oid);
-                    self.next_oid = self.next_oid.max(d.oid.0.saturating_add(1));
+                    self.next_oid = self.next_oid.max(after);
                 }
                 DiffKind::Update { orig, new } => {
                     let (slot, sz) = self.named_by(i, b, d)?;

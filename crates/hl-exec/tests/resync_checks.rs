@@ -8,6 +8,7 @@ use hl_exec::{
     Asset, BookDiff, CancelReq, Capacity, Cloid, DiffKind, Engine, EngineConfig, ModifyReq, Oid,
     OrderRef, OrderReq, OrderStatus, Px, RestingOrder, Side, Sz, Tif, User, UserAction,
 };
+use proptest::prelude::*;
 
 const CAP: Capacity = Capacity {
     orders: 256,
@@ -167,6 +168,9 @@ fn update_to_zero_without_its_remove_is_an_error() {
     assert_eq!(resync_err(&[diff(upd(5, 2)), diff(upd(2, 0))]), want(1));
     // Nothing but the remove may follow on that order.
     assert_eq!(resync_err(&[diff(upd(5, 0)), diff(upd(5, 2))]), want(0));
+    // Not even when its remove comes after that.
+    let refilled = [diff(upd(5, 0)), diff(upd(5, 2)), diff(DiffKind::Remove)];
+    assert_eq!(resync_err(&refilled), want(0));
     // Two makers filled, one removed: the other one is named.
     let other = BookDiff {
         user: user(2),
@@ -269,6 +273,140 @@ fn failed_resync_leaves_the_block_start() {
         e.execute_block(4, &[cancel]).statuses,
         [OrderStatus::Cancelled]
     );
+}
+
+/// An oid the diffs move to another book and then remove there comes back too.
+#[test]
+fn failed_resync_restores_an_oid_that_left_both_books() {
+    let mut e = engine();
+    let (start, count) = (rows(&e), e.order_count());
+    let there = BookDiff {
+        user: user(1),
+        ..fresh(1, 0)
+    };
+    let gone = BookDiff {
+        kind: DiffKind::Remove,
+        ..there
+    };
+    let bad = BookDiff { asset: 9, ..gone };
+    assert_eq!(
+        e.resync(&[diff(DiffKind::Remove), there, gone, bad]),
+        Err(ResyncError::UnknownAsset(3, 9))
+    );
+    assert_eq!(rows(&e), start);
+    assert_eq!(e.order_count(), count);
+    assert!(e.check_invariants());
+    assert_eq!(cancel(&mut e, 0, 1, 0), OrderStatus::Cancelled);
+}
+
+fn cancel(e: &mut Engine, asset: Asset, who: u8, oid: u64) -> OrderStatus {
+    let target = OrderRef::Oid(Oid(oid));
+    e.execute_block(
+        5,
+        &[UserAction::Cancel {
+            user: user(who),
+            cancels: &[CancelReq { asset, target }],
+        }],
+    )
+    .statuses[0]
+}
+
+/// The user of an oid in the random test.
+fn owner(oid: u64) -> u8 {
+    u8::try_from(oid).unwrap() + 1
+}
+
+/// Oids 0 to 5: three bids on each asset, in one queue at 100.
+fn two_queues() -> Engine {
+    let mut e = Engine::new(&[0, 1], CAP, EngineConfig::default());
+    for oid in 0..6u64 {
+        let asset = Asset::from(oid >= 3);
+        place(&mut e, owner(oid), leg(asset, Side::Bid, 100, 2));
+    }
+    e.execute_block(2, &[]);
+    e
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Oids that leave a book, rest in either one and leave again, in any
+    /// order: undoing the block gives back the same queues and an index that
+    /// finds every order, after an error and after a resync that worked.
+    #[test]
+    fn undone_moves_between_books_restore_queues_and_index(
+        steps in prop::collection::vec((0..8u64, 0..2u32, 99..101u64), 1..24),
+        own in 0..6u64,
+        resync_first in any::<bool>(),
+    ) {
+        let mut e = two_queues();
+        let (start, start_oid) = (rows(&e), e.next_oid());
+        // Where each oid rests now. A step takes it out, or rests it.
+        let mut at: Vec<Option<(Asset, u64)>> =
+            (0..8u64).map(|o| (o < 6).then_some((Asset::from(o >= 3), 100))).collect();
+        let mut native = Vec::new();
+        for (oid, asset, px) in steps {
+            let here = &mut at[usize::try_from(oid).unwrap()];
+            let (asset, px, kind) = if let Some((a, p)) = here.take() {
+                (a, p, DiffKind::Remove)
+            } else {
+                *here = Some((asset, px));
+                (asset, px, DiffKind::New { sz: Sz(1), insert_before: None })
+            };
+            native.push(BookDiff {
+                asset,
+                user: user(owner(oid)),
+                oid: Oid(oid),
+                side: Side::Bid,
+                px: Px(px),
+                kind,
+                cloid: None,
+            });
+        }
+        // The engine's own block changes the books first.
+        prop_assert_eq!(
+            cancel(&mut e, Asset::from(own >= 3), owner(own), own),
+            OrderStatus::Cancelled
+        );
+        if resync_first {
+            prop_assert_eq!(e.resync(&native), Ok(()));
+            prop_assert!(e.check_invariants());
+        }
+        let n = native.len();
+        native.push(BookDiff { asset: 9, ..native[0] });
+        prop_assert_eq!(e.resync(&native), Err(ResyncError::UnknownAsset(n, 9)));
+        prop_assert!(e.check_invariants());
+        prop_assert_eq!(rows(&e), start);
+        prop_assert_eq!(e.next_oid(), start_oid);
+        // The corrected diffs apply without a reload.
+        native.pop();
+        let mut again = e.clone();
+        prop_assert_eq!(again.resync(&native), Ok(()));
+        prop_assert!(again.check_invariants());
+        prop_assert_eq!(again.order_count(), at.iter().flatten().count());
+        for oid in 0..6u64 {
+            prop_assert_eq!(
+                cancel(&mut e, Asset::from(oid >= 3), owner(oid), oid),
+                OrderStatus::Cancelled
+            );
+        }
+        prop_assert_eq!(e.order_count(), 0);
+    }
+}
+
+/// No oid is left after the largest one, as for a snapshot: the engine would
+/// give every later order the oid that already rests.
+#[test]
+fn a_new_with_the_largest_oid_is_an_error() {
+    let mut e = engine();
+    let start = rows(&e);
+    assert_eq!(
+        e.resync(&[fresh(0, 40), fresh(1, u64::MAX)]),
+        Err(ResyncError::NoOidLeft(1, Oid(u64::MAX)))
+    );
+    assert_eq!(rows(&e), start);
+    assert_eq!(e.resync(&[fresh(1, u64::MAX - 1)]), Ok(()));
+    assert_eq!(e.next_oid(), Oid(u64::MAX));
 }
 
 #[test]
