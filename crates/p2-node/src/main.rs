@@ -9,12 +9,13 @@ use std::time::Instant;
 
 use hl_warm::{lock_memory, pin_current_thread, GateConfig, LockOutcome, WarmGate};
 use p2_node::engines::{EchoEngine, NullEngine};
+use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine};
 use p2_node::replay::{load_native_diffs, ReplayBlock};
 use p2_node::timing::{run_passes, Timed, TimingConfig};
 
 const USAGE: &str = "usage:
   p2-node replay --blocks <replica_cmds file> --diffs <node_raw_book_diffs batch file> --snapshot-height <H>
-                 [--engine null|echo] [--passes N>=5] [--prewarm-passes N] [--window-blocks N]
+                 [--engine null|echo|hl-exec --grids FILE] [--passes N>=5] [--prewarm-passes N] [--window-blocks N]
                  [--core C] [--require-mlock] [--out DIR]
   p2-node gen --blocks N --actions K --seed S --out-blocks F --out-diffs F
   p2-node warm-trial --config cold|warm|warm-no-pin|warm-no-arena|warm-no-prewarm
@@ -118,9 +119,25 @@ fn replay(a: &Args) -> ExitCode {
         return usage("--prewarm-passes too large");
     };
     let engine = a.get("--engine").unwrap_or("null");
-    if !matches!(engine, "null" | "echo") {
-        return usage("--engine must be null or echo (hl-exec adapter lands with lane 1)");
+    if !matches!(engine, "null" | "echo" | "hl-exec") {
+        return usage("--engine must be null, echo or hl-exec");
     }
+    let grids: Vec<AssetGrid> = if engine == "hl-exec" {
+        let Some(path) = a.get("--grids") else {
+            return usage(
+                "--engine hl-exec needs --grids <JSON array of {asset,coin,pxDecimals,szDecimals}>",
+            );
+        };
+        match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+        {
+            Ok(g) => g,
+            Err(e) => return usage(&format!("--grids {path}: {e}")),
+        }
+    } else {
+        Vec::new()
+    };
 
     // Warm-up steps; the gate stays closed (and nothing is timed) until all pass.
     let t0 = Instant::now();
@@ -215,6 +232,13 @@ fn replay(a: &Args) -> ExitCode {
     let timed: Result<Timed, _> = match engine {
         "echo" => run_passes(
             &mut || EchoEngine::new(native.clone()),
+            &lines,
+            &blocks,
+            snapshot,
+            &cfg,
+        ),
+        "hl-exec" => run_passes(
+            &mut || HlExecEngine::new(&grids),
             &lines,
             &blocks,
             snapshot,
