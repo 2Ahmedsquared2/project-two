@@ -3,7 +3,10 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{text::parse_time_ns, Block, BlockError, Bundle, Outcome, Signature, SignedAction};
+use crate::{
+    strict::StrictValue, text::parse_time_ns, Block, BlockError, Bundle, Outcome, Signature,
+    SignedAction,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +47,7 @@ struct RawBundle {
 #[serde(deny_unknown_fields)]
 struct RawSigned {
     signature: Signature,
-    action: Value,
+    action: StrictValue,
     nonce: u64,
     #[serde(rename = "vaultAddress", default)]
     vault_address: Option<String>,
@@ -137,7 +140,8 @@ pub(crate) fn into_block(raw: Line) -> Result<Block, BlockError> {
         }
         let mut actions = Vec::with_capacity(rr.len());
         for (ai, (s, r)) in rb.signed_actions.into_iter().zip(rr).enumerate() {
-            let Some(Value::String(action_type)) = s.action.get("type").cloned() else {
+            let StrictValue(action) = s.action;
+            let Some(Value::String(action_type)) = action.get("type").cloned() else {
                 return Err(BlockError::ActionType {
                     bundle: bi,
                     action: ai,
@@ -145,7 +149,7 @@ pub(crate) fn into_block(raw: Line) -> Result<Block, BlockError> {
             };
             actions.push(SignedAction {
                 action_type,
-                action: s.action,
+                action,
                 nonce: s.nonce,
                 vault_address: s.vault_address,
                 expires_after: s.expires_after,

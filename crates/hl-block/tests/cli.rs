@@ -97,3 +97,42 @@ fn usage_exit_2() {
         Some(2)
     );
 }
+
+/// Audit B11: the valid blocks after a line that is not UTF-8 are counted.
+#[test]
+fn line_that_is_not_utf8_is_one_decode_error_and_exit_1() {
+    let text = std::fs::read_to_string(FIXTURE).unwrap();
+    let (first, rest) = text.split_once('\n').unwrap();
+    let mut bytes = format!("{first}\n").into_bytes();
+    bytes.extend_from_slice(b"\xff\xfe\n");
+    bytes.extend_from_slice(rest.as_bytes());
+    let d = std::env::temp_dir().join(format!("hlb-utf8-{}.jsonl", std::process::id()));
+    std::fs::write(&d, bytes).unwrap();
+    let o = bin()
+        .args(["census", "--json", d.to_str().unwrap()])
+        .output()
+        .unwrap();
+    std::fs::remove_file(&d).unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["blocks"], 3, "{v}");
+    let errors = v["decode_errors"].as_object().unwrap();
+    assert_eq!(errors.len(), 1, "{v}");
+    assert!(errors.values().all(|n| n == 1), "{v}");
+}
+
+/// The header says an I/O error exits 2. Reading a directory opened as stdin
+/// fails with EISDIR.
+#[cfg(unix)]
+#[test]
+fn read_error_exits_2() {
+    let dir = std::fs::File::open(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let o = bin().args(["census", "-"]).stdin(dir).output().unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "");
+}
