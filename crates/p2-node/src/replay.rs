@@ -258,6 +258,8 @@ pub struct Replay {
     pub blocks_with_unsupported: u64,
     /// Blocks mismatched and resynced from native diffs.
     pub resynced: u64,
+    /// Native diffs the engine could not apply while resyncing.
+    pub resync_errors: u64,
     /// Whether the end-state check against native's translated snapshot ran
     /// (set by the caller; without it the verdict is "per-block outputs
     /// matched", never "state identical").
@@ -399,6 +401,7 @@ impl Replay {
                 }
                 self.resynced += 1;
                 engine.resync(b.height, b.native_diffs());
+                self.resync_errors = engine.resync_errors();
             }
         }
     }
@@ -418,8 +421,8 @@ impl Replay {
         );
         let _ = writeln!(
             s,
-            "blocks with an unsupported action {}, mismatched and resynced {}",
-            self.blocks_with_unsupported, self.resynced
+            "blocks with an unsupported action {}, mismatched and resynced {}, resync errors {}",
+            self.blocks_with_unsupported, self.resynced, self.resync_errors
         );
         let _ = writeln!(
             s,

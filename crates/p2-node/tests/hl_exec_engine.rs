@@ -149,3 +149,100 @@ fn statuses_echo_cloid_and_print_whole_sizes_like_native() {
         )
     );
 }
+
+fn run_vault(e: &mut HlExecEngine, action: &Value, vault: Option<&str>) -> ActionResult {
+    let ua = UserAction {
+        action_type: action["type"].as_str().unwrap(),
+        action,
+        nonce: 1,
+        user: Some(A),
+        vault_address: vault,
+        expires_after: None,
+    };
+    e.execute_block(1_000_000_000, &[ua]).results.remove(0)
+}
+
+#[test]
+fn vault_actions_are_unsupported() {
+    let mut e = engine();
+    let o = order(true, "100", "0.01", "Gtc");
+    assert_eq!(run_vault(&mut e, &o, Some(B)), ActionResult::Unsupported);
+    assert!(matches!(
+        run_vault(&mut e, &o, None),
+        ActionResult::Response(_)
+    ));
+}
+
+#[test]
+fn bad_grids_are_rejected_on_load() {
+    let grid = |asset, coin: &str, px| AssetGrid {
+        asset,
+        coin: coin.into(),
+        px_decimals: px,
+        sz_decimals: 2,
+    };
+    assert!(HlExecEngine::try_new(&[grid(0, "BTC", 1)]).is_ok());
+    assert!(HlExecEngine::try_new(&[grid(0, "BTC", 20)]).is_err());
+    assert!(HlExecEngine::try_new(&[grid(0, "BTC", 1), grid(0, "ETH", 1)]).is_err());
+    assert!(HlExecEngine::try_new(&[grid(0, "BTC", 1), grid(1, "BTC", 1)]).is_err());
+}
+
+#[test]
+fn alo_that_would_cross_is_not_a_fill() {
+    let mut e = engine();
+    run(&mut e, A, &order(false, "100", "0.01", "Gtc"));
+    let (r, d) = run(&mut e, B, &order(true, "100", "0.01", "Alo"));
+    // Alo never takes: either Unsupported (rejection string unguessed) or no fill diff.
+    if let ActionResult::Response(v) = &r {
+        assert!(!v.to_string().contains("filled"), "{v}");
+    }
+    assert!(d
+        .iter()
+        .all(|x| !matches!(x.raw_book_diff, DiffKind::Remove)));
+}
+
+#[test]
+fn cancel_by_cloid_removes_resting_order() {
+    let mut e = engine();
+    let cloid = "0x0000000000000000000000000000abcd";
+    let mut o = order(true, "100", "0.01", "Gtc");
+    o["orders"][0]["c"] = json!(cloid);
+    run(&mut e, A, &o);
+    let (r, d) = run(
+        &mut e,
+        A,
+        &json!({"type":"cancelByCloid","cancels":[{"asset":0,"cloid":cloid}]}),
+    );
+    assert!(matches!(r, ActionResult::Response(_)), "{r:?}");
+    assert!(matches!(d[0].raw_book_diff, DiffKind::Remove));
+}
+
+#[test]
+fn expired_action_is_rejected_like_native() {
+    let mut e = engine();
+    let o = order(true, "100", "0.01", "Gtc");
+    let ua = UserAction {
+        action_type: "order",
+        action: &o,
+        nonce: 1,
+        user: Some(A),
+        vault_address: None,
+        expires_after: Some(1),
+    };
+    let r = e.execute_block(1_000_000_000, &[ua]).results.remove(0);
+    assert_eq!(
+        r,
+        ActionResult::Response(json!({"status":"err","response":"Action already expired"}))
+    );
+}
+
+#[test]
+fn same_input_twice_gives_same_output() {
+    let go = || {
+        let mut e = engine();
+        let a = run(&mut e, A, &order(false, "100", "0.01", "Gtc"));
+        let b = run(&mut e, B, &order(true, "101", "0.02", "Gtc"));
+        format!("{a:?}{b:?}")
+    };
+    assert_eq!(go(), go());
+}
