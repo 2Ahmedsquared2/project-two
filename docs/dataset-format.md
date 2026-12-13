@@ -58,7 +58,9 @@ sign, exponent or whitespace is rejected.
 10000 + spot index), `name`, `sz_decimals`, `is_spot`, `max_price_decimals`
 (must match the rule above; the reader rejects a mismatch).
 
-Any other header key is preserved verbatim (`Header::extra`).
+Any other header key is preserved verbatim (`Header::extra`). Only the header
+has this: in a `block`, `l4_book` or `l2_book` record, and in every tx, op,
+level and order inside one, a key this document does not list is an error.
 
 ### `block`
 
@@ -112,7 +114,8 @@ first. Optional: `time_ms`, level `px` (audit string), order `user`.
 Aggregated book (public `l2Book`: `px`, `sz`, `n`) of one asset anchored to
 block `height`. `depth` is how many levels per side the source returns at most
 (20 for public `l2Book`); the checker then compares only the candidate's top
-`depth` levels. Without `depth` the record is the whole book.
+`depth` levels. `depth` is at least 1 and no side may hold more levels than it.
+Without `depth` the record is the whole book.
 
 ## Structural rules (enforced on read and write)
 
@@ -137,8 +140,10 @@ scripted sink faults and checks that whatever it finishes is readable.
 5. Every op and book names an asset declared in the header.
 6. Levels are strictly best-first; audit strings match their integers.
    An `l4_book` level's order sizes must sum to at most `u64::MAX` lots.
-7. Blank lines are ignored; a malformed line or unknown `kind` is reported
-   with its 1-based line number.
+   An `l2_book`'s `depth`, when given, is at least 1 and covers the levels of
+   each side.
+7. Blank lines are ignored; a malformed line, an unknown `kind` or an unknown
+   key in a non-header record is reported with its 1-based line number.
 
 ## Converting the public-data capture (`hl-convert`)
 
