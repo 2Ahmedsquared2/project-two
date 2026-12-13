@@ -34,18 +34,19 @@ const MAX_DEPTH: usize = 4;
 /// `(date, hour)` of an hourly file, see [`hourly_key`].
 pub(crate) type Key = (u32, u8);
 
-/// The first directory a walk could not read, and why.
-type Unread = Option<(PathBuf, std::io::Error)>;
+/// Every directory a walk could not read, each once, and why.
+type Unread = Vec<(PathBuf, std::io::Error)>;
 
 /// Calls `found` for every hourly file under `dir`. A directory it cannot
-/// read does not hide the files in the others: the walk goes on, and the
-/// first such error is kept in `unread`. What is not there is no error: the
+/// read does not hide the files in the others: the walk goes on, and its
+/// first error is kept in `unread`. What is not there is no error: the
 /// node has not created its output directory yet, or a directory was deleted
 /// between its listing and the look into it.
 fn walk(dir: &Path, depth: usize, found: &mut dyn FnMut(Key, PathBuf), unread: &mut Unread) {
+    let mut error = None;
     let mut failed = |e: std::io::Error| {
-        if e.kind() != std::io::ErrorKind::NotFound && unread.is_none() {
-            *unread = Some((dir.to_path_buf(), e));
+        if e.kind() != std::io::ErrorKind::NotFound && error.is_none() {
+            error = Some(e);
         }
     };
     let mut dirs = Vec::new();
@@ -66,6 +67,7 @@ fn walk(dir: &Path, depth: usize, found: &mut dyn FnMut(Key, PathBuf), unread: &
         }
         Err(e) => failed(e),
     }
+    unread.extend(error.map(|e| (dir.to_path_buf(), e)));
     if depth < MAX_DEPTH {
         for sub in dirs {
             walk(&sub, depth + 1, found, unread);
@@ -77,7 +79,7 @@ fn walk(dir: &Path, depth: usize, found: &mut dyn FnMut(Key, PathBuf), unread: &
 /// (numeric, so hour `10` is newer than hour `9`). `Ok(None)` when none.
 pub fn newest_hourly_file(root: &Path) -> std::io::Result<Option<PathBuf>> {
     let mut best: Option<(Key, PathBuf)> = None;
-    let mut unread = None;
+    let mut unread = Vec::new();
     walk(
         root,
         1,
@@ -88,17 +90,17 @@ pub fn newest_hourly_file(root: &Path) -> std::io::Result<Option<PathBuf>> {
         },
         &mut unread,
     );
-    match unread {
+    match unread.into_iter().next() {
         Some((_, e)) => Err(e),
         None => Ok(best.map(|(_, p)| p)),
     }
 }
 
 /// Every hourly file under `root` newer than `after` (all when `None`),
-/// oldest first, and the first directory that could not be read.
+/// oldest first, and every directory that could not be read.
 pub(crate) fn hourly_files_after(root: &Path, after: Option<Key>) -> (Vec<(Key, PathBuf)>, Unread) {
     let mut files = Vec::new();
-    let mut unread = None;
+    let mut unread = Vec::new();
     walk(
         root,
         1,
@@ -116,7 +118,7 @@ pub(crate) fn hourly_files_after(root: &Path, after: Option<Key>) -> (Vec<(Key, 
 /// The oldest hourly file newer than `after`.
 fn next_hourly_file(root: &Path, after: Option<Key>) -> std::io::Result<Option<PathBuf>> {
     let (files, unread) = hourly_files_after(root, after);
-    match unread {
+    match unread.into_iter().next() {
         Some((_, e)) => Err(e),
         None => Ok(files.into_iter().next().map(|(_, p)| p)),
     }
@@ -632,6 +634,16 @@ impl NodeTailer {
         if let SwitchState::Reading(sw) = self.switch {
             self.switch = SwitchState::Ready(sw);
         }
+    }
+
+    /// The files the scout handed over that no poll has switched to, oldest
+    /// first: at most one held here and one in the slot. For the end of a
+    /// capture, once the scout's thread has ended: they are not read any
+    /// more, see [`Scout::hand_back`](crate::Scout::hand_back).
+    pub fn take_unstarted(&mut self) -> Vec<PathBuf> {
+        let held = self.held.take().map(|c| c.path);
+        let slot = self.arrivals.as_mut().and_then(Arrivals::pop);
+        held.into_iter().chain(slot.map(|f| f.path)).collect()
     }
 
     /// True when the last [`Self::poll`] stopped at its read budget with

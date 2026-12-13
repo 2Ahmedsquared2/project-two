@@ -78,10 +78,10 @@
 //! most. A look that fails once a file is followed (a directory it cannot
 //! list, a newer file it cannot open) does not end the run: it is counted in
 //! `look_errors`, shown once as a `look_error` line, and tried again at the
-//! next look. After three failed tries at least `--rescan-ms` apart, a later
-//! file that opens is taken. Each one left out gets a `file_skipped` line and
-//! is counted in `files_skipped`, and so is every newer file seen but not
-//! opened when the run ends (also one that only waited its turn). A run with
+//! next look. Each directory and each file gets three tries at least
+//! `--rescan-ms` apart; then a later file that opens is taken. Each one left
+//! out gets a `file_skipped` line and is counted in `files_skipped`, and so is every newer file seen but not
+//! started when the run ends (also one that only waited its turn). A run with
 //! `files_skipped` above 0 has a hole. One with `look_errors` above 0 may have
 //! one and needs a check of the `look_error` lines: files in a directory that
 //! cannot be listed are unknown, so they are in no other counter, and they
@@ -349,6 +349,7 @@ fn run(args: &Args) -> std::io::Result<()> {
     let s = tail.stats();
     let (written, looks, look_errors, files_skipped) = match written {
         Ok((w, mut scout)) => {
+            scout.hand_back(tail.take_unstarted());
             scout.finish();
             report(&mut scout);
             let errors = scout.look_errors();

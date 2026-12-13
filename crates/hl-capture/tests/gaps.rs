@@ -163,7 +163,11 @@ fn every_switch_is_reported_when_the_next_hour_already_waits() {
             tail.request_rescan();
             // As the binary does: the report is taken after every poll.
             tail.poll_into(&mut || 1, &mut got).unwrap();
-            reports.extend(tail.take_switch().map(|s| {
+            let finished = tail.take_switch();
+            if finished.is_some_and(|s| s.lines == 20_000) {
+                assert!(tail.backlogged(), "hour 10 must not wait for a sleep");
+            }
+            reports.extend(finished.map(|s| {
                 (
                     s.lines,
                     s.first_block_number.unwrap(),
@@ -341,6 +345,100 @@ mod tries {
         assert_eq!(r.after(Duration::from_millis(1)), [1, 2, 3, 4]);
         assert_eq!(r.scout.files_skipped(), 0);
         mode(&bad, 0o700);
+    }
+
+    /// Hour 9 stays locked. Hour 10 is locked only for the look that gives
+    /// up on hour 9: that is its first failure, not its third.
+    #[test]
+    fn an_hour_locked_only_for_the_look_that_gives_up_on_another_is_read() {
+        let mut r = Rig::new();
+        if locked_hour(r.dir.path(), "9", &node_line(1)).is_none() {
+            return;
+        }
+        let ten = hour(r.dir.path(), "20261119", "10", &node_line(2));
+        hour(r.dir.path(), "20261119", "11", &node_line(3));
+        assert_eq!(r.after(EVERY), NONE);
+        assert_eq!(r.after(EVERY), NONE);
+        mode(&ten, 0o000);
+        assert_eq!(r.after(EVERY), NONE, "hour 10 has tries left");
+        mode(&ten, 0o600);
+        r.after(EVERY);
+        assert_eq!(r.after(Duration::from_millis(1)), [2, 3]);
+        assert_eq!(r.scout.files_skipped(), 1);
+    }
+
+    /// Two dates on either side of each other, so that whichever one the
+    /// walk lists first, each is once the older fault and once the newer.
+    const ORDERS: [(&str, &str); 2] = [("20261117", "20261120"), ("20261120", "20261117")];
+
+    #[test]
+    fn every_unreadable_directory_is_named_once() {
+        for (first, second) in ORDERS {
+            let mut r = Rig::new();
+            let Some(one) = locked_date(r.dir.path(), first) else {
+                return;
+            };
+            let name = |p: &Path| format!("{}: ", p.display());
+            for _ in 0..4 {
+                r.after(EVERY);
+            }
+            let seen = r.scout.take_problems();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!(seen[0].starts_with(&name(&one)), "{seen:?}");
+
+            let two = locked_date(r.dir.path(), second).unwrap();
+            let before = r.scout.look_errors();
+            for _ in 0..4 {
+                r.after(EVERY);
+            }
+            let seen = r.scout.take_problems();
+            assert_eq!(seen.len(), 1, "{first} then {second}: {seen:?}");
+            assert!(seen[0].starts_with(&name(&two)), "{seen:?}");
+            assert_eq!(r.scout.look_errors(), before + 4, "one per look");
+            mode(&one, 0o700);
+            mode(&two, 0o700);
+        }
+    }
+
+    /// The first directory has used its tries up. The second is unreadable
+    /// for one look only, and the hour in it must not be lost.
+    #[test]
+    fn a_short_fault_beside_a_directory_that_stays_unreadable_is_waited_for() {
+        for (bad, short) in [("20261117", "20261120"), ("20261122", "20261120")] {
+            let mut r = Rig::new();
+            let Some(bad) = locked_date(r.dir.path(), bad) else {
+                return;
+            };
+            for _ in 0..4 {
+                r.after(EVERY);
+            }
+            let short = locked_date(r.dir.path(), short).unwrap();
+            fs::write(short.join("0"), node_line(1)).unwrap();
+            hour(r.dir.path(), "20261121", "0", &node_line(2));
+            assert_eq!(r.after(EVERY), NONE, "{} has tries left", short.display());
+            mode(&short, 0o700);
+            r.after(EVERY);
+            assert_eq!(r.after(Duration::from_millis(1)), [1, 2]);
+            mode(&bad, 0o700);
+        }
+    }
+
+    /// The run ends while hour 9 is read. Hour 10 was taken from the scout
+    /// or waits in the slot, hour 11 was never handed over.
+    #[test]
+    fn hours_handed_over_but_not_started_are_counted_at_the_end() {
+        let mut r = Rig::new();
+        let big: String = (1..=40_000).map(node_line).collect();
+        hour(r.dir.path(), "20261119", "9", &big);
+        let ten = hour(r.dir.path(), "20261119", "10", &node_line(40_001));
+        let eleven = hour(r.dir.path(), "20261119", "11", &node_line(40_002));
+        r.after(EVERY);
+        let read = r.after(Duration::from_millis(1)).len();
+        assert!((1..40_000).contains(&read), "hour 9 is not finished");
+        r.scout.hand_back(r.tail.take_unstarted());
+        r.scout.finish();
+        assert_eq!(r.scout.take_skipped(), [ten, eleven]);
+        assert_eq!(r.scout.files_skipped(), 2);
     }
 
     /// Seen, never opened, then gone: still a hole.
@@ -528,6 +626,40 @@ mod binary {
             "{seen}"
         );
         assert_eq!(c["files_skipped"], 2, "{c}");
+    }
+
+    /// Stopped while it catches up: each of the three hours was either
+    /// started or is named as skipped, wherever the signal found the run.
+    #[test]
+    fn a_run_stopped_while_catching_up_accounts_for_every_hour() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("d");
+        hour(&root, "20261119", "8", "");
+        let staged = t.path().join("staged");
+        hour(
+            &staged,
+            "20261120",
+            "0",
+            &(1..=300_000).map(node_line).collect::<String>(),
+        );
+        hour(&staged, "20261120", "1", &node_line(300_001));
+        hour(&staged, "20261120", "2", &node_line(300_002));
+        let run = Run::start(&root, t.path().join("obs.jsonl"));
+        let day = root.join("hourly").join("20261120");
+        fs::rename(staged.join("hourly").join("20261120"), &day).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while fs::metadata(&run.out).map_or(0, |m| m.len()) == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let pid = run.child.id().to_string();
+        Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        let (c, _, seen) = run.finish_seen();
+        let started = usize::try_from(c["rotations"].as_u64().unwrap()).unwrap();
+        let left: Vec<String> = (started..3)
+            .map(|h| day.join(h.to_string()).to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(named(&seen, "file_skipped"), left, "{seen}");
+        assert_eq!(c["files_skipped"], left.len(), "{c}");
     }
 
     #[test]
