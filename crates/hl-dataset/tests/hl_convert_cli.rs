@@ -128,3 +128,181 @@ fn strict_fails_on_a_dropped_l2_snapshot() {
         assert_eq!(strict.status.code(), Some(1), "{name}: {strict:?}");
     }
 }
+
+/// What `--out` may be and what a run may not touch (PR 98, security review).
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::fs::{File, Permissions};
+    use std::os::unix::fs::{symlink, FileTypeExt, PermissionsExt};
+    use std::process::Stdio;
+
+    /// A folder with a valid `b.txt` and `l2.txt`.
+    fn good_inputs(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let d = dir(name);
+        let (blocks, l2) = (d.join("b.txt"), d.join("l2.txt"));
+        fs::write(&blocks, format!("{B1}\n{B2}\n")).unwrap();
+        fs::write(&l2, format!("{L2_OK}\n")).unwrap();
+        (d, blocks, l2)
+    }
+
+    fn is_dataset(text: &str) -> bool {
+        text.starts_with(r#"{"kind":"header""#)
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[test]
+    fn out_equal_to_the_file_on_stdin_is_refused() {
+        let (d, blocks, l2) = good_inputs("stdin");
+        let meta = d.join("meta.json");
+        fs::write(&meta, META).unwrap();
+        let before = fs::read_to_string(&blocks).unwrap();
+        for spelling in ["-", "/dev/stdin"] {
+            let o = Command::new(env!("CARGO_BIN_EXE_hl-convert"))
+                .arg("--meta")
+                .arg(&meta)
+                .arg("--l2")
+                .arg(&l2)
+                .args(["--blocks", spelling, "--out"])
+                .arg(&blocks)
+                .stdin(File::open(&blocks).unwrap())
+                .output()
+                .unwrap();
+            assert_eq!(fs::read_to_string(&blocks).unwrap(), before, "{spelling}");
+            assert_eq!(o.status.code(), Some(2), "{spelling}: {o:?}");
+            assert!(
+                String::from_utf8_lossy(&o.stderr).contains("alias"),
+                "{spelling}: {o:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_the_run_did_not_create_is_never_deleted() {
+        let (d, blocks, l2) = good_inputs("taken");
+        let meta = d.join("meta.json");
+        fs::write(&meta, META).unwrap();
+        // `exec` keeps the process id, so the shell can take the name a run
+        // with this id would have used.
+        let o = Command::new("sh")
+            .current_dir(&d)
+            .args([
+                "-c",
+                r#"echo precious > ".out.jsonl.tmp$$"; exec "$@""#,
+                "sh",
+            ])
+            .arg(env!("CARGO_BIN_EXE_hl-convert"))
+            .arg("--meta")
+            .arg(&meta)
+            .arg("--blocks")
+            .arg(&blocks)
+            .arg("--l2")
+            .arg(&l2)
+            .args(["--out", "out.jsonl"])
+            .output()
+            .unwrap();
+        let kept = fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| fs::read_to_string(p).unwrap() == "precious\n")
+            .count();
+        assert_eq!(kept, 1, "someone else's file was deleted: {o:?}");
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert!(is_dataset(
+            &fs::read_to_string(d.join("out.jsonl")).unwrap()
+        ));
+    }
+
+    #[test]
+    fn a_device_as_out_is_written_to_not_replaced() {
+        let (d, blocks, l2) = good_inputs("device");
+        let null = Path::new("/dev/null");
+        let o = run(&d, &blocks, &l2, null, false);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        // an empty input and a discarded output may both be /dev/null
+        let o = run(&d, &blocks, null, null, false);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert!(fs::metadata(null).unwrap().file_type().is_char_device());
+    }
+
+    #[test]
+    fn a_fifo_as_out_is_written_to_not_replaced() {
+        let (d, blocks, l2) = good_inputs("fifo");
+        let fifo = d.join("out.fifo");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let mut reader = Command::new("cat")
+            .arg(&fifo)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let o = run(&d, &blocks, &l2, &fifo, false);
+        let still_fifo = fs::metadata(&fifo).unwrap().file_type().is_fifo();
+        if !still_fifo || o.status.code() != Some(0) {
+            // nobody will open the other end: do not leave `cat` waiting
+            reader.kill().unwrap();
+        }
+        let read = reader.wait_with_output().unwrap();
+        assert!(still_fifo, "the pipe was replaced: {o:?}");
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert!(is_dataset(&String::from_utf8(read.stdout).unwrap()));
+    }
+
+    #[test]
+    fn an_existing_out_keeps_its_permissions() {
+        let (d, blocks, l2) = good_inputs("mode");
+        let out = d.join("out.jsonl");
+        fs::write(&out, "previous\n").unwrap();
+        fs::set_permissions(&out, Permissions::from_mode(0o600)).unwrap();
+        let o = run(&d, &blocks, &l2, &out, false);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert!(is_dataset(&fs::read_to_string(&out).unwrap()));
+        assert_eq!(mode(&out), 0o600, "got {:o}", mode(&out));
+    }
+
+    #[test]
+    fn a_read_only_out_is_refused() {
+        let (d, blocks, l2) = good_inputs("readonly");
+        let out = d.join("out.jsonl");
+        fs::write(&out, "previous\n").unwrap();
+        fs::set_permissions(&out, Permissions::from_mode(0o444)).unwrap();
+        let o = run(&d, &blocks, &l2, &out, false);
+        assert_eq!(fs::read_to_string(&out).unwrap(), "previous\n");
+        assert_eq!(o.status.code(), Some(2), "{o:?}");
+        assert_eq!(mode(&out), 0o444);
+    }
+
+    #[test]
+    fn a_symlink_as_out_is_written_through() {
+        let (d, blocks, l2) = good_inputs("symlink");
+        let (link, target) = (d.join("link.jsonl"), d.join("target.jsonl"));
+        fs::write(&target, "previous\n").unwrap();
+        symlink(&target, &link).unwrap();
+        let o = run(&d, &blocks, &l2, &link, false);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert!(link.is_symlink(), "the link was replaced");
+        assert!(is_dataset(&fs::read_to_string(&target).unwrap()));
+
+        // a link to nothing is refused and kept
+        fs::remove_file(&target).unwrap();
+        let o = run(&d, &blocks, &l2, &link, false);
+        assert_eq!(o.status.code(), Some(2), "{o:?}");
+        assert!(link.is_symlink(), "the link was replaced");
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_long_out_name_is_accepted() {
+        let (d, blocks, l2) = good_inputs("long");
+        let out = d.join("o".repeat(250));
+        let o = run(&d, &blocks, &l2, &out, false);
+        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert!(out.exists());
+    }
+}

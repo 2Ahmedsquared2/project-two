@@ -163,8 +163,13 @@ zcat blocks_core.ndjson.gz | cargo run --release -p hl-dataset --bin hl-convert 
   rule (decimals and 5 significant figures, `AssetMeta::order_px_ticks`) and the
   lot rule; the counts and the first 20 violations are printed as JSON. With
   `--strict` any violation, parse failure or dropped L2 snapshot exits 1. The
-  output is written to a temporary file beside `--out` and renamed at the end;
-  `--out` may not be one of the inputs.
+  output is written to a temporary file (`.hl-convert.tmp-*`) beside `--out` and
+  renamed at the end; a killed run can leave that file behind. `--out` may not be
+  one of the inputs, stdin redirected from a file included; a file piped in, as
+  with `zcat` above, cannot be recognised. An existing `--out` must be writable and
+  keeps its permissions, and a symlink is followed to the file it names. A pipe
+  or a device such as `/dev/null` is written to directly, so a failed run can
+  leave partial output there.
 
 ## Replaying raw actions (`book-check --replay`)
 
