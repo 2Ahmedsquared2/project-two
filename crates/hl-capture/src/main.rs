@@ -6,8 +6,9 @@
 //!     [--rescan-ms N]
 //! ```
 //!
-//! `node` follows the newest hourly file under `<dir>` (for example
-//! `~/hl/data/node_raw_book_diffs`) and appends one
+//! `node` follows the hourly files under `<dir>` (for example
+//! `~/hl/data/node_raw_book_diffs`), from the newest one at the start through
+//! every later one in order, and appends one
 //! [`hl_latency::Observation`] per line to `--out`, stamped with
 //! `CLOCK_REALTIME` right after each `read`, with the hourly file
 //! (`file_date`, `file_hour`) and the byte offset of the line in it
@@ -33,6 +34,11 @@
 //! The mode asked for, the mode in use and the reason for any fallback are
 //! printed on stderr as a `detect` line at start (and again if a later
 //! inotify failure forces `poll`).
+//!
+//! If `--out` already exists and its last line has no newline (a run killed
+//! in the middle of a record), that line is ended first, so it stays as it is
+//! and the first new record gets a line of its own; `{"out_partial_line":true}`
+//! says so on stderr.
 //!
 //! Reading stops after `--duration-s` seconds (default: never; a sleep is
 //! cut short so it ends on time) and `{"reader_stopped":true}` goes to
@@ -67,7 +73,14 @@
 //! file's first lines are stamped about 1 ms late (more on a loaded
 //! machine): they are the post-rotation lines below. Until it has found a
 //! file the scout looks every 10 ms at
-//! most. When a newer file is found, the old one is read to its end once
+//! most. A look that fails once a file is followed (a directory it cannot
+//! list, a newer file it cannot open) does not end the run: it is counted in
+//! `look_errors`, shown as a `look_error` line, and tried again at the next
+//! look. After three failed looks in a row, a later file that opens is taken
+//! and the ones left out are counted in `files_skipped`; a run with that
+//! above 0 has a hole (files in a directory that cannot be listed are unknown
+//! and only show as `look_errors`).With no file to follow yet, such an error ends the run.
+//! When a newer file is found, the old one is read to its end once
 //! more before the switch, so a line appended to it during the look is not
 //! lost. What the switching
 //! poll reads from a new file may be stamped up to that much late, so it is
@@ -84,11 +97,13 @@
 //! client in the next change.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hl_capture::{ring, scout, Detect, NodeTailer, Stop, Waiter};
+use hl_capture::{ring, scout, Detect, NodeTailer, Scout, Stop, Waiter};
 
 const USAGE: &str = "usage: hl-capture node <dir> --out <obs.jsonl> [--detect busy-poll|poll|inotify] [--poll-us N] [--duration-s N] [--max-line-bytes N] [--ring-records N] [--rescan-ms N]";
 
@@ -201,16 +216,42 @@ fn wait_until(
     }
 }
 
+/// Opens `path` for appending and ends a last line that has no newline, so
+/// nothing is glued onto it. Cold: once, before the run.
+fn open_out(path: &Path) -> std::io::Result<File> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let meta = file.metadata()?;
+    // A FIFO or a device has no last byte to look at.
+    if meta.is_file() && meta.len() > 0 {
+        let mut last = [0];
+        let mut old = File::open(path)?;
+        old.seek(SeekFrom::End(-1))?;
+        old.read_exact(&mut last)?;
+        if last != *b"\n" {
+            file.write_all(b"\n")?;
+            eprintln!("{{\"out_partial_line\":true}}");
+        }
+    }
+    Ok(file)
+}
+
+/// The writer thread's hook: looks for newer files when that is due, and says
+/// on stderr what a look failed on (cold: once per problem).
+fn look(scout: &mut Scout) -> std::io::Result<()> {
+    scout.tick(Instant::now())?;
+    if let Some(why) = scout.take_problem() {
+        eprintln!("{{\"look_error\":{}}}", serde_json::Value::from(why));
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> std::io::Result<()> {
     // First, so a signal at any later point stops the run cleanly.
     let stop = Stop::install()?;
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let (mut waiter, note) = Waiter::new(args.detect, args.poll, cpus);
     announce(args.detect, waiter.mode(), note.as_deref());
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&args.out)?;
+    let file = open_out(&args.out)?;
     let (mut sink, source) = ring(args.ring_records);
     // The look for a newer hourly file is a directory walk; it runs on the
     // writer thread (on its coarse timer, and when the reader asks), so the
@@ -220,9 +261,9 @@ fn run(args: &Args) -> std::io::Result<()> {
         .name("hl-capture-writer".into())
         .spawn(move || {
             let written = source.run_with(std::io::BufWriter::new(file), WRITER_IDLE, || {
-                scout.tick(Instant::now()).map(drop)
+                look(&mut scout)
             })?;
-            Ok::<_, std::io::Error>((written, scout.looks()))
+            Ok::<_, std::io::Error>((written, scout))
         })?;
     let mut tail = NodeTailer::with_scout(&args.root, args.max_line, arrivals);
     let mut clock = realtime_ns;
@@ -290,12 +331,17 @@ fn run(args: &Args) -> std::io::Result<()> {
         .join()
         .unwrap_or_else(|_| Err(std::io::Error::other("writer thread panicked")));
     let s = tail.stats();
-    let (written, looks) = match written {
-        Ok((w, looks)) => (Ok(w), looks),
-        Err(e) => (Err(e), 0),
+    let (written, looks, look_errors, files_skipped) = match written {
+        Ok((w, scout)) => (
+            Ok(w),
+            scout.looks(),
+            scout.look_errors(),
+            scout.files_skipped(),
+        ),
+        Err(e) => (Err(e), 0, 0, 0),
     };
     eprintln!(
-        "{{\"lines\":{},\"written\":{},\"ring_dropped\":{},\"bad_lines\":{},\"oversized_lines\":{},\"scan_fallbacks\":{},\"height_breaks\":{},\"height_repeats\":{},\"height_gaps\":{},\"height_backwards\":{},\"rotations\":{},\"post_rotation_lines\":{},\"rescans\":{},\"reads\":{},\"stop_signal\":{}}}",
+        "{{\"lines\":{},\"written\":{},\"ring_dropped\":{},\"bad_lines\":{},\"oversized_lines\":{},\"scan_fallbacks\":{},\"height_breaks\":{},\"height_repeats\":{},\"height_gaps\":{},\"height_backwards\":{},\"rotations\":{},\"post_rotation_lines\":{},\"rescans\":{},\"look_errors\":{look_errors},\"files_skipped\":{files_skipped},\"reads\":{},\"stop_signal\":{}}}",
         s.lines,
         written.as_ref().map_or(0, |w| *w),
         dropped,

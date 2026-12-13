@@ -313,10 +313,21 @@ it is reported as a `rotation` line on stderr (`late_lines`,
 `post_rotation_lines`; leave those block numbers out of percentiles. The
 `rescans` counter is the reader's one walk plus the scout's.
 
+When several newer files exist, they are read one after the other, oldest
+first. A look that fails while a file is followed (a directory that cannot be
+listed, a newer file that cannot be opened) is counted in `look_errors`, shown
+on stderr as a `look_error` line and tried again at the next look; capture goes
+on. After three failed looks in a row, a later file that opens is taken and
+what was left out is counted in `files_skipped`: a run with that above 0 has a
+hole. If `--out` ends in a partial line (a run killed in the middle of a
+record), the next run ends that line before it appends and says so with
+`out_partial_line` on stderr; `hl-latency` still refuses the partial line.
+
 Counters at exit (stderr, one JSON object): `lines`, `written`, `ring_dropped`,
 `bad_lines`, `oversized_lines`, `scan_fallbacks`, `height_breaks`,
 `height_repeats`, `height_gaps`, `height_backwards`, `rotations`,
-`post_rotation_lines`, `rescans`, `reads`, `stop_signal`.
+`post_rotation_lines`, `rescans`, `look_errors`, `files_skipped`, `reads`,
+`stop_signal`.
 `WsFilter` drops the first `l2Book`/`trades` frame per coin after each
 (re)connect and counts malformed frames, including `l2Book`/`trades` frames
 whose coin is missing, null, empty, not a string or (for `trades`) not the
