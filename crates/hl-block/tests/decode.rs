@@ -251,10 +251,10 @@ fn duplicate_key_in_an_action_is_an_error() {
             r#""type":"cancel","cancels""#,
             r#""type":"order","type":"cancel","cancels""#,
         ),
-        // The same key written with an escape.
+        // The same key with its first letter written as a JSON unicode escape.
         (
             r#""type":"cancel","cancels""#,
-            r#""type":"order","type":"cancel","cancels""#,
+            r#""type":"order","\u0074ype":"cancel","cancels""#,
         ),
         // Below the top level: in an order, and in an object inside it.
         (r#""a":170,"#, r#""a":170,"a":170,"#),
