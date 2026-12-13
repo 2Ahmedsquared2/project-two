@@ -131,6 +131,7 @@ fn replay(a: &Args) -> ExitCode {
         match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+            .and_then(|g: Vec<AssetGrid>| p2_node::hl_exec_engine::validate_grids(&g).map(|()| g))
         {
             Ok(g) => g,
             Err(e) => return usage(&format!("--grids {path}: {e}")),

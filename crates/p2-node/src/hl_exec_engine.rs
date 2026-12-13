@@ -67,6 +67,17 @@ impl HlExecEngine {
         }
     }
 
+    /// Like [`Self::new`], but rejects grids `fmt_fixed` cannot print
+    /// (decimals above 19 overflow `10u64.pow`) or that are ambiguous
+    /// (a duplicate asset index or coin name).
+    ///
+    /// # Errors
+    /// The first invalid grid entry, described.
+    pub fn try_new(grids: &[AssetGrid]) -> Result<Self, String> {
+        validate_grids(grids)?;
+        Ok(Self::new(grids))
+    }
+
     fn grid(&self, a: Asset) -> Option<&AssetGrid> {
         self.grids.iter().find(|g| g.asset == a)
     }
@@ -79,6 +90,9 @@ impl HlExecEngine {
         let Some(user) = a.user.and_then(parse_user) else {
             return Plan::Unsupported;
         };
+        if a.vault_address.is_some() {
+            return Plan::Unsupported; // vault accounting is not modelled.
+        }
         let v = a.action;
         match a.action_type {
             "noop" => Plan::Noop,
@@ -260,9 +274,15 @@ impl Engine for HlExecEngine {
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
             let st = out.statuses_of(i);
+            let legs_n = match p {
+                Plan::Order(_, l) => l.len(),
+                Plan::Cancel(_, l, _) => l.len(),
+                _ => st.len(),
+            };
             let res = match p {
-                _ if r.unsupported => None,
                 _ if r.expired => Some(json!({"status": "err", "response": "Action already expired"})),
+                _ if r.unsupported => None,
+                _ if st.len() != legs_n => None,
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
                 Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
@@ -334,6 +354,29 @@ impl Engine for HlExecEngine {
             self.resync_errors += 1;
         }
     }
+
+    fn resync_errors(&self) -> u64 {
+        self.resync_errors
+    }
+}
+
+/// Checks grids before use: decimals at most 19, asset and coin unique.
+///
+/// # Errors
+/// The first invalid grid entry, described.
+pub fn validate_grids(grids: &[AssetGrid]) -> Result<(), String> {
+    for (i, g) in grids.iter().enumerate() {
+        if g.px_decimals > 19 || g.sz_decimals > 19 {
+            return Err(format!("grid {}: decimals above 19", g.coin));
+        }
+        if grids[..i].iter().any(|h| h.asset == g.asset) {
+            return Err(format!("grid {}: duplicate asset {}", g.coin, g.asset));
+        }
+        if grids[..i].iter().any(|h| h.coin == g.coin) {
+            return Err(format!("grid {}: duplicate coin", g.coin));
+        }
+    }
+    Ok(())
 }
 
 /// `"12.5"` at 2 decimals -> 1250. `None` if off the grid or malformed.

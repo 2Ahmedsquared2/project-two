@@ -69,4 +69,8 @@ pub trait Engine {
     /// native's diffs for that block so later blocks are compared from
     /// native's state.
     fn resync(&mut self, height: u64, native_diffs: &[BookDiff]);
+    /// Native diffs `resync` could not apply so far (0 if it never fails).
+    fn resync_errors(&self) -> u64 {
+        0
+    }
 }
