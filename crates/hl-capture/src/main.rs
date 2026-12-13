@@ -38,7 +38,9 @@
 //! If `--out` already exists and its last line has no newline (a run killed
 //! in the middle of a record), that line is ended first, so it stays as it is
 //! and the first new record gets a line of its own; `{"out_partial_line":true}`
-//! says so on stderr.
+//! says so on stderr. To see that last byte an output file that is not empty
+//! is also opened for reading: one that may only be written ends the run at
+//! the start with exit code 1.
 //!
 //! Reading stops after `--duration-s` seconds (default: never; a sleep is
 //! cut short so it ends on time) and `{"reader_stopped":true}` goes to
@@ -75,12 +77,16 @@
 //! file the scout looks every 10 ms at
 //! most. A look that fails once a file is followed (a directory it cannot
 //! list, a newer file it cannot open) does not end the run: it is counted in
-//! `look_errors`, shown as a `look_error` line, and tried again at the next
-//! look. After three failed looks in a row, a later file that opens is taken
-//! and the ones left out are counted in `files_skipped`; a run with that
-//! above 0 has a hole (files in a directory that cannot be listed are unknown
-//! and only show as `look_errors`). With no file to follow yet, such an error
-//! ends the run. When a newer file is found, the old one is read to its end once
+//! `look_errors`, shown once as a `look_error` line, and tried again at the
+//! next look. After three failed tries at least `--rescan-ms` apart, a later
+//! file that opens is taken. Each one left out gets a `file_skipped` line and
+//! is counted in `files_skipped`, and so is every newer file seen but not
+//! opened when the run ends (also one that only waited its turn). A run with
+//! `files_skipped` above 0 has a hole. One with `look_errors` above 0 may have
+//! one and needs a check of the `look_error` lines: files in a directory that
+//! cannot be listed are unknown, so they are in no other counter, and they
+//! stay out when the directory becomes readable after a later hour was taken.
+//! With no file to follow yet, such an error ends the run. When a newer file is found, the old one is read to its end once
 //! more before the switch, so a line appended to it during the look is not
 //! lost. What the switching
 //! poll reads from a new file may be stamped up to that much late, so it is
@@ -236,13 +242,23 @@ fn open_out(path: &Path) -> std::io::Result<File> {
 }
 
 /// The writer thread's hook: looks for newer files when that is due, and says
-/// on stderr what a look failed on (cold: once per problem).
+/// on stderr what a look failed on.
 fn look(scout: &mut Scout) -> std::io::Result<()> {
-    scout.tick(Instant::now())?;
-    if let Some(why) = scout.take_problem() {
-        eprintln!("{{\"look_error\":{}}}", serde_json::Value::from(why));
+    if scout.tick(Instant::now())? {
+        report(scout);
     }
     Ok(())
+}
+
+/// Cold: one line per problem and per skipped file.
+fn report(scout: &mut Scout) {
+    for why in scout.take_problems() {
+        eprintln!("{{\"look_error\":{}}}", serde_json::Value::from(why));
+    }
+    for path in scout.take_skipped() {
+        let path = path.to_string_lossy();
+        eprintln!("{{\"file_skipped\":{}}}", serde_json::Value::from(path));
+    }
 }
 
 fn run(args: &Args) -> std::io::Result<()> {
@@ -332,12 +348,12 @@ fn run(args: &Args) -> std::io::Result<()> {
         .unwrap_or_else(|_| Err(std::io::Error::other("writer thread panicked")));
     let s = tail.stats();
     let (written, looks, look_errors, files_skipped) = match written {
-        Ok((w, scout)) => (
-            Ok(w),
-            scout.looks(),
-            scout.look_errors(),
-            scout.files_skipped(),
-        ),
+        Ok((w, mut scout)) => {
+            scout.finish();
+            report(&mut scout);
+            let errors = scout.look_errors();
+            (Ok(w), scout.looks(), errors, scout.files_skipped())
+        }
         Err(e) => (Err(e), 0, 0, 0),
     };
     eprintln!(

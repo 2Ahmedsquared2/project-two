@@ -38,6 +38,10 @@ fn heights(obs: &[Observation]) -> Vec<u64> {
     obs.iter().map(|o| o.block_number.unwrap()).collect()
 }
 
+/// No heights read.
+#[cfg(unix)]
+const NONE: [u64; 0] = [];
+
 // ---- every hour is read, in order ---------------------------------------------
 
 #[test]
@@ -132,6 +136,228 @@ fn older_hours_at_the_start_stay_history() {
     assert_eq!(tail.stats().rotations, 1);
 }
 
+/// An hour too big for one poll is finished by a later one. If the next hour
+/// waits by then, the report of the first must still come out: its stamps are
+/// late, and the report is what names them.
+#[test]
+fn every_switch_is_reported_when_the_next_hour_already_waits() {
+    for with_scout in [true, false] {
+        let t = tempfile::tempdir().unwrap();
+        hour(t.path(), "20261119", "8", "");
+        let (mut scout, arrivals) = scout(t.path(), Duration::from_secs(3600));
+        let mut tail = if with_scout {
+            NodeTailer::with_scout(t.path(), 1 << 20, arrivals)
+        } else {
+            NodeTailer::new(t.path())
+        };
+        tail.poll_into(&mut || 1, &mut Vec::new()).unwrap();
+        let big: String = (1..=20_000).map(node_line).collect();
+        assert!(big.len() > 1 << 20, "more than one poll reads");
+        hour(t.path(), "20261119", "9", &big);
+        hour(t.path(), "20261119", "10", &node_line(20_001));
+        let mut got: Vec<Observation> = Vec::new();
+        let mut reports = Vec::new();
+        let t0 = Instant::now();
+        for ms in 0..20 {
+            scout.tick(t0 + Duration::from_millis(ms)).unwrap();
+            tail.request_rescan();
+            // As the binary does: the report is taken after every poll.
+            tail.poll_into(&mut || 1, &mut got).unwrap();
+            reports.extend(tail.take_switch().map(|s| {
+                (
+                    s.lines,
+                    s.first_block_number.unwrap(),
+                    s.last_block_number.unwrap(),
+                )
+            }));
+        }
+        assert_eq!(got.len(), 20_001);
+        assert_eq!(
+            reports,
+            [(20_000, 1, 20_000), (1, 20_001, 20_001)],
+            "with a scout: {with_scout}"
+        );
+        let reported: u64 = reports.iter().map(|r| r.0).sum();
+        assert_eq!(tail.stats().post_rotation_lines, reported);
+    }
+}
+
+#[cfg(unix)]
+fn mode(p: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Puts an hourly file nobody may open in place, in one step. `None` when
+/// this user (root) can open it anyway.
+#[cfg(unix)]
+fn locked_hour(root: &Path, name: &str, body: &str) -> Option<PathBuf> {
+    let staged = root.join("staged");
+    fs::write(&staged, body).unwrap();
+    mode(&staged, 0o000);
+    if fs::File::open(&staged).is_ok() {
+        return None;
+    }
+    let p = root.join("hourly").join("20261119").join(name);
+    fs::rename(&staged, &p).unwrap();
+    Some(p)
+}
+
+/// Puts a date directory nobody may list in place, in one step. `None` when
+/// this user (root) can list it anyway.
+#[cfg(unix)]
+fn locked_date(root: &Path, date: &str) -> Option<PathBuf> {
+    let staged = root.join(date);
+    fs::create_dir(&staged).unwrap();
+    // Renaming a directory needs write permission on it; reading it stays
+    // refused.
+    mode(&staged, 0o300);
+    if fs::read_dir(&staged).is_ok() {
+        return None;
+    }
+    let p = root.join("hourly").join(date);
+    fs::rename(&staged, &p).unwrap();
+    Some(p)
+}
+
+// ---- how long a file that cannot be read holds back later ones ----------------
+
+#[cfg(unix)]
+mod tries {
+    use super::*;
+
+    const EVERY: Duration = Duration::from_secs(1);
+
+    /// A scout on a timer of one second of made-up time, with the reader on
+    /// hour 8.
+    struct Rig {
+        dir: tempfile::TempDir,
+        scout: hl_capture::Scout,
+        tail: NodeTailer,
+        now: Instant,
+        got: Vec<Observation>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            hour(dir.path(), "20261119", "8", "");
+            let (scout, arrivals) = scout(dir.path(), EVERY);
+            let mut tail = NodeTailer::with_scout(dir.path(), 1 << 20, arrivals);
+            tail.poll_into(&mut || 1, &mut Vec::new()).unwrap();
+            let mut rig = Self {
+                dir,
+                scout,
+                tail,
+                now: Instant::now(),
+                got: Vec::new(),
+            };
+            rig.after(Duration::ZERO);
+            rig
+        }
+
+        /// One tick and one poll, `wait` later. The heights read so far.
+        fn after(&mut self, wait: Duration) -> Vec<u64> {
+            self.now += wait;
+            self.scout.tick(self.now).unwrap();
+            self.tail.poll_into(&mut || 1, &mut self.got).unwrap();
+            heights(&self.got)
+        }
+    }
+
+    #[test]
+    fn an_hour_after_a_skipped_one_gets_its_own_three_tries() {
+        let mut r = Rig::new();
+        if locked_hour(r.dir.path(), "9", &node_line(1)).is_none() {
+            return;
+        }
+        hour(r.dir.path(), "20261119", "10", &node_line(2));
+        let eleven = locked_hour(r.dir.path(), "11", &node_line(3)).unwrap();
+        hour(r.dir.path(), "20261119", "12", &node_line(4));
+        assert_eq!(r.after(EVERY), NONE);
+        assert_eq!(r.after(EVERY), NONE);
+        assert_eq!(r.after(EVERY), [2], "hour 9 is given up");
+        // Hour 11 is out of reach for one look only.
+        assert_eq!(r.after(Duration::from_millis(1)), [2]);
+        mode(&eleven, 0o600);
+        r.after(EVERY);
+        assert_eq!(r.after(Duration::from_millis(1)), [2, 3, 4]);
+        assert_eq!(r.scout.files_skipped(), 1);
+    }
+
+    /// Directory events make the reader ask for looks, many in a burst.
+    #[test]
+    fn looks_asked_for_in_a_burst_do_not_use_up_the_tries() {
+        let mut r = Rig::new();
+        let Some(nine) = locked_hour(r.dir.path(), "9", &node_line(1)) else {
+            return;
+        };
+        hour(r.dir.path(), "20261119", "10", &node_line(2));
+        for _ in 0..10 {
+            r.tail.request_rescan();
+            assert_eq!(r.after(Duration::from_micros(50)), NONE);
+        }
+        assert_eq!(r.scout.files_skipped(), 0);
+        mode(&nine, 0o600);
+        r.after(EVERY);
+        assert_eq!(r.after(Duration::from_millis(1)), [1, 2]);
+    }
+
+    /// Events that never stop must not put off giving up for ever.
+    #[test]
+    fn a_steady_stream_of_asked_looks_still_gives_up_after_two_intervals() {
+        let mut r = Rig::new();
+        if locked_hour(r.dir.path(), "9", &node_line(1)).is_none() {
+            return;
+        }
+        hour(r.dir.path(), "20261119", "10", &node_line(2));
+        for _ in 0..21 {
+            r.tail.request_rescan();
+            r.after(EVERY / 10);
+        }
+        assert_eq!(heights(&r.got), [2]);
+        assert_eq!(r.scout.files_skipped(), 1);
+    }
+
+    /// A directory that stays unreadable holds later hours back once, not
+    /// each of them, and takes no try away from a file.
+    #[test]
+    fn an_unreadable_directory_and_an_unreadable_file_are_tried_apart() {
+        let mut r = Rig::new();
+        let Some(bad) = locked_date(r.dir.path(), "20261118") else {
+            return;
+        };
+        hour(r.dir.path(), "20261119", "9", &node_line(1));
+        assert_eq!(r.after(EVERY), NONE);
+        assert_eq!(r.after(EVERY), NONE);
+        assert_eq!(r.after(EVERY), [1]);
+        hour(r.dir.path(), "20261119", "10", &node_line(2));
+        assert_eq!(r.after(EVERY), [1, 2], "no second wait");
+        let eleven = locked_hour(r.dir.path(), "11", &node_line(3)).unwrap();
+        hour(r.dir.path(), "20261119", "12", &node_line(4));
+        assert_eq!(r.after(EVERY), [1, 2], "hour 11 has tries left");
+        mode(&eleven, 0o600);
+        r.after(EVERY);
+        assert_eq!(r.after(Duration::from_millis(1)), [1, 2, 3, 4]);
+        assert_eq!(r.scout.files_skipped(), 0);
+        mode(&bad, 0o700);
+    }
+
+    /// Seen, never opened, then gone: still a hole.
+    #[test]
+    fn an_unreadable_hour_that_is_deleted_still_counts_as_skipped() {
+        let mut r = Rig::new();
+        let Some(nine) = locked_hour(r.dir.path(), "9", &node_line(1)) else {
+            return;
+        };
+        r.after(EVERY);
+        fs::remove_file(nine).unwrap();
+        hour(r.dir.path(), "20261119", "10", &node_line(2));
+        assert_eq!(r.after(EVERY), [2]);
+        assert_eq!(r.scout.files_skipped(), 1);
+    }
+}
+
 // ---- a directory deleted during the walk --------------------------------------
 
 /// A date directory that goes away while the walk is in it (old hours being
@@ -175,7 +401,6 @@ fn a_directory_deleted_during_the_walk_does_not_hide_the_other_files() {
 mod binary {
     use super::*;
     use std::io::{BufRead, BufReader, Read};
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Child, ChildStderr, Command, Stdio};
 
     struct Run {
@@ -222,7 +447,13 @@ mod binary {
         }
 
         /// The counters and the heights written by a run that must end well.
-        fn finish(mut self) -> (serde_json::Value, Vec<u64>) {
+        fn finish(self) -> (serde_json::Value, Vec<u64>) {
+            let (counters, heights, _) = self.finish_seen();
+            (counters, heights)
+        }
+
+        /// [`Self::finish`], and all of stderr.
+        fn finish_seen(mut self) -> (serde_json::Value, Vec<u64>, String) {
             self.err.read_to_string(&mut self.seen).unwrap();
             let status = self.child.wait().unwrap();
             assert!(status.success(), "{status}: {}", self.seen);
@@ -237,26 +468,66 @@ mod binary {
                 .filter_map(|l| serde_json::from_str::<Observation>(l).ok())
                 .map(|o| o.block_number.unwrap())
                 .collect();
-            (serde_json::from_str(counters).unwrap(), heights)
+            (serde_json::from_str(counters).unwrap(), heights, self.seen)
         }
     }
 
-    fn mode(p: &Path, mode: u32) {
-        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    /// The paths on the stderr lines `{"<kind>":"<path>..."}`, in order.
+    fn named<'a>(seen: &'a str, kind: &str) -> Vec<&'a str> {
+        let start = format!("{{\"{kind}\":\"");
+        seen.lines()
+            .filter_map(|l| l.strip_prefix(start.as_str()))
+            .map(|l| l.split(['"', ':']).next().unwrap())
+            .collect()
     }
 
-    /// Puts an hourly file nobody may open in place, in one step. `None`
-    /// when this user (root) can open it anyway.
-    fn locked_hour(root: &Path, name: &str, body: &str) -> Option<PathBuf> {
-        let staged = root.join("staged");
-        fs::write(&staged, body).unwrap();
-        mode(&staged, 0o000);
-        if fs::File::open(&staged).is_ok() {
-            return None;
-        }
-        let p = root.join("hourly").join("20261119").join(name);
-        fs::rename(&staged, &p).unwrap();
-        Some(p)
+    /// A directory that cannot be listed must not hide an hour that cannot
+    /// be opened. Each is named once, however many looks fail on both, and
+    /// the hour never opened is counted at the end.
+    #[test]
+    fn an_unreadable_hour_is_named_and_counted_beside_an_unreadable_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("d");
+        hour(&root, "20261119", "8", "");
+        let mut run = Run::start(&root, t.path().join("obs.jsonl"));
+        let Some(dir) = locked_date(&root, "20261118") else {
+            return;
+        };
+        run.wait_for("{\"look_error\"");
+        let nine = locked_hour(&root, "9", &node_line(1)).unwrap();
+        let (c, heights, seen) = run.finish_seen();
+        mode(&dir, 0o700);
+        assert_eq!(heights, NONE);
+        assert_eq!(
+            named(&seen, "look_error"),
+            [dir.to_str().unwrap(), nine.to_str().unwrap()],
+            "{seen}"
+        );
+        assert_eq!(named(&seen, "file_skipped"), [nine.to_str().unwrap()]);
+        assert_eq!(c["files_skipped"], 1, "{c}");
+    }
+
+    /// Several hours skipped together are each named.
+    #[test]
+    fn every_skipped_hour_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("d");
+        hour(&root, "20261119", "8", "");
+        let mut run = Run::start(&root, t.path().join("obs.jsonl"));
+        let Some(nine) = locked_hour(&root, "9", &node_line(1)) else {
+            return;
+        };
+        let ten = locked_hour(&root, "10", &node_line(2)).unwrap();
+        run.wait_for("{\"look_error\"");
+        hour(&root, "20261119", "11", &node_line(3));
+        let (c, heights, seen) = run.finish_seen();
+        assert_eq!(heights, [3]);
+        assert_eq!(
+            named(&seen, "file_skipped"),
+            [nine.to_str().unwrap(), ten.to_str().unwrap()],
+            "{seen}"
+        );
+        assert_eq!(c["files_skipped"], 2, "{c}");
     }
 
     #[test]

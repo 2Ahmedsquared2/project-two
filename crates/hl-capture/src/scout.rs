@@ -16,14 +16,21 @@
 //!
 //! Once the reader has a file to read, a look that fails (a directory it
 //! cannot list, a file it cannot open) does not end the capture: it is
-//! counted ([`Scout::look_errors`]), described ([`Scout::take_problem`]) and
-//! tried again at the next look. After three failed looks in a row the scout
-//! goes on with a later file that does open, and counts the ones it left out
-//! ([`Scout::files_skipped`]): one unreadable hour must not cost every hour
-//! after it. Files inside a directory that cannot be listed are unknown, so
-//! they are not in that count: only the look errors tell of them.
+//! counted ([`Scout::look_errors`]), described ([`Scout::take_problems`]) and
+//! tried again at the next look. After three failed tries in a row the scout
+//! goes on with a later file that does open, and counts and names the ones it
+//! left out ([`Scout::files_skipped`], [`Scout::take_skipped`]): one
+//! unreadable hour must not cost every hour after it. Looks less than one
+//! timer interval apart are one try, so a burst of directory events does not
+//! use the tries up, and a directory and a file each have their own three.
+//! Newer files still not opened when the capture ends are added to the
+//! skipped ones by [`Scout::finish`]. Files inside a directory that cannot be
+//! listed are unknown, so they are not in that count: only the look errors
+//! tell of them.
 
+use std::collections::BTreeMap;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -34,9 +41,33 @@ use crate::tail::{hourly_files_after, Key};
 /// Longest gap between looks while the scout has found no file yet.
 const NO_FILE: Duration = Duration::from_millis(10);
 
-/// Failed looks in a row after which a file that cannot be opened, or a
+/// Failed tries in a row after which a file that cannot be opened, or a
 /// directory that cannot be listed, no longer holds back later files.
 const GIVE_UP: u32 = 3;
+
+/// Failed tries in a row, see [`GIVE_UP`].
+#[derive(Debug, Default)]
+struct Tries {
+    failed: u32,
+    /// When the last one was counted.
+    at: Option<Instant>,
+}
+
+impl Tries {
+    /// Takes note of a failed look at `now`. It is a new try only `every`
+    /// after the last one: the reader can ask for many looks at once.
+    /// Returns whether later files should still wait.
+    fn fail(&mut self, now: Instant, every: Duration) -> bool {
+        if self
+            .at
+            .is_none_or(|at| now.saturating_duration_since(at) >= every)
+        {
+            self.failed = self.failed.saturating_add(1);
+            self.at = Some(now);
+        }
+        self.failed < GIVE_UP
+    }
+}
 
 /// [`Shared::start`] before the reader's first poll.
 const NOT_STARTED: u64 = 0;
@@ -74,13 +105,19 @@ pub struct Scout {
     last: Option<Key>,
     /// A newer file is known to wait for the slot.
     behind: bool,
-    /// Looks in a row that failed.
-    failed: u32,
+    dir_tries: Tries,
+    file_tries: Tries,
+    /// Every newer file seen and not handed over, with what opening it last
+    /// failed on. A deleted one stays: its records are missing all the same.
+    unopened: BTreeMap<(Key, PathBuf), Option<ErrorKind>>,
     look_errors: u64,
     files_skipped: u64,
-    /// The last failure, until a look succeeds.
-    problem: Option<String>,
-    problem_is_new: bool,
+    /// The last directory failure, until a look lists every directory.
+    dir_problem: Option<String>,
+    /// For [`Self::take_problems`].
+    problems: Vec<String>,
+    /// For [`Self::take_skipped`].
+    skipped: Vec<PathBuf>,
     every: Duration,
     next: Option<Instant>,
     answered: u64,
@@ -109,11 +146,14 @@ pub fn scout(root: impl Into<PathBuf>, every: Duration) -> (Scout, Arrivals) {
             shared: Arc::clone(&shared),
             last: None,
             behind: false,
-            failed: 0,
+            dir_tries: Tries::default(),
+            file_tries: Tries::default(),
+            unopened: BTreeMap::new(),
             look_errors: 0,
             files_skipped: 0,
-            problem: None,
-            problem_is_new: false,
+            dir_problem: None,
+            problems: Vec::new(),
+            skipped: Vec::new(),
             every,
             next: None,
             answered: 0,
@@ -140,24 +180,32 @@ impl Scout {
         if asked == self.answered && !due {
             return Ok(false);
         }
-        let looked = self.look();
+        let looked = self.look_at(now);
         // After the hand-over, so a reader that sees the answer also sees
         // the file in the slot.
         self.answered = asked;
         self.shared.answered.store(asked, Ordering::Release);
-        let every = if self.last.is_some() {
+        self.next = now.checked_add(self.interval());
+        looked.map(|()| true)
+    }
+
+    /// The timer: shorter until there is a file to read.
+    fn interval(&self) -> Duration {
+        if self.last.is_some() {
             self.every
         } else {
             self.every.min(NO_FILE)
-        };
-        self.next = now.checked_add(every);
-        looked.map(|()| true)
+        }
     }
 
     /// Walks the directory once and hands the reader the oldest file newer
     /// than the last one, if the slot is free. Before the reader's first
     /// poll it does nothing: what is history is not known yet.
     pub fn look(&mut self) -> std::io::Result<()> {
+        self.look_at(Instant::now())
+    }
+
+    fn look_at(&mut self, now: Instant) -> std::io::Result<()> {
         if self.last.is_none() {
             match self.shared.start.load(Ordering::Acquire) {
                 NOT_STARTED => return Ok(()),
@@ -171,13 +219,26 @@ impl Scout {
         self.looks += 1;
         self.behind = false;
         let (files, unread) = hourly_files_after(&self.root, self.last);
-        let mut ok = true;
+        for file in &files {
+            if !self.unopened.contains_key(file) {
+                self.unopened.insert(file.clone(), None);
+            }
+        }
+        let every = self.interval();
         if let Some((dir, e)) = unread {
-            ok = false;
+            let problem = format!("{}: {e}", dir.display());
+            self.count(e)?;
+            if self.dir_problem.as_ref() != Some(&problem) {
+                self.problems.push(problem.clone());
+                self.dir_problem = Some(problem);
+            }
             // Files may be hidden in there: later ones wait a few looks.
-            if self.fail(&dir, e)? {
+            if self.dir_tries.fail(now, every) {
                 return Ok(());
             }
+        } else {
+            self.dir_tries = Tries::default();
+            self.dir_problem = None;
         }
         if self.tx.is_full() {
             // The reader has not taken the last one yet: that one stays
@@ -186,70 +247,88 @@ impl Scout {
             return Ok(());
         }
         let count = files.len();
-        for (i, (key, path)) in files.into_iter().enumerate() {
-            match File::open(&path) {
+        let mut failed = false;
+        for (i, entry) in files.into_iter().enumerate() {
+            match File::open(&entry.1) {
                 Ok(file) => {
+                    let later = self.unopened.split_off(&entry);
+                    let older = std::mem::replace(&mut self.unopened, later);
+                    self.skip(older);
+                    let (key, path) = entry;
+                    self.unopened.retain(|(k, _), _| *k > key);
                     if self.tx.push(Found { path, key, file }).is_ok() {
                         self.last = Some(key);
                         self.behind = i + 1 < count;
-                        self.files_skipped += u64::try_from(i).unwrap_or(u64::MAX);
                     }
+                    // The next file that fails gets tries of its own.
+                    failed = false;
                     break;
                 }
                 Err(e) => {
-                    // One look counts as one failure, however many files.
-                    let wait = if ok {
-                        self.fail(&path, e)?
-                    } else {
-                        self.failed < GIVE_UP
-                    };
-                    ok = false;
-                    if wait {
+                    let kind = e.kind();
+                    let problem = format!("{}: {e}", entry.1.display());
+                    if !failed {
+                        // One look is one failure, however many files.
+                        self.count(e)?;
+                    }
+                    if self.unopened.insert(entry, Some(kind)) != Some(Some(kind)) {
+                        self.problems.push(problem);
+                    }
+                    if !failed && self.file_tries.fail(now, every) {
                         return Ok(());
                     }
+                    failed = true;
                 }
             }
         }
-        if ok {
-            self.failed = 0;
-            self.problem = None;
+        if !failed {
+            self.file_tries = Tries::default();
         }
         Ok(())
     }
 
-    /// Takes note of a failed look. Returns whether later files should still
-    /// wait for what failed, or the error itself while the reader has no
-    /// file to read: then there is no capture to keep alive.
-    fn fail(&mut self, path: &Path, e: std::io::Error) -> std::io::Result<bool> {
-        if self.last.is_none() && e.kind() != std::io::ErrorKind::NotFound {
+    /// Counts a failure, or returns it while the reader has no file to read:
+    /// then there is no capture to keep alive.
+    fn count(&mut self, e: std::io::Error) -> std::io::Result<()> {
+        if self.last.is_none() && e.kind() != ErrorKind::NotFound {
             return Err(e);
         }
         self.look_errors += 1;
-        self.failed = self.failed.saturating_add(1);
-        let problem = format!("{}: {e}", path.display());
-        if self.problem.as_ref() != Some(&problem) {
-            self.problem = Some(problem);
-            self.problem_is_new = true;
-        }
-        Ok(self.failed < GIVE_UP)
+        Ok(())
     }
 
-    /// What the latest look failed on, once per problem: the same failure
-    /// again at the next look is only counted.
-    pub fn take_problem(&mut self) -> Option<&str> {
-        if !std::mem::take(&mut self.problem_is_new) {
-            return None;
-        }
-        self.problem.as_deref()
+    fn skip(&mut self, files: BTreeMap<(Key, PathBuf), Option<ErrorKind>>) {
+        self.files_skipped += u64::try_from(files.len()).unwrap_or(u64::MAX);
+        self.skipped.extend(files.into_keys().map(|(_, path)| path));
     }
 
-    /// Looks that failed while the reader had a file to read.
+    /// The capture has ended: every newer file that was seen and never
+    /// opened is now a skipped one.
+    pub fn finish(&mut self) {
+        let files = std::mem::take(&mut self.unopened);
+        self.skip(files);
+    }
+
+    /// What looks failed on since the last call, each problem once: the same
+    /// failure again at the next look is only counted.
+    pub fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.problems)
+    }
+
+    /// The files skipped since the last call, oldest first.
+    pub fn take_skipped(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.skipped)
+    }
+
+    /// Failures while the reader had a file to read: per look one for the
+    /// directories and one for the files at most.
     #[must_use]
     pub fn look_errors(&self) -> u64 {
         self.look_errors
     }
 
-    /// Newer files left out because they could not be opened.
+    /// Newer files left out: they could not be opened, or, after
+    /// [`Self::finish`], had not been when the capture ended.
     #[must_use]
     pub fn files_skipped(&self) -> u64 {
         self.files_skipped

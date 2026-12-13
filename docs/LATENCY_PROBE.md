@@ -316,12 +316,24 @@ it is reported as a `rotation` line on stderr (`late_lines`,
 When several newer files exist, they are read one after the other, oldest
 first. A look that fails while a file is followed (a directory that cannot be
 listed, a newer file that cannot be opened) is counted in `look_errors`, shown
-on stderr as a `look_error` line and tried again at the next look; capture goes
-on. After three failed looks in a row, a later file that opens is taken and
-what was left out is counted in `files_skipped`: a run with that above 0 has a
-hole. If `--out` ends in a partial line (a run killed in the middle of a
-record), the next run ends that line before it appends and says so with
-`out_partial_line` on stderr; `hl-latency` still refuses the partial line.
+once on stderr as a `look_error` line and tried again at the next look; capture
+goes on. After three failed tries at least `--rescan-ms` apart, a later file
+that opens is taken. Each file left out is named on a `file_skipped` line and
+counted in `files_skipped`, and so is every newer file that was seen but not
+opened when the run ends, also one that only waited its turn.
+
+- `files_skipped` above 0: the run has a hole, or ended before it reached the
+  last hours.
+- `files_skipped` 0 and `look_errors` above 0: check the `look_error` lines. The
+  files in a directory that could not be listed are unknown and in no other
+  counter. If the directory becomes readable after a later hour was taken, they
+  are still not read.
+
+If `--out` ends in a partial line (a run killed in the middle of a record), the
+next run ends that line before it appends and says so with `out_partial_line`
+on stderr; `hl-latency` still refuses the partial line. For this an `--out`
+file that is not empty must be readable as well as writable, or the run ends at
+the start with exit code 1.
 
 Counters at exit (stderr, one JSON object): `lines`, `written`, `ring_dropped`,
 `bad_lines`, `oversized_lines`, `scan_fallbacks`, `height_breaks`,

@@ -443,7 +443,15 @@ impl NodeTailer {
             // rescan that is due stays due.
             return Ok(());
         }
-        self.finish_switch();
+        if matches!(self.switch, SwitchState::Reading(_)) {
+            // The next file may wait already, and switching to it would
+            // overwrite this report: the caller gets to take it first. A due
+            // rescan and a held file stay for the next poll, which
+            // `backlogged` asks for at once.
+            self.finish_switch();
+            self.backlogged = true;
+            return Ok(());
+        }
         let first = !self.polled;
         let walk = if self.arrivals.is_some() {
             // The scout walks; this thread only does so before it has
@@ -609,7 +617,8 @@ impl NodeTailer {
     }
 
     /// The most recent switch to a file that was not yet reported, once the
-    /// new file has been read to its end, if any.
+    /// new file has been read to its end, if any. Call it after every poll:
+    /// the next switch overwrites a report that was not taken.
     pub fn take_switch(&mut self) -> Option<Switch> {
         let SwitchState::Ready(sw) = self.switch else {
             return None;
@@ -626,7 +635,8 @@ impl NodeTailer {
     }
 
     /// True when the last [`Self::poll`] stopped at its read budget with
-    /// data possibly still waiting: poll again without sleeping.
+    /// data possibly still waiting, or ended early so that
+    /// [`Self::take_switch`] can be called: poll again without sleeping.
     #[must_use]
     pub fn backlogged(&self) -> bool {
         self.backlogged
