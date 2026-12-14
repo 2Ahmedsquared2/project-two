@@ -166,3 +166,112 @@ A modify leg: the old order is cancelled first, then the new one goes through 9 
 `Error placing new order during modify:` (R43 OBSERVED; the engine's `modify` comment has the
 old-order counts: spot balance 0 alive / 421 gone). So the old order's hold, margin and count are
 released **before** the new order is checked. Steps 5 to 8 run before the cancel (zero size: 2 / 0).
+
+## 2. Task 3: positions and reduce-only
+
+Blocks this removes, lead's count (not rerun): with vault, minimum value, builder fee and
+`scheduleCancel` done, 597 / 654 blocks of A / B have no blocker; with reduce-only legs and the
+reduce-only refusal, 765 / 869. Blockers: `shape:reduce-only-leg`, `ref:reduceonly-refusal`.
+
+### 2.1 State
+
+Per (user, perp asset), one `Position` in the slab (0.3):
+
+| Field | Type | Unit | Bound |
+|---|---|---|---|
+| `szi` | `i64` | lots, signed (long above 0) | a position of 2^63 lots at the smallest price of 1 tick is 9.2 x 10^12 USDC (0.1). Checked add |
+| `entry_ntl` | `i128` | ticks x lots, signed like `szi` | `\|szi\| < 2^63` and a price is below `2^64`, so the sum of `px x sz` over the open lots is below `2^127` |
+| `ro_bid`, `ro_ask` | `u64` each | lots of this user's resting reduce-only orders per side | each is at most the book's level total, which the book keeps in `u64` |
+| `next_of_user` | `u32` | slab index | 0.3 |
+
+Per resting order, in the book slot: `reduce_only: bool` (one bit; the engine's `modify` comment names
+this gap: a modify that changes the flag is refused and the old order stays, 37 / 1). `RestingOrder`
+and `SnapshotOrder` already carry the flag from the L4 snapshot; `from_snapshot` drops such orders
+today and must load them.
+
+A position with `szi == 0` and no resting order of the user on that asset is freed (slot back to the
+free list), so the slab does not grow with users who once traded.
+
+### 2.2 Events
+
+`s` = +1 for a buy, -1 for a sell. `q` = fill size in lots, `P` = fill price in ticks. Both sides of
+a fill are updated, taker first (order: GUESS, it only matters for the journal).
+
+| Event | Update | Rounding |
+|---|---|---|
+| Fill that opens or adds (`szi == 0` or same sign as `s`) | `szi += s*q`; `entry_ntl += s*P*q` | exact |
+| Fill that reduces (`sign(szi) != s`), `c = min(q, \|szi\|)` | `removed = entry_ntl * c / \|szi\|`; `pnl = sign(szi) * (P*c - \|removed\|)`, to the user's margin (task 4); `entry_ntl -= removed`; `szi += s*c`. When `c == \|szi\|`: `removed = entry_ntl` exactly | the division: GUESS, truncate toward zero (DECISION, the plain integer division). Decided by `closedPnl` of `node_fills` |
+| Fill that flips (`q > \|szi\|`) | reduce with `c = \|szi\|`, then open with `q - c` at `P` | exact after the reduce |
+| A resting reduce-only order is placed, cancelled, filled or modified | `ro_bid` / `ro_ask` plus or minus its size | exact |
+| Position shrinks below the user's resting reduce-only size | GUESS, three candidates in `AccountRules.ro_resting`: `Keep` (do nothing until it would fill), `CancelOnClose` (cancel all when `szi` reaches 0), `ClipAtFill` (a reduce-only maker fills at most `\|szi\|`, the rest is cancelled). The docs' order-status list is said to hold `reduceOnlyCanceled` (`D/for-developers/api/info-endpoint`, order status; not re-read) | decided by `node_order_statuses`: count that status and what preceded it |
+| Liquidation | fills like any other, sent by native with no action in the block (VERIFIED, `D/trading/liquidations`: "market orders to the book") | not built here; a block whose `node_fills` hold a liquidation is counted apart, see 3.5 |
+| Funding | does not change `szi` or `entry_ntl` | task 4 |
+
+### 2.3 Checks
+
+Step 10 of section 1. With `p = szi` of (user, asset) and a leg of side `s`, size `q`, `reduce_only`:
+
+1. `p == 0` or `sign(p) == s`: refuse, `Reduce only order would increase position. asset=<asset>`
+   (VERIFIED R36; that `p == 0` gives the same text is a GUESS).
+2. `q > |p|`: GUESS (R36c). `AccountRules.ro_oversize`: `Clip` (place `|p|`, DECISION for the first
+   run: it is what the docs' "reduce only" wording suggests and what R19 needs) or `Refuse`.
+3. Resting reduce-only size already covers the position (`q + ro_side > |p|`): GUESS. Candidates:
+   count only the position (`Ignore`), or clip against `|p| - ro_side`.
+4. Zero size on a reduce-only leg (R25c, R25d): GUESS that it means `|p|`. Behind `ro_zero_is_all`.
+
+A reduce-only leg that passes takes no margin and no hold (GUESS, R9) and is exempt from step 13.
+It is **not** exempt from the minimum value (R18 OBSERVED), with the guess R19 for a whole position
+under $10: that guess needs `|p| * mark` and is step 15's business, fed from this state.
+
+At the fill (step 17): a reduce-only maker never fills more than `|p|` at that moment (GUESS, `ro_resting`).
+
+### 2.4 What the snapshot must hold
+
+| Field | In the node's state file | In a public info answer | If nowhere |
+|---|---|---|---|
+| `szi` per (user, perp asset), every dex | GUESS yes: a node restarts from `periodic_abci_states`, so the file must hold positions. Its layout is not in the docs | `clearinghouseState` `assetPositions[].position.szi` (VERIFIED field; **per user and per dex only**, no request for all users) | `node_fills` `startPosition` (named in `M&L` section 4) gives the position before each fill: every user is known from their first fill in the window on. Legs before that first fill are Unsupported |
+| `entry_ntl` | GUESS yes | `entryPx` (a rounded decimal string: not exact) | start at 0 and take `closedPnl` from `node_fills` on trust until the position has been flat once |
+| resting reduce-only orders with size | L4 snapshot, field `reduceOnly` (exists in `snapshot.rs`) | `frontendOpenOrders` (per user) | n/a, the L4 file has it |
+| trigger orders | L4 snapshot **only when asked with `includeTriggerOrders: true`**; session 1 asks with `false` (`snapshot.rs` header) | `frontendOpenOrders` (per user) | task 3 can start without; task 7's count cannot be exact |
+
+Missing `szi`: task 3 still starts, on the `startPosition` fallback, and the pass line of 2.5 is then
+counted only over legs after the user's first fill. Missing L4 `reduceOnly`: nothing to fall back on,
+but it is there today.
+
+### 2.5 Tests from recorded data
+
+- Reproduce: every `Reduce only order would increase position` refusal (A 536, B 517 order legs, `M&L`
+  C1) and every accepted reduce-only leg, in a window that starts at a snapshot. Count:
+  `python3 -I scripts/margin_scan.py detail $A` gives the recorded side; the replay tool
+  (`p2-node replay`) gives ours. A and B have no snapshot, so on A and B only the `startPosition`
+  fallback can be scored, and only with `node_fills` for those heights, which we do not have. So the
+  first real score is on the session-1 window.
+- Pass line: in the window, every recorded reduce-only refusal is refused with the same text, and no
+  accepted reduce-only leg is refused. Then: for every fill in `node_fills`, our `szi` before the fill
+  equals `startPosition` and our `pnl` equals `closedPnl` (to the last printed digit).
+- `block_count.py count` on A and B before and after, with `shape:reduce-only-leg` and
+  `ref:reduceonly-refusal` in `--handled`: expected 765 / 869, lead's number.
+- Unit tests, asset 0, lots and ticks as plain integers:
+
+| Position | Leg | Expected |
+|---|---|---|
+| +5 | sell 3, reduce-only, GTC, rests | `resting`; `ro_ask == 3` |
+| +5 | buy 1, reduce-only | error `Reduce only order would increase position. asset=0` |
+| 0 | sell 1, reduce-only | same error (GUESS) |
+| +5 | sell 8, reduce-only, IOC, book has 10 at the price | `Clip`: filled 5, position 0. `Refuse`: the error |
+| +5, entry 500 (5 lots at 100) | sell 2 at 130 (fill) | `szi 3`, `entry_ntl 300`, `pnl +60` |
+| +3, entry 1000 (uneven) | sell 1 at 400 | `removed = 1000*1/3 = 333`, `pnl +67`, `entry_ntl 667` (truncation, GUESS) |
+| +5 | sell 8 at 100 (not reduce-only, fill) | `szi -3`, `entry_ntl -300` |
+| -4 | modify a resting reduce-only buy 2 into a plain buy 2 | refused, old order stays (37 / 1 in the engine's comment; text to take from the recorded legs) |
+
+### 2.6 Guesses of this task
+
+| Guess | Turns into OBSERVED by |
+|---|---|
+| G3.1 Oversize reduce-only is clipped (R36c) | replay the session window under `Clip` and `Refuse`; one has zero wrong answers |
+| G3.2 What happens to resting reduce-only orders when the position shrinks | `node_order_statuses`: the status and time of every reduce-only order that ends without a cancel action |
+| G3.3 Size 0 means the whole position (R25d) | the R25c legs replayed with positions: does the fill size equal `\|p\|` |
+| G3.4 `entry_ntl` reduce rounds toward zero | `closedPnl` in `node_fills` over every reducing fill of the window |
+| G3.5 Position 0 gives the reduce-only text | count refused reduce-only legs of users whose `szi` is 0 in the state |
+| G3.6 The state file holds positions per user | open the file (section 7, first read) |
+| G3.7 A reduce-only leg takes no margin and no open-order slot different from others | pair counts (10, 13) and (9, 10) |
