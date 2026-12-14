@@ -1,5 +1,6 @@
 """Small JSON jobs of host/session1.sh, standard library only.
 
+base   print the state file a replay of the recording starts from
 cut    write blocks, diffs, statuses and block times of exactly H0 < h <= H1
 dexs   print the dex names of a saved perpDexs answer, one per line
 check  list what a recording holds and what is missing, one line per item
@@ -211,12 +212,32 @@ def cut(h0: int, h1: int, lists: Path, out: Path) -> str:
     return "\n".join(said)
 
 
-def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], int]:
+def base_state(session: Path) -> tuple[int, Path]:
+    """The state a replay starts from: the newest at or before the first snapshot, without one the oldest."""
+    found = {int(m[1]): f for f in (session / "abci").iterdir() if (m := re.fullmatch(r"(\d+)(\.rmp)?", f.name))}
+    start = session / "l4/START"
+    if start.exists():
+        h0 = int(start.read_text())
+        found = {h: f for h, f in found.items() if h0 - STATE_AGE <= h <= h0}
+        if not found:
+            raise Refused(f"no state file at or before height {h0}")
+        return max(found.items())
+    if not found:
+        raise Refused("no state file")
+    return min(found.items())
+
+
+def check(session: Path, lists: Path, want: int, most: int, tell: Callable[[str], None]) -> tuple[list[str], int]:
     """What a recording holds, item by item, and how many of the items a later task needs are missing.
 
     The items: what `session1.sh replay` reads, and section 8 of docs/ACCOUNT_STATE_DESIGN.md.
     """
     rows: list[str] = []
+
+    def row(text: str) -> None:  # told at once: a check that is cut off still says how far it came
+        rows.append(text)
+        tell(text)
+
     missing = {"must": 0, "should": 0}
     differ = 0
 
@@ -231,7 +252,7 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
         except (Refused, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
             state, detail = "MISSING", str(e) or type(e).__name__
             missing[level] += 1
-        rows.append(f"{state:8}{level:7}{name}: {detail}")
+        row(f"{state:8}{level:7}{name}: {detail}")
 
     def pair() -> tuple[int, int]:
         h0, h1 = (session / "l4/PAIR").read_text().split()
@@ -260,18 +281,40 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
 
     def length() -> str:
         h0, h1 = pair()
-        if not want <= h1 - h0 <= most:
-            raise Refused(f"{h1 - h0} blocks, wanted {want} and not over {most}")
+        if h1 - h0 < want:
+            raise Refused(f"{h1 - h0} blocks, wanted {want}")
+        return f"{h1 - h0} blocks"
+
+    def not_over() -> str:
+        h0, h1 = pair()
+        if h1 - h0 > most:
+            raise Refused(f"{h1 - h0} blocks, the replay refuses over {most}")
         return f"{h1 - h0} blocks"
 
     diff_files: list[str] = []
 
     @cache
     def diffs() -> Seen:
-        return by_height(lists / "diffs.list", NUMBER, *pair(), diff_files)
+        return by_height(lists / "diffs.list", NUMBER, first(), pair()[1], diff_files)
 
-    def blocks() -> str:
-        return judge("blocks", blocks_of(diffs(), diff_files, lists / "blocks.list", []), *pair())
+    @cache
+    def blocks() -> Seen:
+        return blocks_of(diffs(), diff_files, lists / "blocks.list", [])
+
+    def first() -> int:  # the state's height; without a state the window is still looked at
+        try:
+            return min(base_state(session)[0], pair()[0])
+        except (Refused, OSError):
+            return pair()[0]
+
+    def window(name: str, seen: Seen, before: bool = False) -> str:
+        h0, h1 = pair()
+        if before:
+            h0, h1 = base_state(session)[0], h0
+            if h0 == h1:
+                return f"none needed, the state is at height {h0}"
+        kept = {h: w for h, w in seen.first.items() if h0 < h <= h1}
+        return judge(name, Seen(kept, *({h for h in s if h in kept} for s in (seen.same, seen.differ, seen.late))), h0, h1)
 
     def times() -> str:
         files: list[str] = []
@@ -289,14 +332,16 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
         return text
 
     def state(before: bool) -> str:
+        if before:
+            return full(base_state(session)[1])
         h0 = int((session / "l4/START").read_text())
         found = {
             int(m[1]): f for f in (session / "abci").iterdir() if (m := re.fullmatch(r"(\d+)(\.rmp)?", f.name))
         }
-        heights = [h for h in found if (h0 - STATE_AGE <= h <= h0 if before else h > h0)]
+        heights = [h for h in found if h > h0]
         if not heights:
-            raise Refused(f"no state file {'at or before' if before else 'after'} height {h0}")
-        return full(found[max(heights) if before else min(heights)])
+            raise Refused(f"no state file after height {h0}")
+        return full(found[min(heights)])
 
     def triggers() -> str:
         return full(max((session / "l4").glob("triggers-*.json"), default=session / "l4/triggers"))
@@ -313,8 +358,11 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
 
     item("must", "snapshots at both ends of the window", pair_files)
     item("should", "window length", length)
-    item("must", "diffs of every height of the window", lambda: judge("diffs", diffs(), *pair()))
-    item("must", "blocks of every height of the window", blocks)
+    item("must", "window not over the replay's limit", not_over)
+    item("must", "diffs of every height of the window", lambda: window("diffs", diffs()))
+    item("must", "blocks of every height of the window", lambda: window("blocks", blocks()))
+    item("must", "diffs from the state file to the window", lambda: window("diffs", diffs(), True))
+    item("must", "blocks from the state file to the window", lambda: window("blocks", blocks(), True))
     item("must", "native's block times (node_fast_block_times)", times)
     item("must", "node_order_statuses", lambda: events("statuses"))
     item("must", "node_fills", lambda: events("fills"))
@@ -333,7 +381,7 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
     item("should", "perpsAtOpenInterestCap of every dex", lambda: per_dex("perpsAtOpenInterestCap"))
     item("should", "answers for users of the window", users)
     word = "INCOMPLETE" if missing["must"] else "COMPLETE"
-    rows.append(
+    row(
         f"RECORDING {word}: missing {missing['must']} must-have and {missing['should']} should-have items"
         + (f"; {differ} with heights written twice and DIFFERENT, look at them before a replay" if differ else "")
     )
@@ -365,6 +413,8 @@ def main() -> int:
     k.add_argument("--lists", type=Path, required=True)
     k.add_argument("--want", type=int, required=True)
     k.add_argument("--most", type=int, required=True)
+    s = sub.add_parser("base")
+    s.add_argument("session", type=Path)
     d = sub.add_parser("dexs")
     d.add_argument("perp_dexs", type=Path)
     b = sub.add_parser("books")
@@ -376,9 +426,10 @@ def main() -> int:
         if a.job == "cut":
             print(cut(a.h0, a.h1, a.lists, a.out))
         elif a.job == "check":
-            rows, gone = check(a.session, a.lists, a.want, a.most)
-            print("\n".join(rows))
+            _, gone = check(a.session, a.lists, a.want, a.most, lambda row: print(row, flush=True))
             return 1 if gone else 0
+        elif a.job == "base":
+            print(base_state(a.session)[1])
         elif a.job == "dexs":
             print("\n".join(dexs(a.perp_dexs)))
         else:

@@ -376,6 +376,13 @@ last_block_line() { # last_block_line FILE : its newest complete line (native ma
 files_since() { # files_since DIR MARKER : files changed after MARKER, oldest hour first
   { find "$1" -type f -newer "$2" -print0 2>/dev/null | sort -zV | tr '\0' '\n'; } || true
 }
+recorded_files() { # recorded_files DIR : files changed since the tip and, when the state the replay starts from is older, since that state
+  # The newest file from before the state comes too: it may hold the first heights after it.
+  local d="$HL_HOME/data/$1" base
+  base="$(input_py base "$SESSION_DIR" || true)"
+  if [ -z "$base" ] || [ "$base" -nt "$SESSION_DIR/synced.marker" ]; then files_since "$d" "$SESSION_DIR/synced.marker"; return 0; fi
+  { { find "$d" -type f ! -newer "$base" 2> /dev/null || true; } | sort -V | tail -n1; files_since "$d" "$base"; } || true
+}
 last_height() {
   local f
   f="$(newest_file "$HL_HOME/data/node_fast_block_times")"
@@ -1141,7 +1148,7 @@ step7() {
   cmd_soft sudo "$here/tune.sh" --undo
   check "record the final hash and version (from the stored path; start hash compared)" final_hash
   check "the recording, item by item, into RECORDING.txt: what the replay and docs/ACCOUNT_STATE_DESIGN.md need, at most ${CHECK_S} s" check_recording
-  check "pack: data written since synced.marker, states and snapshots into session1-<utc>.tar.zst (gzip if no zstd); the small records into records.tgz; each read back (zstd -t, file count), SHA256SUMS" pack_session
+  check "pack: data written since synced.marker (or since the state the window starts from), states and snapshots into session1-<utc>.tar.zst (gzip if no zstd); the small records into records.tgz; each read back (zstd -t, file count), SHA256SUMS" pack_session
   note "left out: catch-up output. Without synced.marker only records.tgz is made"
   upload_lines
   mac_line
@@ -1179,7 +1186,7 @@ check_recording() { # RECORDING.txt; a missing must-have or a check that did not
   fi
   mkdir -p "$lists"
   for d in blocks:replica_cmds diffs:node_raw_book_diffs statuses:node_order_statuses times:node_fast_block_times fills:node_fills misc:misc_events; do
-    files_since "$HL_HOME/data/${d#*:}" "$SESSION_DIR/synced.marker" > "$lists/${d%%:*}.list"
+    recorded_files "${d#*:}" > "$lists/${d%%:*}.list"
   done
   timeout -k "$KILL_S" "$CHECK_S" python3 -I "$here/session1_input.py" check --session "$SESSION_DIR" --lists "$lists" \
     --want "$REPLAY_BLOCKS" --most "$REPLAY_MAX_BLOCKS" > "$out" || rc=$?
@@ -1268,7 +1275,7 @@ pack_session() { # never stops half way: what fails sets PACK_FAILED, the rest i
   if [ -e "$SESSION_DIR/synced.marker" ]; then synced=1; fi
   if ((synced == 1)); then
     for d in replica_cmds node_raw_book_diffs node_order_statuses node_fills misc_events node_fast_block_times; do
-      files_since "$HL_HOME/data/$d" "$SESSION_DIR/synced.marker" >> "$raw"
+      recorded_files "$d" >> "$raw"
     done
     for d in abci l4; do
       if [ -d "$SESSION_DIR/$d" ]; then find "$SESSION_DIR/$d" -type f >> "$raw"; fi
