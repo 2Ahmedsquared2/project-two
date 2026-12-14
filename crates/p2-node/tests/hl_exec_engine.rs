@@ -489,10 +489,12 @@ fn priority_fee_grouping_is_modelled_and_other_groupings_are_not() {
     }
 }
 
-/// A builder fee changes what the user pays, not the book or the answer.
+/// An approved builder fee changes what the user pays, not the book or the
+/// answer. Without a known approval: `tests/refusals.rs`.
 #[test]
 fn a_builder_fee_order_runs_like_any_other() {
     let mut e = engine();
+    assert!(e.approve_builder(A, B, 10));
     let mut o = order(true, "100000", "0.01", "Gtc");
     o["builder"] = json!({"b": B, "f": 10});
     let (r, d) = run(&mut e, A, &o);
