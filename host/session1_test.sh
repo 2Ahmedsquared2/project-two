@@ -416,6 +416,24 @@ grep -q "gap may exist" "$c/capture-A.txt" && ok "the record says that a gap may
 out="$(cap 70 999 'at_min 180; step4')"
 expect "a second step 4 after the 120 min still sees a dead node" 3 $? "STOP CONDITION.*no new block" "$out"
 
+# Round 2, N2: a slow snapshot is not a stall. The clock jumps 240 s inside the first snapshot_due; with SKIP set, the block of one poll is not written.
+slow() { # slow SKIP : the poll after the slow snapshot writes no block when SKIP is 2 (a late poll), else all do
+  fresh
+  cap 999 999 'cnt=0; on_sleep() { cnt=$((cnt + 1)); if [ "$cnt" = '"$1"' ]; then return 0; fi
+      echo "{\"height\":$(uptime_s),\"block_time\":\"$(($(uptime_s) - 1))\"}" > "$HOME/hl/data/node_fast_block_times/hourly/20261201/6"; }
+    jumped=0; snapshot_due() { if [ "$jumped" = 0 ]; then jumped=1; echo $(($(uptime_s) + 240)) > "$HOME/up"; fi; }
+    step4; echo DONE'
+}
+out="$(slow 9999)"; rc=$?
+expect "a slow first snapshot does not stop capture A" 0 "$rc" "^DONE" "$out"
+refute "and is not written down as a stall" "stall" "$(cat "$c/capture-A.txt")"
+out="$(slow 2)"; rc=$?
+expect "a slow first snapshot and one late poll do not stop capture A" 0 "$rc" "^DONE" "$out"
+refute "and are not written down as a stall" "stall: no new block since" "$(cat "$c/capture-A.txt")"
+fresh
+out="$(cap 20 999 'step4')"; rc=$?
+expect "a real stall of 5 min still stops capture A after the change" 3 "$rc" "STOP CONDITION.*no new block for 5 min" "$out"
+
 # ---- item 6: the pack. Only data since the tip, read back, and no error hidden. ----
 stub zstd 'for a; do l="$a"; done
 [ "$T_ZSTD" = fail ] && { cat > /dev/null; exit 1; }

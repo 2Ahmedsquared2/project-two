@@ -1028,13 +1028,14 @@ snapshot_due() { # snapshot_due NOW END [final] : the other snapshots, once each
 }
 
 capture_wait() {
-  local i=0 now end good prev="" b lag
+  local i=0 now end good prev="" b lag ok
   now=$(($(now_ms) / 1000))
   good="$now"
   end=$(($(cat "$SESSION_DIR/capture-A.start") + CAPTURE_A_MIN * 60))
   # A second run with no time left still looks long enough to see a dead node.
   if ((end < now + STALL_STOP_MIN * 60)); then end=$((now + STALL_STOP_MIN * 60)); fi
   while ((now < end)); do
+    ok=0
     sleep 60
     check_stops
     now=$(($(now_ms) / 1000))
@@ -1043,6 +1044,7 @@ capture_wait() {
     if [ "$lag" != none ] && ((lag <= LINE_LAG_S)) && [ "$b" != "$prev" ]; then
       if ((now - good > 90)); then put capture-A.txt "stall over: no new block from $(utc_at "$good") to $(utc_at "$now")"; fi
       good="$now"
+      ok=1
     else
       say "    WARNING: no new recent block (newest is ${lag} s old), $(((now - good) / 60)) min so far"
       if ((now - good >= STALL_STOP_MIN * 60)); then
@@ -1055,6 +1057,9 @@ capture_wait() {
     prev="$b"
     if ((i % 5 == 0)); then link_new_states; fi
     snapshot_due "$now" "$end"
+    # A snapshot may take minutes (the first one, with the account state and the trigger snapshot, up to 5): the
+    # block that was read before it is still the last one seen, so the time it took is no stall.
+    if ((ok == 1)); then good=$(($(now_ms) / 1000)); fi
     i=$((i + 1))
   done
   snapshot_due "$now" "$end" final
