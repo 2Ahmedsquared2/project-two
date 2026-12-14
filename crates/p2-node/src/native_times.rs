@@ -9,6 +9,8 @@
 //! with it (execution only, or more) is not documented: the report names the
 //! field, not an interpretation.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -60,6 +62,54 @@ pub fn parse_line(line: &str) -> Result<NativeTime, NativeTimeError> {
         block_time: r.block_time,
         apply_ns,
     })
+}
+
+/// Every line of a `node_fast_block_times` file, by height; blank lines are
+/// skipped.
+///
+/// # Errors
+/// A line that does not parse, or a height written twice: which of the two
+/// times is the block's is not ours to pick.
+pub fn by_height(text: &str) -> Result<HashMap<u64, NativeTime>, String> {
+    let mut m = HashMap::new();
+    for (i, l) in text.lines().enumerate() {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let t = parse_line(l).map_err(|e| format!("line {}: {e}", i + 1))?;
+        let height = t.height;
+        if m.insert(height, t).is_some() {
+            return Err(format!("line {}: height {height} twice", i + 1));
+        }
+    }
+    Ok(m)
+}
+
+/// Native's `apply_duration` for each (height, block time in ns) of `blocks`;
+/// `None` for a height native did not write.
+///
+/// # Errors
+/// A height whose block time in native's file is another: the two files do not
+/// number the same blocks.
+pub fn join(
+    blocks: &[(u64, u64)],
+    native: &HashMap<u64, NativeTime>,
+) -> Result<Vec<Option<u64>>, String> {
+    let one = |&(height, time_ns): &(u64, u64)| {
+        let Some(t) = native.get(&height) else {
+            return Ok(None);
+        };
+        let theirs = hl_block::parse_time_ns(&t.block_time)
+            .map_err(|e| format!("height {height}: block time {:?}: {e}", t.block_time))?;
+        if theirs == time_ns {
+            Ok(Some(t.apply_ns))
+        } else {
+            Err(format!(
+                "height {height}: native's block time is {theirs} ns, the replayed block's {time_ns} ns"
+            ))
+        }
+    };
+    blocks.iter().map(one).collect()
 }
 
 /// Seconds as decimal text (`d+[.d+][e[+-]d+]`) to integer ns, truncated.
