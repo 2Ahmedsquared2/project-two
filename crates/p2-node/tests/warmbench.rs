@@ -34,7 +34,7 @@ fn synthetic_diffs_build_the_book() {
     let mut book = Book::new();
     let mut n = 0;
     for h in 1..=20u64 {
-        n += apply_diffs(&mut book, &diffs[&h].1);
+        n += apply_diffs(&mut book, &diffs[&h].1).unwrap();
     }
     assert_eq!(n, 80);
     assert_eq!(book.order_count(), 80);

@@ -598,7 +598,7 @@ impl Pair {
         })
     }
 
-    fn undecodable(&self, i: usize, e: &hl_block::BlockError) -> String {
+    fn no_time(&self, i: usize, e: &dyn std::fmt::Display) -> String {
         format!("{}: height {}: {e}", self.path, self.ids[i].0)
     }
 
@@ -606,7 +606,7 @@ impl Pair {
     /// whole file, so it runs after the measured blocks.
     fn check_aligned(&self) -> Result<(), String> {
         for (i, (line, &(height, diffs_ms))) in self.lines.iter().zip(&self.ids).enumerate() {
-            let block = hl_block::decode_block(line).map_err(|e| self.undecodable(i, &e))?;
+            let block = hl_block::decode_block(line).map_err(|e| self.no_time(i, &e))?;
             let block_ms = block.time_ns / 1_000_000;
             if block_ms != diffs_ms {
                 let e = Misaligned {
@@ -722,7 +722,7 @@ fn run_trial(a: &Args) -> Result<String, (u8, String)> {
                     &mut book,
                     arena.as_mut().map(hl_warm::Arena::as_mut_slice),
                 )
-                .map_err(|e| (1, set.undecodable(i, &e)))?
+                .map_err(|e| (1, set.no_time(i, &e)))?
                 .1;
             }
         }
@@ -742,7 +742,7 @@ fn run_trial(a: &Args) -> Result<String, (u8, String)> {
             &mut book,
             arena.as_mut().map(hl_warm::Arena::as_mut_slice),
         )
-        .map_err(|e| (1, measured.undecodable(i, &e)))?;
+        .map_err(|e| (1, measured.no_time(i, &e)))?;
         sink ^= c;
         times.push(ns);
     }
