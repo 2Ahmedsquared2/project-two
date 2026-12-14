@@ -85,6 +85,7 @@ fn diff(kind: DiffKind) -> BookDiff {
         px: Px(100),
         kind,
         cloid: None,
+        prio: None,
     }
 }
 
@@ -108,6 +109,7 @@ fn fresh(asset: Asset, oid: u64) -> BookDiff {
             insert_before: None,
         },
         cloid: Some(Cloid(9)),
+        prio: None,
     }
 }
 
@@ -361,6 +363,7 @@ proptest! {
                 px: Px(px),
                 kind,
                 cloid: None,
+                prio: None,
             });
         }
         // The engine's own block changes the books first.
@@ -421,6 +424,7 @@ fn snapshot_next_oid_at_or_below_a_resting_oid_is_an_error() {
             sz: Sz(1),
             cloid: None,
             t_ms: 0,
+            prio: None,
         });
         Engine::from_l4_snapshot(&[0], orders, next.map(Oid), CAP, EngineConfig::default())
             .map(|e| e.next_oid())
