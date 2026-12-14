@@ -429,3 +429,107 @@ moving state: usable to check a state file we have decoded, not to replace it.
 | G4.9 Default leverage and mode of a (user, asset) never set | `activeAssetData` for a handful of fresh (user, coin) pairs; or the state file's layout |
 | G4.10 Where the margin check sits (R40) | pair counts (13, 14) and (13, 15) |
 | G4.11 `ntli` is micro-USDC | re-read `D/for-developers/api/exchange-endpoint`; then the two state files |
+
+## 4. Task 5: spot balances and holds
+
+Blocks this removes, lead's count (not rerun): from 1,264 / 1,453 to 1,876 / 2,152. Blocker:
+`ref:spotbal`. Independent of tasks 3 and 4 except for unified users (3.3).
+
+### 4.1 State
+
+Per (user, token), one `SpotCell` in its slab (0.3):
+
+| Field | Type | Unit | Bound |
+|---|---|---|---|
+| `total` | `u64` | wei of the token (`10^-weiDecimals`) | DECISION: `u64`, with a check at load: for every token, `max supply x 10^weiDecimals < 2^64`. USDC in the docs' example has `weiDecimals` 8: `2^64` wei is 1.8 x 10^11 USDC. A token that fails the check is listed, its pairs get no grid, and legs on them stay Unsupported. Max supply is in `tokenDetails` (request exists, VERIFIED; the field name is a GUESS). Reason for `u64` over `u128`: two cells per leg stay in one cache line; changed to `u128` if the first read of the snapshot shows a failing token that trades |
+| `hold` | `u64` | wei, `hold <= total` always | same |
+
+Free balance is `total - hold`, never stored (the NautilusTrader rule: two of three numbers).
+
+Per resting spot order, in the book slot: nothing new. Its hold is recomputed from its remaining size
+and price (4.2), so the hold released at a cancel or fill is exactly the hold taken. DECISION, reason:
+a stored per-order hold is 8 more bytes on every slot of every book, perp books included.
+
+Per token (`TokenInfo`): `wei_decimals: u8`, `sz_decimals: u8`. Per spot pair: `base: TokenIx`,
+`quote: TokenIx` (`spotMeta.universe[].tokens`, VERIFIED fields), and two factors computed at load:
+
+- `base_wei_per_lot = 10^(weiDecimals_base - szDecimals_pair)`. Needs `weiDecimals >= szDecimals`:
+  asserted at load (GUESS that it always holds).
+- `quote_wei = (ticks x lots) x 10^(weiDecimals_quote - 8)` when `weiDecimals_quote >= 8` (exact; USDC
+  is 8 in the docs' example, VERIFIED). A quote token under 8: a division, rounding GUESS; such pairs
+  get no grid until a count shows the rounding. `M&L` leaves non-USDC quotes untested too (A 1,557 legs).
+
+### 4.2 Events
+
+| Event | Update | Rounding |
+|---|---|---|
+| Buy rests (`q` lots at `P`) | quote cell: `hold += quote_wei(P*q)` | exact (R13 GUESS that the hold is the full amount) |
+| Sell rests | base cell: `hold += q * base_wei_per_lot` | exact |
+| Cancel, or the cancel half of a modify | the same amount back out of `hold` | exact |
+| Fill, buyer | quote: `total -= quote_wei(P_fill*q)`; if the buyer was the maker, `hold -= quote_wei(P_fill*q)` (its own price). Base: `total += q * base_wei_per_lot - fee` | fee: GUESS, in which token it is taken (candidates: the token received; always the quote), its rate (`userSpotCrossRate` / `userSpotAddRate` of `userFees`, VERIFIED fields) and its rounding. Decided by `fee` and `feeToken` in `node_fills` (fields not re-read) |
+| Fill, seller | base: `total -= q * base_wei_per_lot`, maker `hold -=` the same. Quote: `total += quote_wei(P*q) - fee` | same |
+| Taker buy that fills below its limit | it never held anything; only `total` moves | exact |
+| `spotSend`, `sendAsset`, `usdClassTransfer`, `cDeposit`, `cWithdraw`, `borrowLend`, EVM transfers, deposits, `userOutcome` | change `total` | not in this task; the user is marked `Unknown` (as in 3.2). `ACTION_TYPES.md` has the counts |
+
+### 4.3 The check
+
+Step 12 of section 1. A buy of `q` at `P` needs `quote_wei(P*q)` of the quote token; a sell needs
+`q * base_wei_per_lot` of the base token. Refuse when `total - hold < need`:
+`Insufficient spot balance asset=<asset>`; on a modify leg `Error placing new order during modify:
+Insufficient spot balance` (OBSERVED texts, R12, R43).
+
+Guesses inside it, each a value in `AccountRules`:
+
+- `spot_need_price`: the limit price (DECISION for the first run) or, for an IOC or a crossing GTC,
+  the price it would execute at.
+- `spot_need_fee`: whether the need includes the fee.
+- Unified users: the USDC cell is shared with perp margin (VERIFIED). Whether perp margin in use
+  lowers the free spot USDC: GUESS, yes in the first run. The text `Too many abstraction operations`
+  (task 7) fires on these users.
+- A modify releases the old order's hold first (OBSERVED: old order gone in 421 of 421 modify legs
+  refused for spot balance, the engine's `modify` comment). So a modify that only lowers the size never fails here.
+
+### 4.4 What the snapshot must hold
+
+| Field | In the node's state file | In a public info answer | If nowhere |
+|---|---|---|---|
+| `total` per (user, token) | GUESS yes | `spotClearinghouseState` `balances[].total` (per user; a decimal string, so exact only if printed with all `weiDecimals` digits: GUESS) | **nothing replaces it. Task 5 cannot start.** |
+| `hold` per (user, token) | GUESS yes | same answer, `hold` | recomputed from the L4 snapshot's resting spot orders with 4.2. The comparison of that sum with the file's `hold` is the first test of R13 and costs no replay |
+| resting spot orders with user | L4 snapshot (exists) | | n/a |
+| `spotMeta` (tokens, pairs, decimals) at the window start | maybe | `spotMeta` (no user) | n/a; session 1 must save it next to `meta` (check that it does: SESSION1.md names only `meta`) |
+| spot fee rates per user | GUESS yes | `userFees` | from the first fill, as 3.4 |
+
+### 4.5 Tests from recorded data
+
+- First, with no replay: for every (user, token) in the state file, the sum of 4.2's holds over the
+  L4 snapshot's resting orders equals the file's `hold`. Pass: equal for every cell. This tests R13
+  on every resting spot order at once.
+- Reproduce: every `Insufficient spot balance` refusal in the session window (order legs A 8,231, B
+  8,126 per 10,000 blocks; batchModify A 407, B 258; `margin_scan.py census`, C1), and no accepted
+  spot leg refused.
+- End state: our cells against the second state file, for users with no transfer in between.
+- `block_count.py count` with `ref:spotbal` handled: expected 1,876 / 2,152 after tasks 3 and 4 (lead's number).
+- Unit tests (pair asset 10000, base token `szDecimals` 2 and `weiDecimals` 8, quote USDC
+  `weiDecimals` 8, so a price has 6 decimals; amounts written as decimals for reading):
+
+| State | Leg | Expected |
+|---|---|---|
+| USDC total 100, hold 0 | buy 10.00 at 10 (needs 100), GTC, rests | `resting`; USDC hold 100 |
+| USDC total 100, hold 100 | buy 0.01 at 10 | error `Insufficient spot balance asset=10000` |
+| same | cancel the first order | `success`; hold 0 |
+| base total 5, hold 0 | sell 5.01 at 10 | the error |
+| base total 5, hold 5 (resting sell 5 at 10) | batchModify it to sell 5 at 11 | `resting` (hold released first) |
+| USDC total 100, hold 100 (resting buy 10 at 10) | batchModify to buy 10.01 at 10 | error `Error placing new order during modify: Insufficient spot balance`; the old order is gone; hold 0 |
+| resting buy 10 at 10 by user 1; user 2 sells 4 at 10 | fill | user 1: USDC total 60, hold 60, base +4 minus fee; user 2: base -4, USDC +40 minus fee (fee per GUESS G5.2) |
+
+### 4.6 Guesses of this task
+
+| Guess | Turns into OBSERVED by |
+|---|---|
+| G5.1 A resting order holds its full amount (R13) | the hold sum of 4.5, first test |
+| G5.2 Spot fee: token, rate, rounding | `fee`, `feeToken` of `node_fills` |
+| G5.3 The need uses the limit price and no fee | replay under each `spot_need_*` value; zero wrong answers on one |
+| G5.4 The state file holds spot balances and holds | open it (section 7) |
+| G5.5 `u64` wei fits every traded token | the load-time check over `spotMeta` and `tokenDetails` |
+| G5.6 Unified users: one USDC cell for spot and perp, margin in use lowers it | users with `mode == Unified` in the window: their refusals under both readings |
+| G5.7 Where the check sits against margin and the book | pair counts (12, 13), (12, 14) |
