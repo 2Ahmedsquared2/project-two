@@ -22,6 +22,15 @@ echo "== cargo doc";                 RUSTDOCFLAGS="-D warnings" cargo doc --work
 echo "== golden vectors"
 cargo run -q -p book-check -- golden/basic.jsonl
 cargo run -q -p book-check -- golden/l2.jsonl
+cargo run -q -p book-check -- golden/basic.jsonl --candidate hl-exec
+cargo run -q -p book-check -- golden/l2.jsonl --candidate hl-exec
+# A check that compared no book must fail, not pass: strip the book records.
+nobooks="$(mktemp)"
+grep -v '"kind":"l[24]_book"' golden/basic.jsonl > "$nobooks"
+if cargo run -q -p book-check -- "$nobooks" 2> /dev/null; then
+  rm -f "$nobooks"; echo "book-check passed a dataset with no book records"; exit 1
+fi
+rm -f "$nobooks"
 for bad in golden/basic-corrupt-*.jsonl golden/l2-corrupt-*.jsonl; do
   if cargo run -q -p book-check -- "$bad"; then
     echo "golden corrupt vector $bad was NOT caught"; exit 1

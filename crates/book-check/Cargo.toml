@@ -11,10 +11,8 @@ authors.workspace = true
 [dependencies]
 hl-book-ref = { workspace = true }
 hl-dataset = { workspace = true }
-thiserror = { workspace = true }
-
-[dev-dependencies]
 hl-exec = { path = "../hl-exec" }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true

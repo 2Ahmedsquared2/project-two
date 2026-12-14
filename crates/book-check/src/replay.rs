@@ -390,7 +390,11 @@ impl Replayer {
             self.stats.legs_invalid_tick_lot += 1;
             return Checked::Rejected;
         };
-        if sz == 0 {
+        // Price zero is refused like size zero: statically, on the new order
+        // alone, so a modify's old order stays (as `hl-exec` does). This is the
+        // DEFAULT rule, not observed: the note on refused modifies has no row
+        // for price 0 (projects/hl-node/knowledge/modify-refused-2026-12-14.md).
+        if sz == 0 || px == 0 {
             self.stats.legs_invalid_tick_lot += 1;
             return Checked::Rejected;
         }
