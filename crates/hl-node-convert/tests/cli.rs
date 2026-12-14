@@ -328,7 +328,7 @@ fn gap_dataset(name: &str) -> (PathBuf, PathBuf) {
     (d, diffs)
 }
 
-fn convert_gaps(d: &PathBuf, diffs: &PathBuf, extra: &[&str]) -> Output {
+fn convert_gaps(d: &std::path::Path, diffs: &std::path::Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_hl-node-convert"))
         .arg("--meta")
         .arg(golden("meta.json"))
