@@ -356,7 +356,16 @@ fn diff_side_and_status_side_must_agree() {
 fn gaps_fill_with_empty_blocks_or_fail() {
     let diffs = batch(5, &[ev_new(1, Some("Bid"), "100.0", "1.0", None)])
         + &batch(8, &[ev_remove(1, "100.0")]);
-    let (res, out) = run(&diffs, None, None, &[], &Options { allow_gaps: true, ..Options::default() });
+    let (res, out) = run(
+        &diffs,
+        None,
+        None,
+        &[],
+        &Options {
+            allow_gaps: true,
+            ..Options::default()
+        },
+    );
     let stats = res.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(stats.gap_blocks, 2);
     assert_eq!(
@@ -543,7 +552,10 @@ fn safety_status_tail_gap_obeys_both_gap_policies() {
         Some(&statuses),
         None,
         &[],
-        &Options { allow_gaps: true, ..Options::default() },
+        &Options {
+            allow_gaps: true,
+            ..Options::default()
+        },
     );
     let stats = res.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
@@ -625,7 +637,10 @@ fn safety_status_suffix_parse_and_order_errors_are_not_lost() {
             Some(&statuses),
             None,
             &[],
-            &Options { allow_gaps: true, ..Options::default() },
+            &Options {
+                allow_gaps: true,
+                ..Options::default()
+            },
         );
         assert!(
             matches!(
