@@ -179,8 +179,9 @@ def px_ok(px, sz_decimals, is_spot):
 
 
 def sz_ok(sz, sz_decimals):
+    """Lot rule: at most szDecimals decimals, and not zero (fitted on the first file)."""
     d = _dec(sz)
-    return d is not None and decimals(sz) <= sz_decimals
+    return d is not None and d > 0 and decimals(sz) <= sz_decimals
 
 
 def below_min_value(px, sz, minimum=10):
@@ -253,8 +254,9 @@ FAMILIES = {
 
 
 def exempt_from_min_value(leg):
-    """Fitted exception (see docs/MARGIN_AND_LIMITS.md): none yet."""
-    return False
+    """Exception fitted on the first file (docs/MARGIN_AND_LIMITS.md): a trigger
+    order (take profit or stop loss) is never refused for its value."""
+    return "trigger" in leg.order["t"]
 
 
 def tag_of(leg):
