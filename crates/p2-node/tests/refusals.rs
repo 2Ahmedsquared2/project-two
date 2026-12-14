@@ -425,3 +425,120 @@ fn the_last_price_list_is_the_reference() {
         assert_eq!(take(&mut e, "50000", &small), Err(NO_REF));
     }
 }
+
+const NO_APPROVAL: &str = "builder-approval-unknown";
+
+/// A 500 dollar order of A that pays builder B the fee `f`.
+fn builder_order(f: u64) -> Value {
+    let mut o = order(&[leg(0, true, "50000", "0.01", "Gtc")]);
+    o["builder"] = json!({"b": B, "f": f});
+    o
+}
+
+/// True when the order ran; false when it was left undecided for its builder.
+fn builder_runs(e: &mut HlExecEngine, f: u64) -> bool {
+    let count = |e: &HlExecEngine| e.undecided_legs().find(|x| x.0 == NO_APPROVAL);
+    let before = count(e).map_or(0, |x| x.1);
+    let (r, d) = run(e, Some(A), &builder_order(f));
+    let counted = count(e).map_or(0, |x| x.1) - before;
+    match r {
+        ActionResult::Response(_) => {
+            assert_eq!((d.len(), counted), (1, 0));
+            true
+        }
+        ActionResult::Unsupported => {
+            assert_eq!((d.len(), counted), (0, 1));
+            false
+        }
+    }
+}
+
+/// Native refuses a builder fee the user did not approve. The engine runs the
+/// order only when it knows an approval that covers the fee.
+#[test]
+fn a_builder_fee_needs_a_known_approval() {
+    let mut e = engine();
+    assert!(!builder_runs(&mut e, 10), "nothing known");
+    // Someone else's approval, and A's approval of someone else.
+    assert!(e.approve_builder(B, B, 100) && e.approve_builder(A, A, 100));
+    assert!(!builder_runs(&mut e, 10));
+    assert!(e.approve_builder(A, B, 10));
+    assert!(builder_runs(&mut e, 10) && builder_runs(&mut e, 9));
+    // Above a seeded fee: native's refusal is not claimed from a seed.
+    assert!(!builder_runs(&mut e, 11));
+    // The last seed holds.
+    assert!(e.approve_builder(A, B, 0));
+    assert!(!builder_runs(&mut e, 10));
+    // Null is no builder.
+    let mut o = builder_order(0);
+    o["builder"] = Value::Null;
+    assert_eq!(run(&mut e, Some(A), &o).1.len(), 1);
+    // Not addresses.
+    assert!(!e.approve_builder("0xzz", B, 10) && !e.approve_builder(A, "", 10));
+}
+
+/// Addresses match whatever their letter case.
+#[test]
+fn an_approval_matches_addresses_in_any_case() {
+    let mut e = engine();
+    let upper = |s: &str| format!("0x{}", s[2..].to_uppercase());
+    assert!(e.approve_builder(&upper(A), &upper(B), 10));
+    assert!(builder_runs(&mut e, 10));
+}
+
+/// Approval actions are not decoded, so one makes what was known stale.
+#[test]
+fn an_approval_action_makes_the_table_unknown_again() {
+    let approve = json!({"type":"approveBuilderFee","builder":B,"maxFeeRate":"0%"});
+    let multi = |inner: &Value| json!({"type":"multiSig","payload":{"action":inner}});
+    for (user, action, still_known) in [
+        (Some(A), approve.clone(), false),
+        (Some(B), approve.clone(), true),
+        (None, approve.clone(), false),
+        (Some(B), multi(&approve), false),
+        (Some(B), multi(&json!({"type":"noop"})), true),
+        (Some(B), json!({"type":"multiSig"}), false),
+    ] {
+        let mut e = engine();
+        assert!(e.approve_builder(A, B, 10));
+        assert_eq!(run(&mut e, user, &action).0, ActionResult::Unsupported);
+        assert_eq!(builder_runs(&mut e, 10), still_known, "{user:?} {action}");
+    }
+    // Also for an order earlier in the same block.
+    let mut e = engine();
+    assert!(e.approve_builder(A, B, 10));
+    let o = builder_order(10);
+    let ua = |action_type, action| UserAction {
+        action_type,
+        action,
+        nonce: 1,
+        user: Some(A),
+        vault_address: None,
+        expires_after: None,
+    };
+    let block = [ua("order", &o), ua("approveBuilderFee", &approve)];
+    let out = e.execute_block(1_000_000_000, &block);
+    assert_eq!(
+        out.results,
+        [ActionResult::Unsupported, ActionResult::Unsupported]
+    );
+}
+
+/// Whose approval counts for a vault's order was never looked up.
+#[test]
+fn a_vault_order_with_a_builder_is_undecided() {
+    let mut e = engine();
+    assert!(e.approve_builder(A, B, 10));
+    let o = builder_order(10);
+    let ua = UserAction {
+        action_type: "order",
+        action: &o,
+        nonce: 1,
+        user: Some(A),
+        vault_address: Some(A),
+        expires_after: None,
+    };
+    let out = e.execute_block(1_000_000_000, &[ua]);
+    assert_eq!(out.results, [ActionResult::Unsupported]);
+    assert_eq!(e.undecided_legs().collect::<Vec<_>>(), [(NO_APPROVAL, 1)]);
+}
