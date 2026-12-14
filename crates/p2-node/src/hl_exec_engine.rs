@@ -16,6 +16,16 @@
 //! and modify, then cancel, then GTC/IOC). [`Engine::execute_block`] keeps the
 //! order given.
 //!
+//! `vaultAddress`: the order, modify and cancel kinds above run with the vault
+//! as book owner, because native's response `user` is the vault address on
+//! every such action of blocks 1256340000 and 1256350000 (about 4.9 million;
+//! `scripts/vault_scan.py owner`), and refusal texts are the same as without a
+//! vault. Not seen in the data, so still Unsupported: a native `user` that
+//! differs from the vault. The data never has one signer acting both with and
+//! without a vault (the signer is not in the blocks), so the signer's own
+//! cancel of a vault order is just another user's cancel: "never placed", as
+//! recorded for other users.
+//!
 //! Known gaps (each makes blocks Unsupported or divergent, never falsely
 //! reproduced): no seed book (callers resync from native diffs), no signer
 //! recovery (native's `user` is used), and translation allocates per block
@@ -111,13 +121,24 @@ impl HlExecEngine {
         self.grids.iter().find(|g| g.coin == c)
     }
 
+    /// Whose book an action acts on. Without `vaultAddress` it is native's
+    /// `user`. With it, recorded blocks show native's `user` is the vault
+    /// address itself (every vault action of 1256340000 and 1256350000), so
+    /// the vault owns the order. A `user` that differs from the vault, or an
+    /// address that does not parse, has no recorded answer: `None`.
+    fn owner(&self, a: &UserAction<'_>) -> Option<User> {
+        match (a.vault_address, a.user) {
+            (None, u) => u.and_then(parse_user),
+            (Some(v), None) => parse_user(v),
+            (Some(v), Some(u)) if u.eq_ignore_ascii_case(v) => parse_user(v),
+            (Some(_), Some(_)) => None,
+        }
+    }
+
     fn plan(&self, a: &UserAction<'_>) -> Plan {
-        let Some(user) = a.user.and_then(parse_user) else {
+        let Some(user) = self.owner(a) else {
             return Plan::Unsupported;
         };
-        if a.vault_address.is_some() {
-            return Plan::Unsupported; // vault accounting is not modelled.
-        }
         let v = a.action;
         match a.action_type {
             "noop" => Plan::Noop,

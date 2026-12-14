@@ -182,27 +182,90 @@ fn statuses_echo_cloid_and_print_whole_sizes_like_native() {
     );
 }
 
-fn run_vault(e: &mut HlExecEngine, action: &Value, vault: Option<&str>) -> ActionResult {
+fn run_vault(
+    e: &mut HlExecEngine,
+    user: Option<&str>,
+    vault: Option<&str>,
+    action: &Value,
+) -> (ActionResult, Vec<BookDiff>) {
     let ua = UserAction {
         action_type: action["type"].as_str().unwrap(),
         action,
         nonce: 1,
-        user: Some(A),
+        user,
         vault_address: vault,
         expires_after: None,
     };
-    e.execute_block(1_000_000_000, &[ua]).results.remove(0)
+    let mut out = e.execute_block(1_000_000_000, &[ua]);
+    (out.results.remove(0), out.book_diffs)
 }
 
+const NEVER: &str = "Order was never placed, already canceled, or filled. asset=0";
+
+fn cancel_of(oid: u64) -> Value {
+    json!({"type":"cancel","cancels":[{"a":0,"o":oid}]})
+}
+
+/// Recorded (blocks 1256340000 and 1256350000, counted by `scripts/vault_scan.py`):
+/// native's response `user` of an action with `vaultAddress` V is V, so V owns
+/// the order. Cancel answers have the same shape with and without a vault
+/// (height 1256340002: `success`, and the "never placed" text).
 #[test]
-fn vault_actions_are_unsupported() {
+fn vault_order_rests_under_the_vault_and_the_vault_cancels_it() {
+    let mut e = engine();
+    let (r, d) = run_vault(&mut e, Some(B), Some(B), &order(true, "100", "0.01", "Gtc"));
+    assert_eq!(
+        r,
+        ActionResult::Response(
+            json!({"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":0}}]}}})
+        )
+    );
+    assert_eq!(d[0].user, B);
+    let (r, d) = run_vault(&mut e, Some(B), Some(B), &cancel_of(0));
+    assert_eq!(
+        r,
+        ActionResult::Response(
+            json!({"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}})
+        )
+    );
+    assert_eq!(d[0].raw_book_diff, DiffKind::Remove);
+}
+
+/// Without a native `user` the vault address is the owner.
+#[test]
+fn vault_owner_is_the_vault_when_no_user_is_given() {
+    let mut e = engine();
+    let (_, d) = run_vault(&mut e, None, Some(B), &order(true, "100", "0.01", "Gtc"));
+    assert_eq!(d[0].user, B);
+    let (r, _) = run_vault(&mut e, Some(B), Some(B), &cancel_of(0));
+    assert!(matches!(&r, ActionResult::Response(v) if v["response"]["data"]["statuses"][0] == "success"));
+}
+
+/// Another user (here the plain signer A, no vault) does not own the vault's
+/// order: native answers "never placed" (41 recorded cases, 0 successes).
+#[test]
+fn another_user_cannot_cancel_a_vault_order() {
+    let mut e = engine();
+    run_vault(&mut e, Some(B), Some(B), &order(true, "100", "0.01", "Gtc"));
+    let (r, d) = run_vault(&mut e, Some(A), None, &cancel_of(0));
+    assert_eq!(
+        r,
+        ActionResult::Response(
+            json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":NEVER}]}}})
+        )
+    );
+    assert!(d.is_empty());
+}
+
+/// Cases with no recorded answer stay Unsupported: a native `user` that is not
+/// the vault, and an unparsable vault address.
+#[test]
+fn vault_cases_not_seen_in_recorded_data_stay_unsupported() {
     let mut e = engine();
     let o = order(true, "100", "0.01", "Gtc");
-    assert_eq!(run_vault(&mut e, &o, Some(B)), ActionResult::Unsupported);
-    assert!(matches!(
-        run_vault(&mut e, &o, None),
-        ActionResult::Response(_)
-    ));
+    assert_eq!(run_vault(&mut e, Some(A), Some(B), &o).0, ActionResult::Unsupported);
+    assert_eq!(run_vault(&mut e, None, Some("0xzz"), &o).0, ActionResult::Unsupported);
+    assert_eq!(run_vault(&mut e, None, None, &o).0, ActionResult::Unsupported);
 }
 
 #[test]
