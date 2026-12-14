@@ -24,7 +24,7 @@ All counts are OBSERVED (C1). Biggest type first, by actions in A and B together
 - **only type**: blocks where this type is the only blocker left once every blocker that is not an
   action type is cleared.
 - **only today**: blocks where it is the only blocker left with what the engine handles now cleared
-  (`HANDLED` in `scripts/block_count.py`: vault orders).
+  (`HANDLED` in `scripts/block_count.py`: vault orders, tick, lot, zero-size and minimum-value refusals).
 - **needs**: what the engine must have to reproduce it: nothing, snapshot (account state at the start),
   mark prices, agent table, or another thing, named.
 - **answer text**: does native always give the same answer? OBSERVED. An answer that changes must be
@@ -34,7 +34,7 @@ All counts are OBSERVED (C1). Biggest type first, by actions in A and B together
 
 | Type | n A | n B | blocks A | blocks B | only type A | only type B | only today A | only today B | Needs | Answer text | Order book | Label | Source of the rule |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|---|---|
-| `scheduleCancel` | 34,215 | 34,090 | 7,835 | 7,777 | 1,944 | 2,286 | 0 | 2 | other: timer | constant when ok, errors differ | yes: at the set time all open orders of the user are cancelled | VERIFIED | `D/for-developers/api/exchange-endpoint`, SDK |
+| `scheduleCancel` | 34,215 | 34,090 | 7,835 | 7,777 | 1,944 | 2,286 | 1 | 4 | other: timer | constant when ok, errors differ | yes: at the set time all open orders of the user are cancelled | VERIFIED | `D/for-developers/api/exchange-endpoint`, SDK |
 | `evmRawTx` | 9,211 | 5,917 | 1,849 | 1,576 | 516 | 505 | 338 | 357 | other: EVM | constant when ok, errors differ | can: a contract can call CoreWriter, which can place and cancel orders | VERIFIED | `D/for-developers/hyperevm/interacting-with-hypercore` |
 | `validatorL1UpdateReferenceOracle` | 4,309 | 4,274 | 2,398 | 2,318 | 39 | 34 | 0 | 0 | mark prices | constant | can: prices decide liquidations and trigger orders | GUESS | none found |
 | `updateLeverage` | 2,355 | 2,434 | 1,935 | 1,954 | 34 | 46 | 0 | 1 | snapshot | constant when ok, errors differ | can: it changes the margin that later orders need | GUESS | `D/for-developers/api/exchange-endpoint`, SDK |
@@ -147,7 +147,7 @@ about the EVM nonce and the pool of waiting transactions, so the answer needs EV
 
 ## What this means for the headline count
 
-`python3 -I scripts/block_count.py count` gives 588 blocks in A and 641 in B with no known blocker.
+`python3 -I scripts/block_count.py count FILE --meta M` gives 588 blocks in A and 641 in B with no known blocker.
 Of the types, `evmRawTx` alone holds back the most blocks today (A 338, B 357), then `SetGlobalAction`
 (39, 41) and `voteAbciDigest` (19, 17). Once everything else is done, `scheduleCancel` holds back the
 most (A 1,944, B 2,286).
@@ -160,7 +160,7 @@ From the repo root, with `A` and `B` the paths of the two files:
 |---|---|---|
 | C1 | `python3 -I scripts/block_count.py types $A` (and `$B`) | the table, answers, keys, inner types, `scheduleCancel` texts |
 | C2 | `python3 -I scripts/block_count.py firings $A $B` | firings per file, and how later cancels were answered |
-| C3 | `python3 -I scripts/block_count.py count $A --meta M` (and `$B`) | the headline, the step table, the minimum-value check; `M` as in `docs/MARGIN_AND_LIMITS.md` |
+| C3 | `python3 -I scripts/block_count.py count $A --meta M` (and `$B`) | the headline, the blockers, the step table; `M` as in `docs/MARGIN_AND_LIMITS.md` |
 | T | `python3 -I scripts/test_block_count.py` | the script's tests, made-up blocks only |
 
 The 54 ms and "no other action of that user in B" come from a one-time script that is not in the repo.
