@@ -145,8 +145,162 @@ def print_census(c, out=sys.stdout):
             print(f"  n={n}\tshare={100 * n / tot:.4f}%\t{t}", file=out)
 
 
+# ---- rules that need only the order itself -------------------------------
+
+def _dec(x):
+    try:
+        return Decimal(x)
+    except (InvalidOperation, TypeError):
+        return None
+
+
+def sig_figs(x):
+    """Significant figures of a decimal string, ignoring trailing zeros."""
+    d = _dec(x).normalize()
+    return len(d.as_tuple().digits) if d != 0 else 0
+
+
+def decimals(x):
+    d = _dec(x).normalize()
+    return max(0, -d.as_tuple().exponent)
+
+
+def px_ok(px, sz_decimals, is_spot):
+    """Tick rule from the public docs: integer, or at most 5 significant
+    figures and at most MAX_DECIMALS - szDecimals decimals (6 perp, 8 spot)."""
+    d = _dec(px)
+    if d is None or d <= 0:
+        return False
+    if decimals(px) > (8 if is_spot else 6) - sz_decimals:
+        return False
+    if d == d.to_integral_value():
+        return True
+    return sig_figs(px) <= 5
+
+
+def sz_ok(sz, sz_decimals):
+    d = _dec(sz)
+    return d is not None and decimals(sz) <= sz_decimals
+
+
+def below_min_value(px, sz, minimum=10):
+    return _dec(px) * _dec(sz) < minimum
+
+
+def expired(leg):
+    return leg.expires_ms is not None and leg.time_ms > leg.expires_ms
+
+
+def build_meta(perp_meta, spot_meta, dex_meta):
+    """asset id -> (szDecimals, is_spot, quote_is_usdc) from the public info API.
+
+    Perp id = index; builder perp = 100000 + 10000 * dex index + index;
+    spot pair = 10000 + pair index (base token's szDecimals)."""
+    m = {}
+    for i, a in enumerate(perp_meta["universe"]):
+        m[i] = (a["szDecimals"], False, True)
+    for k, d in dex_meta.items():
+        for i, a in enumerate(d["meta"]["universe"]):
+            m[100000 + 10000 * int(k) + i] = (a["szDecimals"], False, True)
+    toks = {t["index"]: t for t in spot_meta["tokens"]}
+    for p in spot_meta["universe"]:
+        base, quote = p["tokens"][0], p["tokens"][1]
+        m[10000 + p["index"]] = (toks[base]["szDecimals"], True, quote == 0)
+    return m
+
+
+def load_meta(directory):
+    def j(n):
+        with open(f"{directory}/{n}") as f:
+            return json.load(f)
+
+    return build_meta(j("meta.json"), j("spotmeta.json"), j("dexmeta.json"))
+
+
+class Tally:
+    """Right/wrong counts of one rule. `fam` is the refusal texts the rule predicts."""
+
+    def __init__(self):
+        self.right_refuse = self.right_accept = self.wrong_accept = self.wrong_refuse = self.masked = 0
+        self.diag = collections.Counter()
+
+    def add(self, pred_refuse, err, fam, tag=None):
+        hit = err is not None and any(f in err for f in fam)
+        if pred_refuse and hit:
+            self.right_refuse += 1
+        elif pred_refuse and err is None:
+            self.wrong_refuse += 1
+            self.diag[("wrong_refuse", tag)] += 1
+        elif pred_refuse:
+            self.masked += 1  # native refused for another reason; this rule cannot be judged
+        elif hit:
+            self.wrong_accept += 1
+            self.diag[("wrong_accept", tag)] += 1
+        else:
+            self.right_accept += 1
+
+    @property
+    def n(self):
+        return self.right_refuse + self.right_accept + self.wrong_accept + self.wrong_refuse + self.masked
+
+
+SKIP = ("Action already expired", "Too many abstraction operations")
+FAMILIES = {
+    "tick": ("divisible by tick size", "invalid price"),
+    "lot": ("invalid size", "zero size"),
+    "minvalue": ("minimum value of",),
+}
+
+
+def exempt_from_min_value(leg):
+    """Fitted exception (see docs/MARGIN_AND_LIMITS.md): none yet."""
+    return False
+
+
+def tag_of(leg):
+    o = leg.order
+    t = "trigger" if "trigger" in o["t"] else o["t"]["limit"]["tif"]
+    return (leg.kind, "r" if o.get("r") else "-", t)
+
+
+def rule_scan(block_iter, meta):
+    t = {k: Tally() for k in ("tick", "lot", "minvalue", "expiry")}
+    unknown = collections.Counter()
+    for b in block_iter:
+        for leg in legs(b):
+            # expiry: every leg of every kind
+            t["expiry"].add(expired(leg), leg.err, ("already expired",), (leg.kind, leg.level))
+            o = leg.order
+            if o is None or (leg.err is not None and leg.err.startswith(SKIP)):
+                continue
+            m = meta.get(o["a"])
+            if m is None:
+                unknown[leg.kind] += 1
+                continue
+            sz_dec, is_spot, usdc = m
+            tag = tag_of(leg)
+            t["tick"].add(not px_ok(o["p"], sz_dec, is_spot), leg.err, FAMILIES["tick"], tag)
+            t["lot"].add(not sz_ok(o["s"], sz_dec), leg.err, FAMILIES["lot"], tag)
+            if usdc:
+                pred = below_min_value(o["p"], o["s"]) and not exempt_from_min_value(leg)
+                t["minvalue"].add(pred, leg.err, FAMILIES["minvalue"], tag)
+    return t, unknown
+
+
+def print_rules(name, t, unknown, out=sys.stdout):
+    print(f"[{name}] legs with unknown asset id (skipped): {dict(unknown)}", file=out)
+    for k, x in t.items():
+        print(
+            f"{name}\t{k}\tn={x.n}\tright_refuse={x.right_refuse}\tright_accept={x.right_accept}"
+            f"\twrong_accept={x.wrong_accept}\twrong_refuse={x.wrong_refuse}\tmasked={x.masked}",
+            file=out,
+        )
+        for (cat, tag), n in x.diag.most_common(8):
+            print(f"    {cat}\t{tag}\tn={n}", file=out)
+
+
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("census", "rules"):
+    if len(argv) < 3 or argv[1] not in ("census", "rules") or (argv[1] == "rules" and "--meta" not in argv):
         print(__doc__)
         return 2
     cmd = argv[1]
@@ -156,7 +310,12 @@ def main(argv):
     if cmd == "census":
         print_census(census(blocks(argv[2], limit)))
         return 0
-    return 2
+    meta = load_meta(argv[argv.index("--meta") + 1])
+    for flag, name in (("--fit", "fit"), ("--report", "report")):
+        path = argv[argv.index(flag) + 1]
+        t, unknown = rule_scan(blocks(path, limit), meta)
+        print_rules(name, t, unknown)
+    return 0
 
 
 if __name__ == "__main__":
