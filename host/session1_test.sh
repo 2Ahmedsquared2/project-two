@@ -958,4 +958,89 @@ done
 out="$(six "")"
 expect "the replay is told all $warm warm-up blocks, no more and no fewer" 0 0 " --window-blocks $warm --paced sleep" "$(cat "$g/calls")"
 
+# ---- whatever goes wrong, what was recorded is checked, packed and named, and STATUS.txt says it at once ----
+# The first snapshot: asked again with a pause; it opens the window whenever it comes.
+late='curl() { case "$*" in *start.part*) if (($(uptime_s) < '"1000"')); then return 28; fi ;; esac; command curl "$@"; }; '
+stub curl 'case "$*" in *fileSnapshot*) ;; *) exit 7 ;; esac
+echo "$*" >> "$HOME/calls"
+[ "$(cat "$HOME/snap")" = fail ] && exit 28
+o="$(printf "%s" "$*" | sed "s/.*\"outPath\":\"\([^\"]*\)\".*/\1/")"
+echo "[$(($(cat "$HOME/up") * $(cat "$HOME/rate"))),[]]" > "$o"'
+out="$(snaps ok "$late"'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"; cat "$SESSION_DIR/l4/START" "$SESSION_DIR/l4/PAIR"')"; rc=$?
+expect "a first snapshot that fails is asked for again" 0 "$rc" "^1[01][0-9][0-9][0-9]\$" "$out"
+expect "and the pair is measured from the one that came" 0 "$rc" "^1[01][0-9]* 3[0-2][0-9][0-9][0-9]\$" "$out"
+expect "with no time added to capture A" 0 "$rc" "DONE at 12[01] min" "$out"
+out="$(snaps fail 'snapshot_first; cat "$SESSION_DIR/STATUS.txt"')"
+expect "the first failure is in STATUS.txt at once" 0 $? "ATTENTION.*first book snapshot failed" "$out"
+out="$(snaps fail 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"')"; rc=$?
+expect "a first snapshot that never comes does not stop the recording" 0 "$rc" "DONE at 12[01] min" "$out"
+expect "STATUS.txt says that it is given up" 0 0 "ATTENTION.*NO FIRST SNAPSHOT" "$(cat "$s/session1/STATUS.txt" 2> /dev/null)"
+asked="$(grep -c 'start.part' "$s/calls")"; [ "$asked" -gt 5 ] && [ "$asked" -le 21 ] && ok "asked $asked times, with a pause" || bad "asked $asked times, wanted 6 to 21"
+out="$(snaps ok 'curl() { case "$*" in *second.part*) return 28 ;; esac; command curl "$@"; }; step4; cat "$SESSION_DIR/STATUS.txt"')"
+expect "a second snapshot that fails is in STATUS.txt too" 0 $? "ATTENTION.*second book snapshot failed" "$out"
+# The longest window the script can make (two polls and two time limits late) is one the replay takes.
+out="$(fn "$work/home" 'echo "$((REPLAY_BLOCKS + (2 * 60 + 2 * SNAP_TIMEOUT_S) * 100 / 7)) $REPLAY_MAX_BLOCKS"')"
+[ "${out% *}" -le "${out#* }" ] && ok "a second try of the second snapshot still fits the longest window ($out)" || bad "a second try of the second snapshot is over the longest window ($out)"
+
+# A step that dies, wherever: step 7 all the same, and the exit is the failure's.
+x="$work/dies"; node_home dies
+dies() { rm -rf "$x/session1"; T_LINUX=1 fn "$x" "$clock$real"'step7() { echo STEP7; STEP7_DONE=1; }; '"$1; main --i-have-ahmeds-yes --port-3001-closed"; }
+for i in 2 4 5; do
+  out="$(dies "step$i() { step_begin $i x 1; false; echo NOT-HERE; }")"; rc=$?
+  expect "step $i dies: step 7 runs, exit 1" 1 "$rc" "^STEP7" "$out"
+  refute "step $i is not gone on with" "NOT-HERE" "$out"
+  expect "STATUS.txt names step $i" 0 0 "ATTENTION.*exit 1.*step $i" "$(cat "$x/session1/STATUS.txt" 2> /dev/null)"
+done
+out="$(dies 'step5() { step_begin 5 x 1; (exit 5); }')"; expect "a command's own exit 5 is not taken for the script's" 1 $? "^STEP7" "$out"
+out="$(dies 'step5() { step_begin 5 x 1; false; }; step7() { STEP7_DONE=1; exit 4; }')"; expect "a pack that fails after it exits 4" 4 $? "exit 1.*step 5" "$out"
+out="$(dies 'step7() { WRAPUP=1; step_begin 7 x 1; if [ ! -e "$HOME/session1/once" ]; then : > "$HOME/session1/once"; false; fi; echo PACKED; STEP7_DONE=1; }')"
+expect "a step 7 that dies half way is run once more" 1 $? "^PACKED" "$out"
+out="$(dies 'step4() { step_begin 4 x 1; halt why; }')"; expect "a stop condition packs once and exits 3" 3 $? "^STEP7" "$out"
+[ "$(grep -c '^STEP7' <<<"$out")" = 1 ] && ok "once" || bad "once"
+refute "and --only 7 is not advised after a step 7 that ran" "only 7" "$out"
+# Native restarts, or is gone, inside test b.
+mkdir -p "$x/session1" "$x/proc/11" "$x/proc/12"
+echo "11 (hl node) S 1 1 1 0 0 0 0 0 5 0 100 100 0 0" > "$x/proc/11/stat"; cp "$x/proc/11/stat" "$x/proc/12/stat"
+tb="$clock"'PROC="$HOME/proc"; getconf() { echo 100; }; check_stops() { :; }; echo 0 > "$SESSION_DIR/start_marker"; '
+out="$(fn "$x" "$tb"'native_pid() { if (($(uptime_s) < 700)); then echo 11; else echo 12; fi; }; test_b; echo WENT-ON')"
+expect "a native that restarts inside test b does not end the script" 0 $? "^WENT-ON" "$out"
+expect "and test-b.txt says so" 0 0 "native restarted.*11.*12" "$(cat "$x/session1/test-b.txt" 2> /dev/null)"
+out="$(fn "$x" "$tb"'native_pid() { :; }; test_b; echo WENT-ON')"; expect "no native at the start of test b neither" 0 $? "^WENT-ON" "$out"
+rm "$x/session1/test-b.txt" 2> /dev/null
+out="$(fn "$x" "$tb"'native_pid() { echo 11; }; on_sleep() { echo "11 (hl node) S 1 1 1 0 0 0 0 0 5 0 400 300 0 0" > "$HOME/proc/11/stat"; }; test_b')"
+expect "a native that stays has its CPU seconds" 0 0 "native cpu seconds: 5;" "$(cat "$x/session1/test-b.txt" 2> /dev/null)"
+# Small things that ended the script, or stopped it for a wrong reason.
+out="$(fn "$x" 'find() { echo 5; return 1; }; sleep() { :; }; newest_file() { echo f; }; check_stops() { :; }; mkdir -p "$SESSION_DIR"; halt() { echo "HALT $*"; }; accept_growth; echo WENT-ON')"
+expect "a file that vanishes while the sizes are read does not end the script" 0 $? "^WENT-ON" "$out"
+printf '{"height":8,"block_time":"x"}\n{"hei' > "$x/hl/data/node_fast_block_times/hourly/20261201/5"
+out="$(fn "$x" last_height)"; expect "a half-written line is not the last height" 0 $? "^8\$" "$out"
+echo "aaa  x" > "$x/session1/binary-hash.txt"
+out="$(fn "$x" 'hash_now() { :; }; halt() { echo "HALT $*"; }; hash_unchanged; echo WENT-ON')"
+refute "a native that is between two starts has no changed hash" "HALT" "$out"
+out="$(fn "$x" 'hash_now() { echo bbb; }; halt() { echo "HALT $*"; }; hash_unchanged')"; expect "another hash still stops" 0 $? "HALT.*hash changed" "$out"
+out="$(fn "$work/pf" 'have_zstd() { false; }; preflight')"; expect "preflight warns when zstd is not there" 0 $? "WARNING.*zstd" "$out"
+# Tar ends with 1 when a file changed while it read it: good enough only when native could not be stopped.
+tar1='tar() { command tar "$@"; local t=$?; case "$*" in *-cf*) return 1 ;; esac; return "$t"; }; limited() { shift; "$@"; }; '
+packed; out="$(fn "$k" "$seven$tar1"'native_pid() { echo 123; }; step7')"; expect "native still writes: the archive that reads back is kept" 0 $? "changed while" "$out"
+[ -n "$(ls "$c"/out/session1-* 2> /dev/null)" ] && ok "it is there" || bad "it is there"
+packed; out="$(fn "$k" "$seven$tar1 step7")"; pack_fails "tar's exit 1 with native stopped" "tar or zstd failed" $? "$out"
+
+# The stretch from the state file to the window: the check covers it and the pack holds it.
+g="$r"; r="$work/rec"; S="$r/session1"; D="$r/hl/data"; lines 10 30
+lacks "a missing block between the state file and the window" 5 "MISSING must *blocks from the state file.*MISSING: 12" 'grep -v ":12.123" "$w/b" > "$D/replica_cmds/s/d/10"'
+lacks "missing diffs between the state file and the window" 5 "MISSING must *diffs from the state file.*MISSING: 13" 'grep -v ":13.123" "$w/d" > "$D/node_raw_book_diffs/hourly/d/0"'
+before_tip='cd "$D/node_raw_book_diffs/hourly/d"; grep ":1[0-4]\.123" "$w/d" > 5; grep -v ":1[0-4]\.123" "$w/d" > 6; echo old > 3; echo old > 4; rm 0
+  touch -t 202612010005 3; touch -t 202612010010 4; touch -t 202612010030 5; touch -t 202612010020 "$S/abci/10.rmp"'
+lacks "an hourly file that closed between the state and the tip counts" 0 "^ok *must *diffs from the state file.*4 of 4 heights" "$before_tip"
+raw="$(PATH="$stubs:$PATH"; for a in "$S"/out/session1-*.tar.zst; do zstd -q -dc "$a" | /usr/bin/tar -tf -; done 2>&1)"
+expect "and it is in the raw archive" 0 0 "node_raw_book_diffs/hourly/d/5" "$raw"
+refute "the catch-up before it is not" "node_raw_book_diffs/hourly/d/3" "$raw"
+lacks "a window the replay would refuse is a must-have" 5 "MISSING must *window not over" 'echo "14 30000" > l4/PAIR'
+recording; out="$(fn "$r" "$clock"'timeout() { case "$*" in *" check --session"*) echo "ok      must   one"; return 124 ;; esac; while [ "$1" = -k ]; do shift 2; done; shift; "$@"; }; cmd_soft() { :; }; kill() { :; }; native_pid() { :; }; step7')"
+expect "an incomplete recording is in STATUS.txt" 5 $? "ATTENTION.*RECORDING INCOMPLETE" "$out"
+python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import session1_input as si; from pathlib import Path
+try: si.check(Path("/nowhere"), Path("/nowhere"), 1, 2, lambda row: (print(row), sys.exit(0)))
+except TypeError as e: print("ALL AT THE END", e)' "$here" > "$work/rows" 2>&1
+expect "each item is printed when it is known, so a check cut off says how far it came" 0 0 "^MISSING must" "$(cat "$work/rows")"
+
 exit "$fail"
