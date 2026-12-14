@@ -155,6 +155,8 @@ pub struct Engine {
     /// `resync` restores the index exactly (an overwritten entry included).
     cloid_journal: Vec<(CloidKey, Option<Oid>)>,
     next_oid: u64,
+    /// Orders loaded or resynced in with no known priority (ranked as 0).
+    priority_unknown: u64,
     block_start_oid: u64,
     config: EngineConfig,
     out: BlockOutcome,
@@ -224,6 +226,7 @@ impl Engine {
             cloids: HashMap::with_capacity_and_hasher(cap.orders, Fx::default()),
             cloid_journal: Vec::with_capacity(cap.events_per_block),
             next_oid: 0,
+            priority_unknown: 0,
             block_start_oid: 0,
             config,
             out,
@@ -261,12 +264,13 @@ impl Engine {
                         px: o.px,
                         sz: o.sz,
                         t_ms: o.t_ms,
-                        prio: 0,
+                        prio: o.prio.unwrap_or(0),
                     },
                     None,
                 )
                 .map_err(|err| LoadError::Book(o.oid, err))?;
             e.oids.insert(o.oid, (b, slot));
+            e.priority_unknown += u64::from(o.prio.is_none());
             if let Some(c) = o.cloid {
                 // Several live orders may share a cloid; native's index
                 // names the newest.
@@ -304,6 +308,14 @@ impl Engine {
     #[must_use]
     pub fn next_oid(&self) -> Oid {
         Oid(self.next_oid)
+    }
+
+    /// Orders put on the book by a snapshot load or a resync with no known
+    /// priority fee; they rank as 0, which can misorder a later ALO that
+    /// carries a priority within the 400 ms window.
+    #[must_use]
+    pub fn priority_unknown(&self) -> u64 {
+        self.priority_unknown
     }
 
     /// Resting orders across all books.
@@ -902,12 +914,13 @@ impl Engine {
                                 px: d.px,
                                 sz,
                                 t_ms: self.out.block_time_ms,
-                                prio: 0,
+                                prio: d.prio.unwrap_or(0),
                             },
                             anchor,
                         )
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
                     self.index_rest(b, slot, d.user, d.cloid, d.oid);
+                    self.priority_unknown += u64::from(d.prio.is_none());
                     self.next_oid = self.next_oid.max(after);
                 }
                 DiffKind::Update { orig, new } => {

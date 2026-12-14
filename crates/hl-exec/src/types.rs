@@ -282,6 +282,12 @@ pub struct BookDiff {
     /// order statuses so later `cancelByCloid` still resolves. Ignore it
     /// when comparing with native diffs.
     pub cloid: Option<Cloid>,
+    /// Priority-fee rate of the action that placed a `New` order, when the
+    /// source has it. The engine's own diffs carry it. Native raw diffs do
+    /// not: a driver feeding `resync` leaves `None`, and the engine counts
+    /// such orders in `priority_unknown` instead of treating them as 0
+    /// without a trace. Ignore it when comparing with native diffs.
+    pub prio: Option<u64>,
 }
 
 /// One fill against a resting maker, at the maker's price.
@@ -366,6 +372,12 @@ pub struct RestingOrder {
     pub cloid: Option<Cloid>,
     /// Placement time (ms), for ALO priority (0 when unknown: locked).
     pub t_ms: u64,
+    /// Priority-fee rate of the action that placed it. Native's `l4Snapshots`
+    /// orders do not carry it (fields: coin, side, limitPx, sz, oid,
+    /// timestamp, trigger fields, reduceOnly, orderType, tif, cloid), so a
+    /// loader passes `None`; the engine then counts the order in
+    /// `priority_unknown` and ranks it as 0.
+    pub prio: Option<u64>,
 }
 
 /// Preallocation sizes. Exceeding them still works but allocates.
