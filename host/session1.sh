@@ -1091,7 +1091,7 @@ step7() {
   fi
   if ((INCOMPLETE == 1)); then
     say "RECORDING INCOMPLETE. Missing or not checked (all items: RECORDING.txt):"
-    grep -E '^(MISSING|NOT CHECKED)' "$SESSION_DIR/RECORDING.txt" | sed 's/^/    /' || true
+    grep -E '^(MISSING|DIFFERS|NOT CHECKED)' "$SESSION_DIR/RECORDING.txt" | sed 's/^/    /' || true
   fi
   say "SESSION OVER: the recording is packed. Next comes the upload: hand the MANUAL lines above to the aws agent."
   say "The replay is not part of the session: later, on any machine, 'host/session1.sh replay <folder with the files of out/>'."
@@ -1313,6 +1313,8 @@ build_input() {
     data_files "$HL_HOME/data/${d#*:}" > "$in/${d%%:*}.list"
   done
   tool cut "$T_CUT" python3 -I "$here/session1_input.py" cut --h0 "$h0" --h1 "$h1" --lists "$in" --out "$in"
+  d="$(grep '^measured twice' "$SESSION_DIR/tool-cut.log" || true)"
+  if [ -n "$d" ]; then put replay.log "$d"; fi
 }
 
 run_tools() {

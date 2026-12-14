@@ -628,8 +628,37 @@ cut_bad() { out="$(cut_it 14 20)"; expect "refused: $1" 1 $? "$2" "$out"; [ ! -s
 drop() { grep -v "$2" "$w/$1" > "$w/x"; mv "$w/x" "$w/$1"; }
 lines 10 30; drop d ":17.123"; cut_bad "a gap in the diffs" "17"
 lines 10 30; drop b ":17.123"; cut_bad "a gap in the blocks" "17"
-lines 10 30; grep ":17.123" "$w/d" >> "$w/d2"; cat "$w/d2" >> "$w/d"; cut_bad "a height twice in the diffs" "twice"
-lines 10 30; grep ":17.123" "$w/b" > "$w/b2"; cat "$w/b2" >> "$w/b"; cut_bad "a block twice" "twice"
+# A restarted native writes heights again. Two records are equal when the block and its diffs are: then it is
+# taken once. local_time and native's measured times are no state. A height recorded twice has no native sample
+# (its line is not in times.jsonl); the time written first is kept in measured-twice.jsonl. Another block, or
+# other diffs, is refused: nothing here picks one of the two.
+heights() { grep -o '"height":[0-9]*' "$w/out/$1" 2> /dev/null | cut -d: -f2 | tr '\n' ' '; }
+again() { # again FILE SED-EXPR [FROM-TO] : the lines of these seconds once more, in a second file as after a restart
+  sed -n "/:${3:-17}\\.123/p" "$w/$1" | sed "$2" > "$w/$1-2"
+  case "$1" in s) echo "$w/s-2" >> "$w/statuses.list" ;; b) echo "$w/b-2" >> "$w/blocks.list" ;; d) echo "$w/d-2" >> "$w/diffs.list" ;; t) echo "$w/t-2" >> "$w/times.list" ;; esac
+}
+once() { # once NAME TEXT TWICE : TWICE, the heights without a native sample
+  local left want=""; for left in 15 16 17 18 19 20; do case " $3 " in *" $left "*) ;; *) want="$want$left " ;; esac; done
+  out="$(cut_it 14 20)"; expect "$1" 0 $? "$2" "$out"
+  [ "$(n blocks.jsonl) $(n diffs.jsonl) $(n statuses.jsonl)" = "6 6 6" ] && ok "six lines each: $1" || bad "six lines each: $1"
+  [ "$(heights times.jsonl)" = "$want" ] && ok "native samples of the others only: $1" || bad "native samples of the others only: $1 ($(heights times.jsonl))"
+  [ "$(heights measured-twice.jsonl)" = "${3:+$3 }" ] && ok "the rest is kept aside: $1" || bad "the rest is kept aside: $1 ($(heights measured-twice.jsonl))"
+  [ "$(grep -o '"block_number":[0-9]*' "$w/out/diffs.jsonl" | cut -d: -f2 | tr '\n' ' ')" = "15 16 17 18 19 20 " ] && ok "in order: $1" || bad "in order: $1"
+}
+lines 10 30; again d 's/"x"/"y"/'; once "a height twice in the diffs, equal but for local_time" "diffs: .*written twice, equal, taken once: 17" 17
+lines 10 30; again b ''; once "a block twice, equal" "blocks: .*written twice, equal, taken once: 17" 17
+lines 10 30; again t ''; once "block times twice, equal" "measured twice, left out of native's speed figures: 17$" 17
+lines 10 30; again t 's/0\.01/0.02/'; once "block times twice, native took another time" "measured twice, left out of native's speed figures: 17$" 17
+expect "the time written first is the one kept" 0 0 '"height":17,.*"apply_duration":0.01}' "$(cat "$w/out/measured-twice.jsonl" 2> /dev/null)"
+lines 10 30; again b '' '1[78]'; again d 's/"x"/"y"/' '1[78]'; again t 's/0\.01/0.02/' '1[78]'; once "a restart: everything twice, another time" "measured twice, left out of native's speed figures: 17-18$" "17 18"
+lines 10 30; cp "$w/d" "$w/s"; echo "$w/s" > "$w/statuses.list"; again s 's/\[\]/[1]/'; once "order statuses twice, different, refuse nothing" "statuses: .*written twice, different, the first taken: 17" 17
+expect "the statuses written first are the ones taken" 0 0 '"block_number":17,"events":\[\]}' "$(cat "$w/out/statuses.jsonl")"
+lines 10 30; again t ''; again d 's/\[\]/[1]/'; cut_bad "diffs different, with the times twice" "diffs: .*WRITTEN TWICE, DIFFERENT, both kept: 17"
+lines 10 30; again d 's/\[\]/[1]/'; cut_bad "a height twice in the diffs, different" "diffs: .*WRITTEN TWICE, DIFFERENT, both kept: 17"
+lines 10 30; again b 's/{}}/{"a":1}}/'; cut_bad "a block twice, different" "blocks: .*WRITTEN TWICE, DIFFERENT, both kept: 17"
+lines 10 30; for f in b d t; do again "$f" '' '2[1-5]'; done; once "heights twice after the window are not its matter" "diffs: 6 of 6 heights$" ""
+refute "and nothing is called measured twice" "measured twice" "$out"
+lines 10 30; for f in b d t; do { grep -v ":16.123" "$w/$f"; grep ":16.123" "$w/$f"; } > "$w/x"; mv "$w/x" "$w/$f"; done; once "a height out of order" "diffs: .*out of order: 16" ""
 lines 10 19; cut_bad "the last height is missing" "20"
 lines 10 30; echo '{"abci_block":{"ti' >> "$w/b"; out="$(cut_it 14 20)"; expect "a half line at the end of a file is left out" 0 $? "6 blocks" "$out"
 # 20,000 blocks do not fit in memory as lines: the cut holds the position of each line, not the line.
@@ -725,6 +754,12 @@ expect "and the reason is recorded" 0 0 "no snapshot pair" "$(cat "$S/replay.log
 out="$(six 'echo "14 30000" > "$SESSION_DIR/l4/PAIR";')"; expect "a window longer than the replay's time limit allows is not replayed" 0 $? "WENT-ON" "$out"
 expect "and that is recorded" 0 0 "29986 blocks" "$(cat "$S/replay.log")"
 refute "no tool ran on it" "^p2-node replay" "$(cat "$g/calls")"
+twice='d2="$HL_HOME/data/node_raw_book_diffs/hourly/d"; t2="$HL_HOME/data/node_fast_block_times/hourly/20261201"; grep ":17.123" "$d2/0" | sed "$E" > "$d2/1"; grep ":17.123" "$t2/5" | sed "s/0\.01/0.02/" > "$t2/6";'
+out="$(E='s/"x"/"y"/' six "$twice")"; expect "a height recorded twice: the window is replayed" 0 $? "WENT-ON failed=0" "$out"
+expect "the log lists it as measured twice" 0 0 "measured twice, left out of native's speed figures: 17$" "$(cat "$S/replay.log")"
+expect "the replay ran" 0 0 "^p2-node replay" "$(cat "$g/calls")"
+out="$(E='s/\[\]/[1]/' six "$twice")"; expect "with other diffs it is not replayed" 0 $? "WENT-ON failed=1" "$out"
+refute "no tool ran on other diffs" "^p2-node replay" "$(cat "$g/calls")"
 out="$(six 'avail_mb() { echo 4500; };')"; expect "no memory to spare: no tool runs" 0 0 "not run.*memory" "$(cat "$S/replay.log")"
 
 # The flags the script passes are flags of the tools, when this repo has those tools.
@@ -770,8 +805,8 @@ D="$r/hl/data"
 lacks "no node_fills" 5 "MISSING must *node_fills" 'rm -r "$D/node_fills"'
 expect "it is in the list at the end, and the session is over" 0 0 "SESSION OVER" "$(sed -n '/RECORDING INCOMPLETE/,$p' <<<"$out")"
 lacks "no order statuses" 5 "MISSING must *node_order_statuses" 'rm -r "$D/node_order_statuses"'
-lacks "a gap in the blocks" 5 "MISSING must *blocks and diffs.*1 heights missing" 'grep -v ":17.123" "$w/b" > "$D/replica_cmds/s/d/10"'
-lacks "a gap in the block times" 5 "MISSING must *native's block times.*1 of 6 heights" 'grep -v ":17.123" "$w/t" > "$D/node_fast_block_times/hourly/20261201/5"'
+lacks "a gap in the blocks" 5 "MISSING must *blocks of every.*5 of 6 heights; MISSING: 17" 'grep -v ":17.123" "$w/b" > "$D/replica_cmds/s/d/10"'
+lacks "a gap in the block times" 5 "MISSING must *native's block times.*5 of 6 heights; MISSING: 17" 'grep -v ":17.123" "$w/t" > "$D/node_fast_block_times/hourly/20261201/5"'
 lacks "the first height is missing" 5 "MISSING must *native's block times" 'grep -v ":15.123" "$w/t" > "$D/node_fast_block_times/hourly/20261201/5"'
 lacks "the last height is missing" 5 "MISSING must *native's block times" 'grep -v ":20.123" "$w/t" > "$D/node_fast_block_times/hourly/20261201/5"'
 lacks "no state before the window" 5 "MISSING must *state file at or before" 'mv abci/10.rmp abci/15.rmp'
@@ -790,6 +825,24 @@ echo a > "$D/periodic_abci_states/20261201/9.rmp"; touch -t 202612010030 "$D/per
 rm "$D/periodic_abci_states/20261201/10000.rmp"; rm -r "$S/abci" "$S/capture-A.start"; touch -t 202612010100 "$r/then"
 out="$(fn "$r" 'last_height() { echo 1; }; link_state_before() { touch -r "$HOME/then" "$SESSION_DIR/capture-A.start"; '"$(sed -n '/^link_state_before/,/^}/p' "$script" | sed '1d;$d')"'; }; capture_start')"
 [ "$(ls "$S/abci" 2> /dev/null)" = 9.rmp ] && ok "the newest state from before the capture is kept" || bad "the newest state from before the capture is kept: $(ls "$S/abci" 2>&1)"
+# The heights of the window: twice and equal, twice and different, missing, out of order; all of them named.
+rewrite() { # rewrite FILE EXPR SECONDS DIR : what a restarted native writes again, as a later file
+  sed -n "/:$3\\.123/p" "$w/$1" | sed "$2" > "$D/$4"
+}
+blocks2=replica_cmds/s/d/11; diffs2=node_raw_book_diffs/hourly/d/1; times2=node_fast_block_times/hourly/20261201/6
+lacks "heights twice, equal" 0 "^ok *must *diffs of every.*written twice, equal, taken once: 17-18" 'rewrite d "s/\"x\"/\"y\"/" "1[78]" "$diffs2"'
+lacks "blocks twice, equal" 0 "^ok *must *blocks of every.*written twice, equal, taken once: 17" 'rewrite b "" 17 "$blocks2"'
+lacks "diffs twice, different" 5 "^DIFFERS must *diffs of every.*WRITTEN TWICE, DIFFERENT, both kept: 17-18" 'rewrite d "s/\[\]/[1]/" "1[78]" "$diffs2"'
+expect "it is named again at the end" 0 0 "DIFFERS must.*17-18" "$(sed -n '/RECORDING INCOMPLETE. /,$p' <<<"$out")"
+expect "and counted" 0 0 "^RECORDING INCOMPLETE.*1 with heights written twice and DIFFERENT" "$out"
+raw="$(ls "$S"/out/session1-*.tar.*)"; case "$raw" in *.zst) un=zstd ;; *) un=gzip ;; esac
+[ "$("$un" -q -dc "$raw" | tar -xOf - "${D#/}/node_raw_book_diffs/hourly/d/0" "${D#/}/$diffs2" | grep -c ':17.123')" = 2 ] && ok "the raw archive keeps both lines" || bad "the raw archive keeps both lines"
+lacks "blocks twice, different" 5 "^DIFFERS must *blocks of every.*DIFFERENT, both kept: 17" 'rewrite b "s/{}}/{\"a\":1}}/" 17 "$blocks2"'
+lacks "block times twice, another time" 0 "^ok *must *native's block times.*6 of 6 heights; measured twice, left out of native's speed figures: 17" 'rewrite t "s/0\.01/0.02/" 17 "$times2"'
+lacks "a height out of order" 0 "^ok *must *diffs of every.*out of order: 16" '{ grep -v ":16.123" "$w/d"; grep ":16.123" "$w/d"; } > "$D/node_raw_book_diffs/hourly/d/0"'
+lacks "all four at once, each with its heights" 5 "^DIFFERS must *diffs of every.*MISSING: 15; WRITTEN TWICE, DIFFERENT, both kept: 18; written twice, equal, taken once: 19; out of order: 16" '{ grep -v ":1[56].123" "$w/d"; grep ":16.123" "$w/d"; } > "$D/node_raw_book_diffs/hourly/d/0"; { grep ":18.123" "$w/d" | sed "s/\[\]/[1]/"; grep ":19.123" "$w/d"; } > "$D/$diffs2"'
+lacks "order statuses twice, different" 0 "^ok *must *node_order_statuses.*written twice, different, the first taken: 17" 'rewrite d "s/\[\]/[1]/" 17 node_order_statuses/hourly/d/1'
+lacks "order statuses of some heights" 0 "^ok *must *node_order_statuses.*no line for: 17" 'grep -v ":17.123" "$w/d" > "$D/node_order_statuses/hourly/d/0"'
 # Users of the newest fills, from the local node.
 stub curl 'case "$*" in *api.hyperliquid*) echo PUBLIC >> "$HOME/calls" ;; *\"user\":*) echo "$*" >> "$HOME/calls"; echo "{\"v\":1}" ;; *) exit 7 ;; esac'
 a1="0x$(printf 'a%.0s' {1..40})"; a2="0x$(printf 'b%.0s' {1..40})"

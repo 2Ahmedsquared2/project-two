@@ -12,14 +12,19 @@ import argparse
 import json
 import re
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
+from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 NUMBER = re.compile(rb'"block_number":\s*(\d+)')
 HEIGHT = re.compile(rb'"height":\s*(\d+)')
 TIME = re.compile(rb'"block_time":\s*"([^"]+)"')
 BLOCK = re.compile(rb'"abci_block":\s*\{"time":\s*"([^"]+)"')
+WRITTEN = re.compile(rb'"local_time":\s*"[^"]*",?\s*')  # when native wrote the line, not what is in the block
 DEX = re.compile(r"[A-Za-z0-9_-]+")
+STATE = ("diffs", "blocks")  # two records of a height are equal when these are; the rest cannot refuse a window
+TWICE = "measured twice, left out of native's speed figures"
 EDGE = 1000  # a file of events may have no line for a height: its first and last may be this far inside
 STATE_AGE = 20_000  # native writes a state every 10,000 blocks
 USER_ANSWERS = (
@@ -33,6 +38,10 @@ USER_ANSWERS = (
 
 class Refused(Exception):
     """The window cannot be cut exactly."""
+
+
+class Differs(Refused):
+    """A block or its diffs were written twice and the two are not the same."""
 
 
 def millis(text: bytes) -> bytes:
@@ -61,74 +70,145 @@ def lines(names: Path, files: list[str]) -> Iterator[tuple[Where, bytes]]:
                     yield (len(files) - 1, here, len(line)), line.rstrip() + b"\n"
 
 
-def by_height(
-    names: Path, key: re.Pattern[bytes], h0: int, h1: int, files: list[str], stop: bool = False
-) -> dict[int, Where]:
-    """Where each height of the window is; with `stop`, read no further than the first height past it."""
-    out: dict[int, Where] = {}
+@dataclass
+class Seen:
+    """The heights of the window in one kind of file. A restarted native may write some again."""
+
+    first: dict[int, Where] = field(default_factory=dict)  # the line written first
+    same: set[int] = field(default_factory=set)  # written again, equal but for local_time
+    differ: set[int] = field(default_factory=set)  # written again with other content
+    late: set[int] = field(default_factory=set)  # first seen after a larger height
+
+    def twice(self) -> set[int]:
+        return self.same | self.differ
+
+
+def line_at(where: Where, files: list[str]) -> bytes:
+    n, at, size = where
+    with open(files[n], "rb") as f:
+        f.seek(at)
+        return f.read(size).rstrip() + b"\n"
+
+
+def collect(names: Path, height: Callable[[bytes], int | None], files: list[str]) -> Seen:
+    """Reads every file to its end: a height written again comes after the end of the window."""
+    seen, top = Seen(), 0
     for where, line in lines(names, files):
+        h = height(line)
+        if h is None:
+            continue
+        if h not in seen.first:
+            if h < top:
+                seen.late.add(h)
+            top = max(top, h)
+            seen.first[h] = where
+        elif WRITTEN.sub(b"", line, count=1) == WRITTEN.sub(b"", line_at(seen.first[h], files), count=1):
+            seen.same.add(h)
+        else:
+            seen.differ.add(h)
+    return seen
+
+
+def by_height(names: Path, key: re.Pattern[bytes], h0: int, h1: int, files: list[str]) -> Seen:
+    def height(line: bytes) -> int | None:
         m = key.search(line)
-        if m and h0 < (h := int(m[1])) <= h1:
-            if h in out:
-                raise Refused(f"{names.name}: height {h} is there twice")
-            out[h] = where
-        elif stop and m and h > h1:
-            break
-    return out
+        return h if m and h0 < (h := int(m[1])) <= h1 else None
+
+    return collect(names, height, files)
 
 
-def write_sorted(path: Path, part: dict[int, Where], files: list[str]) -> None:
-    """The lines of `part` in height order, read back one at a time."""
-    with path.open("wb") as out:
-        for h in sorted(part):
-            n, at, size = part[h]
-            with open(files[n], "rb") as f:
-                f.seek(at)
-                out.write(f.read(size).rstrip() + b"\n")
-
-
-def cut(h0: int, h1: int, lists: Path, out: Path | None) -> str:
-    """Write the window to `out`; with None only look whether it could be written."""
-    stop = out is None
-    names: dict[str, list[str]] = {k: [] for k in ("diffs", "statuses", "times", "blocks")}
-    diffs = by_height(lists / "diffs.list", NUMBER, h0, h1, names["diffs"], stop)
-    gone = [h for h in range(h0 + 1, h1 + 1) if h not in diffs]
-    if gone or h1 <= h0:
-        raise Refused(f"diffs: {len(gone)} heights missing in {h0 + 1}..{h1}, first {gone[:1]}")
-    # A replica_cmds line has no height: its block time, the same as in the diffs, gives it.
+def blocks_of(diffs: Seen, diff_files: list[str], names: Path, files: list[str]) -> Seen:
+    """A replica_cmds line has no height: its block time, the same as in the diffs, gives it."""
     height_at: dict[bytes, int] = {}
-    for h, (n, at, size) in diffs.items():
-        with open(names["diffs"][n], "rb") as f:
-            f.seek(at)
-            line = f.read(size)
-        m = TIME.search(line)
+    for h, where in diffs.first.items():
+        m = TIME.search(line_at(where, diff_files))
         if not m:
             raise Refused(f"diffs: height {h} has no block_time")
         height_at[millis(m[1])] = h
-    blocks: dict[int, Where] = {}
-    for where, line in lines(lists / "blocks.list", names["blocks"]):
+
+    def height(line: bytes) -> int | None:
         m = BLOCK.search(line)
-        height = height_at.get(millis(m[1])) if m else None
-        if height is not None:
-            if height in blocks:
-                raise Refused(f"blocks: height {height} is there twice")
-            blocks[height] = where
-        if stop and len(blocks) == len(diffs):
-            break
-    gone = [h for h in diffs if h not in blocks]
-    if gone:
-        raise Refused(f"blocks: {len(gone)} heights missing, first {min(gone)}")
+        return height_at.get(millis(m[1])) if m else None
+
+    return collect(names, height, files)
+
+
+def ranges(heights: Collection[int]) -> str:
+    """Every height, runs as FIRST-LAST."""
+    runs: list[list[int]] = []
+    for h in sorted(heights):
+        if runs and h == runs[-1][1] + 1:
+            runs[-1][1] = h
+        else:
+            runs.append([h, h])
+    return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in runs)
+
+
+def judge(name: str, seen: Seen, h0: int, h1: int, every: bool = True) -> str:
+    """What is off, each with its heights. Refused when the window cannot be taken from these files.
+
+    A restarted native measures a height again, so another time is expected and is no difference.
+    """
+    state, times = name in STATE, name == "times"
+    gone = [h for h in range(h0 + 1, h1 + 1) if h not in seen.first]
+    parts = [f"{len(seen.first)} of {h1 - h0} heights"]
+    for title, heights in (
+        ("MISSING" if every else "no line for", gone),
+        ("WRITTEN TWICE, DIFFERENT, both kept", seen.differ if state else ()),
+        ("written twice, different, the first taken", () if state or times else seen.differ),
+        ("written twice, equal, taken once", () if times else seen.same - seen.differ),
+        (TWICE, seen.twice() if times else ()),
+        ("out of order", seen.late),
+    ):
+        if heights:
+            parts.append(f"{title}: {ranges(heights)}")
+    text = "; ".join(parts)
+    if state and seen.differ:
+        raise Differs(text)
+    if h1 <= h0 or not seen.first or (every and gone):
+        raise Refused(text)
+    return text
+
+
+def write_sorted(path: Path, seen: Seen, files: list[str], heights: Collection[int]) -> None:
+    """The lines of these heights in order, each height once, read back one at a time."""
+    with path.open("wb") as out:
+        for h in sorted(heights):
+            out.write(line_at(seen.first[h], files))
+
+
+def cut(h0: int, h1: int, lists: Path, out: Path) -> str:
+    """Write the window to `out`, each height once, as it was written first.
+
+    A height recorded twice, in any of the files, has no native sample: p2-node leaves a height without a
+    line in times.jsonl out of both columns (docs/bench/METHOD.md). Its first time is in measured-twice.jsonl.
+    """
+    names: dict[str, list[str]] = {k: [] for k in ("diffs", "statuses", "times", "blocks")}
     parts = {
-        "diffs": diffs,
-        "statuses": by_height(lists / "statuses.list", NUMBER, h0, h1, names["statuses"], stop),
-        "times": by_height(lists / "times.list", HEIGHT, h0, h1, names["times"], stop),
-        "blocks": blocks,
+        "diffs": by_height(lists / "diffs.list", NUMBER, h0, h1, names["diffs"]),
+        "statuses": by_height(lists / "statuses.list", NUMBER, h0, h1, names["statuses"]),
+        "times": by_height(lists / "times.list", HEIGHT, h0, h1, names["times"]),
     }
-    for name, part in parts.items():
-        if out is None:
+    parts["blocks"] = blocks_of(parts["diffs"], names["diffs"], lists / "blocks.list", names["blocks"])
+    said = [f"{len(parts['blocks'].first)} blocks, heights {h0 + 1} to {h1}"]
+    for name, seen in parts.items():
+        every = name in STATE
+        if not every and not seen.first:
+            said.append(f"{name}: none")
             continue
-        write_sorted(out / f"{name}.jsonl", part, names[name])
-    return f"{len(blocks)} blocks, heights {h0 + 1} to {h1}; {len(parts['times'])} block times"
+        try:
+            said.append(f"{name}: {judge(name, seen, h0, h1, every)}")
+        except Refused as e:
+            raise Refused(f"{name}: {e}") from e
+    twice = set().union(*(seen.twice() for seen in parts.values()))
+    if twice:
+        said.append(f"{TWICE}: {ranges(twice)}")
+    times = parts.pop("times")
+    for name, seen in parts.items():
+        write_sorted(out / f"{name}.jsonl", seen, names[name], seen.first)
+    write_sorted(out / "times.jsonl", times, names["times"], times.first.keys() - twice)
+    write_sorted(out / "measured-twice.jsonl", times, names["times"], times.first.keys() & twice)
+    return "\n".join(said)
 
 
 def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], int]:
@@ -138,10 +218,16 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
     """
     rows: list[str] = []
     missing = {"must": 0, "should": 0}
+    differ = 0
 
     def item(level: str, name: str, look: Callable[[], str]) -> None:
+        nonlocal differ
         try:
             state, detail = "ok", look()
+        except Differs as e:
+            state, detail = "DIFFERS", str(e)
+            missing[level] += 1
+            differ += 1
         except (Refused, OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
             state, detail = "MISSING", str(e) or type(e).__name__
             missing[level] += 1
@@ -178,28 +264,29 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
             raise Refused(f"{h1 - h0} blocks, wanted {want} and not over {most}")
         return f"{h1 - h0} blocks"
 
+    diff_files: list[str] = []
+
+    @cache
+    def diffs() -> Seen:
+        return by_height(lists / "diffs.list", NUMBER, *pair(), diff_files)
+
+    def blocks() -> str:
+        return judge("blocks", blocks_of(diffs(), diff_files, lists / "blocks.list", []), *pair())
+
     def times() -> str:
-        h0, h1 = pair()
         files: list[str] = []
-        n = 0
-        for where in by_height(lists / "times.list", HEIGHT, h0, h1, files, True).values():
-            with open(files[where[0]], "rb") as f:
-                f.seek(where[1])
-                line = json.loads(f.read(where[2]))
-            float(line["apply_duration"])
-            n += 1
-        if n != h1 - h0:
-            raise Refused(f"{h1 - h0 - n} of {h1 - h0} heights missing")
-        return f"{n} heights, each with apply_duration"
+        seen = by_height(lists / "times.list", HEIGHT, *pair(), files)
+        for where in seen.first.values():
+            float(json.loads(line_at(where, files))["apply_duration"])
+        return judge("times", seen, *pair())
 
     def events(name: str) -> str:
         h0, h1 = pair()
-        seen = by_height(lists / f"{name}.list", NUMBER, h0, h1, [], True)
-        if not seen:
-            raise Refused(f"no line in {h0 + 1}..{h1}")
-        if min(seen) > h0 + EDGE or (name != "misc" and max(seen) <= h1 - EDGE):
-            raise Refused(f"only heights {min(seen)}..{max(seen)} of {h0 + 1}..{h1}")
-        return f"{len(seen)} heights in {min(seen)}..{max(seen)}"
+        seen = by_height(lists / f"{name}.list", NUMBER, h0, h1, [])
+        text = judge(name, seen, h0, h1, False)
+        if min(seen.first) > h0 + EDGE or (name != "misc" and max(seen.first) <= h1 - EDGE):
+            raise Refused(f"only heights {min(seen.first)}..{max(seen.first)} of {h0 + 1}..{h1}; {text}")
+        return text
 
     def state(before: bool) -> str:
         h0 = int((session / "l4/START").read_text())
@@ -226,7 +313,8 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
 
     item("must", "snapshots at both ends of the window", pair_files)
     item("should", "window length", length)
-    item("must", "blocks and diffs of every height of the window", lambda: cut(*pair(), lists, None))
+    item("must", "diffs of every height of the window", lambda: judge("diffs", diffs(), *pair()))
+    item("must", "blocks of every height of the window", blocks)
     item("must", "native's block times (node_fast_block_times)", times)
     item("must", "node_order_statuses", lambda: events("statuses"))
     item("must", "node_fills", lambda: events("fills"))
@@ -245,7 +333,10 @@ def check(session: Path, lists: Path, want: int, most: int) -> tuple[list[str], 
     item("should", "perpsAtOpenInterestCap of every dex", lambda: per_dex("perpsAtOpenInterestCap"))
     item("should", "answers for users of the window", users)
     word = "INCOMPLETE" if missing["must"] else "COMPLETE"
-    rows.append(f"RECORDING {word}: missing {missing['must']} must-have and {missing['should']} should-have items")
+    rows.append(
+        f"RECORDING {word}: missing {missing['must']} must-have and {missing['should']} should-have items"
+        + (f"; {differ} with heights written twice and DIFFERENT, look at them before a replay" if differ else "")
+    )
     return rows, missing["must"]
 
 
