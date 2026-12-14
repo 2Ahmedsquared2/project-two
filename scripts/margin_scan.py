@@ -178,10 +178,11 @@ def px_ok(px, sz_decimals, is_spot):
     return sig_figs(px) <= 5
 
 
-def sz_ok(sz, sz_decimals):
-    """Lot rule: at most szDecimals decimals, and not zero (fitted on the first file)."""
+def sz_ok(sz, sz_decimals, allow_zero=False):
+    """Lot rule: at most szDecimals decimals; zero only where allowed (fitted on
+    the first file: a trigger order may have size 0, meaning the whole position)."""
     d = _dec(sz)
-    return d is not None and d > 0 and decimals(sz) <= sz_decimals
+    return d is not None and (d > 0 or allow_zero) and decimals(sz) <= sz_decimals
 
 
 def below_min_value(px, sz, minimum=10):
@@ -283,7 +284,7 @@ def rule_scan(block_iter, meta):
             sz_dec, is_spot, usdc = m
             tag = tag_of(leg)
             t["tick"].add(not px_ok(o["p"], sz_dec, is_spot), leg.err, FAMILIES["tick"], tag)
-            t["lot"].add(not sz_ok(o["s"], sz_dec), leg.err, FAMILIES["lot"], tag)
+            t["lot"].add(not sz_ok(o["s"], sz_dec, allow_zero="trigger" in o["t"]), leg.err, FAMILIES["lot"], tag)
             if usdc:
                 pred = below_min_value(o["p"], o["s"]) and not exempt_from_min_value(leg)
                 t["minvalue"].add(pred, leg.err, FAMILIES["minvalue"], tag)
