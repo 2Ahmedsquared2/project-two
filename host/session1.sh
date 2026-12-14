@@ -38,6 +38,7 @@ TIP_LAG_S=10            # at the tip: wall clock now minus the node's L1 time un
 TIP_EARLY_S=-2          # and not under this: clocks differ a little, more than that is a wrong clock
 LINE_LAG_S=60           # the newest written block may be this old at the tip (native buffers its files)
 CAPTURE_A_MIN=120
+STALL_STOP_MIN=5        # stop condition: capture A without a new, recent block for this long
 TEST_B_WINDOW_MIN=10
 TEST_A_RECORD_MIN=30
 
@@ -289,6 +290,7 @@ last_height() {
   f="$(newest_file "$HL_HOME/data/node_fast_block_times")"
   if [ -n "$f" ]; then tail -n1 "$f" | sed -n 's/.*"height":\([0-9]*\).*/\1/p'; fi
 }
+utc_at() { date -u -d "@$1" +%FT%TZ; } # epoch seconds as text
 utc_to_ms() { date -u -d "$1" +%s%3N 2> /dev/null || true; } # empty when it does not parse
 block_ms() { # block_ms [MARKER] : block_time in ms of the newest written line, or "none"; with MARKER only from a file changed after it
   local f t=""
@@ -729,10 +731,9 @@ write_memory_start() {
 
 step4() {
   step_begin 4 "Capture A: flag set A, ${CAPTURE_A_MIN} min at the tip" "$B4"
-  put capture-A.txt "start $(date -u +%FT%TZ) height $( ((DRY == 0)) && last_height || echo '<height>')"
-  cmd touch "$SESSION_DIR/capture-A.start"
+  check "start the window, or continue the one an earlier run of this step started (capture-A.start is written once)" capture_start
   note "expected files: see the capture table in docs/bench/SESSION1.md; periodic_abci_states files are hard-linked into ${SESSION_DIR}/abci as they appear (the node may prune them)"
-  check "wait ${CAPTURE_A_MIN} min; every minute the stop conditions; every 5 minutes new state files are linked" capture_wait
+  check "until ${CAPTURE_A_MIN} min after capture-A.start: every minute the stop conditions and a new block under ${LINE_LAG_S} s old, STOP after ${STALL_STOP_MIN} min without one; every 5 minutes new state files are linked" capture_wait
   cmd touch "$SESSION_DIR/capture-A.end"
   put capture-A.txt "end $(date -u +%FT%TZ) height $( ((DRY == 0)) && last_height || echo '<height>')"
   check "list expected paths with sizes in capture-A-files.txt (missing ones are findings, not stops)" list_expected
@@ -740,12 +741,44 @@ step4() {
   put steps.log "step 4 end"
 }
 
+capture_start() {
+  local f="$SESSION_DIR/capture-A.start"
+  if [ -s "$f" ]; then
+    put capture-A.txt "continued $(date -u +%FT%TZ) height $(last_height): the window started $(utc_at "$(cat "$f")"). A gap may exist: nothing watched the node between the two runs"
+  else
+    echo $(($(now_ms) / 1000)) > "$f"
+    put capture-A.txt "start $(date -u +%FT%TZ) height $(last_height)"
+  fi
+}
+
 capture_wait() {
-  local i
-  for ((i = 0; i < CAPTURE_A_MIN; i++)); do
+  local i=0 now end good prev="" b lag
+  now=$(($(now_ms) / 1000))
+  good="$now"
+  end=$(($(cat "$SESSION_DIR/capture-A.start") + CAPTURE_A_MIN * 60))
+  # A second run with no time left still looks long enough to see a dead node.
+  if ((end < now + STALL_STOP_MIN * 60)); then end=$((now + STALL_STOP_MIN * 60)); fi
+  while ((now < end)); do
     sleep 60
     check_stops
+    now=$(($(now_ms) / 1000))
+    b="$(block_ms "$SESSION_DIR/synced.marker")"
+    lag="$(behind_s "$b")"
+    if [ "$lag" != none ] && ((lag <= LINE_LAG_S)) && [ "$b" != "$prev" ]; then
+      if ((now - good > 90)); then put capture-A.txt "stall over: no new block from $(utc_at "$good") to $(utc_at "$now")"; fi
+      good="$now"
+    else
+      say "    WARNING: no new recent block (newest is ${lag} s old), $(((now - good) / 60)) min so far"
+      if ((now - good >= STALL_STOP_MIN * 60)); then
+        put capture-A.txt "stall: no new block since $(utc_at "$good"), stopped $(utc_at "$now"), newest written block ${lag} s old"
+        touch "$SESSION_DIR/capture-A.end"
+        link_new_states
+        halt "capture A: no new block for ${STALL_STOP_MIN} min"
+      fi
+    fi
+    prev="$b"
     if ((i % 5 == 0)); then link_new_states; fi
+    i=$((i + 1))
   done
   link_new_states
 }

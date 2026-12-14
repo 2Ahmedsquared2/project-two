@@ -80,6 +80,7 @@ uptime_s() { cat "$HOME/up"; }                          # the test moves this cl
 now_ms() { echo $(((1800000000 + $(uptime_s)) * 1000)); } # booted at 1800000000
 avail_mb() { echo 9000; }
 at_min() { echo $(($1 * 60)) > "$HOME/up"; }
+utc_at() { date -u -r "$1" +%FT%TZ 2> /dev/null || date -u -d "@$1" +%FT%TZ; }
 left_min() { echo $((($(sed -n "s/USEC=//p" "$SCHED_FILE") / 1000000 - 1800000000) / 60)); } # minutes after boot
 sched() { printf "USEC=%s\nWARN_WALL=1\nMODE=%s\n" "$(((1800000000 + $1 * 60) * 1000000))" "${2:-poweroff}" > "$SCHED_FILE"; }
 '
@@ -347,5 +348,43 @@ out="$(sync "FIRST=870; LAG=600;")"; expect "a first block at 14:30 is in time" 
 out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
 [ "$(grep -n 'sync.marker' <<<"$out" | head -n1 | cut -d: -f1)" -lt "$(grep -n 'run-non-validator' <<<"$out" | head -n1 | cut -d: -f1)" ] 2> /dev/null &&
   ok "sync.marker is set before native starts" || bad "sync.marker is set before native starts"
+
+# ---- item 5: capture A notices a stall, and a second run of step 4 continues ----
+c="$q/session1"
+cap() { # cap STALL_FROM STALL_TO CODE : blocks 1 s behind, none written from STALL_FROM to STALL_TO min after the start
+  rm -f "$blocks/6"
+  fn "$q" "$polls"'utc_to_ms() { echo $(((1800000000 + $1) * 1000)); }
+    list_expected() { :; }; hash_unchanged() { :; }; link_new_states() { echo LINKED; }
+    on_sleep() {
+      local m=$((($(uptime_s) - 600) / 60))
+      if ((m >= '"$1"' && m < '"$2"')); then return 0; fi
+      echo "{\"height\":$(uptime_s),\"block_time\":\"$(($(uptime_s) - 1))\"}" > "$HOME/hl/data/node_fast_block_times/hourly/20261201/6"
+    }
+    on_sleep; '"$3"
+}
+fresh() { rm -rf "$c"; mkdir "$c"; touch -t 202612010000 "$c/sync.marker" "$c/synced.marker"; }
+fresh
+out="$(cap 999 999 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"')"
+expect "a capture without a stall runs its 120 min" 0 $? "DONE at 120 min" "$out"
+fresh
+out="$(cap 20 999 step4)"; rc=$?
+expect "a stall of 5 min stops the capture and packs" 3 "$rc" STEP7 "$out"
+expect "the stop names the stall" 3 "$rc" "STOP CONDITION.*no new block for 5 min" "$out"
+grep -q "stall.*since 2027-01-15T08:2[89]" "$c/capture-A.txt" && ok "the time of the stall is recorded" || bad "the time of the stall is recorded: $(cat "$c/capture-A.txt")"
+[ -e "$c/capture-A.end" ] && ok "a stopped capture has an end marker" || bad "a stopped capture has an end marker"
+expect "the last states are linked before the pack" 0 0 "LINKED" "$(grep -B9 STEP7 <<<"$out")"
+fresh
+out="$(cap 20 24 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"')"
+expect "a stall under 5 min does not stop it" 0 $? "DONE at 120 min" "$out"
+grep -q "stall.*over" "$c/capture-A.txt" && ok "but it is recorded" || bad "but it is recorded"
+fresh
+echo 1800000600 > "$c/capture-A.start"; touch -t 202612010100 "$c/capture-A.start"
+ls -l "$c/capture-A.start" > "$work/start-before"
+out="$(cap 999 999 'at_min 80; on_sleep; step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"')"; rc=$?
+expect "a second step 4 captures only the rest of the 120 min" 0 "$rc" "DONE at 120 min" "$out"
+[ "$(ls -l "$c/capture-A.start")" = "$(cat "$work/start-before")" ] && ok "the start marker is not touched again" || bad "the start marker is not touched again"
+grep -q "gap may exist" "$c/capture-A.txt" && ok "the record says that a gap may exist" || bad "the record says that a gap may exist"
+out="$(cap 70 999 'at_min 180; step4')"
+expect "a second step 4 after the 120 min still sees a dead node" 3 $? "STOP CONDITION.*no new block" "$out"
 
 exit "$fail"
