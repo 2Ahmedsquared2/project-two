@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -19,7 +20,8 @@ T0 = "2026-12-13T16:10:00.000000000"
 T0_MS = 1797178200000
 U1, U2 = "0x" + "11" * 20, "0x" + "22" * 20
 DEFAULT = {"status": "ok", "response": {"type": "default"}}
-META = {1: (2, False, True), 10001: (2, True, False)}  # perp; spot with a quote that is not USDC
+# perp; spot quoted in USDC; spot with another quote; perp of a builder dex
+META = {1: (2, False, True), 10000: (2, True, True), 10001: (2, True, False), 100000: (2, False, True)}
 
 
 def err(text):
@@ -58,7 +60,7 @@ def block(*actions, sec=0, height=1):
 
 
 def keys(*actions, meta=None):
-    return set(bc.scan_block(block(*actions), meta).keys)
+    return set(bc.scan_block(block(*actions), bc.rs.ValueRule(meta) if meta else None).keys)
 
 
 class BlockerTest(unittest.TestCase):
@@ -70,7 +72,7 @@ class BlockerTest(unittest.TestCase):
         for want, act, extra in (
             ("shape:vault", order(leg()), {"vaultAddress": U2}),
             ("shape:user-null", order(leg()), {"user": None}),
-            ("shape:builder-fee-order", order(leg(), builder={"b": U2, "f": 1}), {}),
+            ("builder-approval-unknown", order(leg(), builder={"b": U2, "f": 1}), {}),
             ("shape:tpsl-grouping", {**order(leg()), "grouping": "normalTpsl"}, {}),
             ("shape:reduce-only-leg", order(leg(), leg(r=True)), {}),
             ("shape:trigger-leg", order(leg(t=trig)), {}),
@@ -109,71 +111,152 @@ class BlockerTest(unittest.TestCase):
         self.assertEqual(keys(({"type": "scheduleCancel"}, DEFAULT)), {"act:scheduleCancel"})
 
 
-class MinValueTest(unittest.TestCase):
-    """mis:minvalue = the rule of margin_scan.py and native disagree."""
+MV = {"error": "Order must have minimum value of $10. asset=1"}
+MV_SPOT = {"error": "Order must have minimum value of 10 USDC. asset=10000"}
+MV_MODIFY = {"error": "Error placing new order during modify: Order must have minimum value of $10."}
+FILLED = {"filled": {"oid": 2, "totalSz": "1", "avgPx": "100"}}
+IOC, GTC, ALO = ({"limit": {"tif": x}} for x in ("Ioc", "Gtc", "Alo"))
 
-    MV = {"error": "Order must have minimum value of $10. asset=1"}
 
-    def test_wrong_both_ways_and_right_both_ways(self):
-        small, big = leg(s="0.05"), leg(s="1")
-        self.assertIn("mis:minvalue", keys((order(small), stat(REST)), meta=META))
-        self.assertIn("mis:minvalue", keys((order(big), stat(self.MV)), meta=META))
-        self.assertNotIn("mis:minvalue", keys((order(small), stat(self.MV)), meta=META))
-        self.assertNotIn("mis:minvalue", keys((order(big), stat(REST)), meta=META))
+def modify(o):
+    return {"type": "modify", "oid": 1, "order": o}
 
-    def test_trigger_leg_is_exempt(self):
-        t = leg(s="0.05", t={"trigger": {"isMarket": True, "triggerPx": "1", "tpsl": "tp"}})
-        self.assertNotIn("mis:minvalue", keys((order(t), stat(REST)), meta=META))
 
-    def test_refused_for_another_reason_is_no_mismatch_but_is_counted(self):
-        s = bc.scan_block(block((order(leg(s="0.05")), stat({"error": "Order has invalid price."}))), META)
-        self.assertNotIn("mis:minvalue", s.keys)
-        self.assertTrue(s.minvalue_masked)
+def batch(o):
+    return {"type": "batchModify", "modifies": [{"oid": 1, "order": o}]}
 
-    def test_value_refusal_on_a_leg_the_rule_cannot_judge_is_a_mismatch(self):
-        self.assertIn("mis:minvalue", keys((order(leg(a=10001)), stat(self.MV)), meta=META))
-        self.assertNotIn("mis:minvalue", keys((order(leg(a=10001, s="0.05")), stat(REST)), meta=META))
 
-    def test_without_meta_nothing_is_said(self):
-        self.assertNotIn("mis:minvalue", keys((order(leg(s="0.05")), stat(REST))))
+def prices(*second):
+    return {"type": "SetGlobalAction", "pxs": [["1", x] for x in second]}
 
-    def test_counts_only_when_the_value_refusal_is_handled(self):
-        s = frozenset({"mis:minvalue"})
-        self.assertEqual(bc.remaining(s, frozenset()), frozenset())
-        self.assertEqual(bc.remaining(s, frozenset({"ref:minvalue"})), s)
+
+class LegCase(unittest.TestCase):
+    def check(self, act, answer, want, before=()):
+        """`want`: the blockers the rules of a leg add, without those of `before`."""
+        got = keys(*before, (act, answer), meta=META) - {"act:SetGlobalAction"}
+        self.assertEqual({k for k in got if k not in bc.HANDLED}, want, (act, answer))
+
+
+class GridTest(LegCase):
+    """Price and size: what the engine answers, against native's recorded text."""
+
+    PRICE, SIZE = {"error": "Order has invalid price."}, {"error": "Order has invalid size."}
+    TICK, ZERO = {"error": "Price must be divisible by tick size. asset=1"}, {"error": "Order has zero size."}
+
+    def test_refused_with_native_text_is_no_blocker(self):
+        for o, text in ((leg(p="0"), self.PRICE), (leg(p="1.23456", s="0.001"), self.PRICE), (leg(s="1.001"), self.SIZE),
+                        (leg(p="1234.56"), self.TICK), (leg(s="0"), self.ZERO)):
+            self.check(order(o), stat(text), set())
+
+    def test_another_answer_than_native_is_a_blocker(self):
+        self.check(order(leg(p="1234.56")), stat(REST), {"mis:grid"})
+        self.check(order(leg()), stat(self.PRICE), {"mis:grid"})
+        self.check(order(leg(p="1234.56")), stat(self.SIZE), {"mis:grid"})
+
+    def test_faults_the_engine_leaves_unsupported(self):
+        self.check(order(leg(p="1234.56", s="0")), stat(self.TICK), {"grid-unrecorded"})
+        self.check(modify(leg(p="1234.56")), err(self.TICK["error"]), {"modify:grid"})
+        self.check(modify(leg(s="0")), err(self.ZERO["error"]), {"modify:grid"})
+        self.check(batch(leg(s="1.001")), stat(self.SIZE), {"modify:grid"})
+        self.check(batch(leg(s="0")), stat(self.ZERO), set())
+
+
+class MinValueTest(LegCase):
+    """The minimum value as the engine applies it. Native's answer shows whether
+    the order crossed, because the files hold no book."""
+
+    def test_resting_orders(self):
+        small = leg(s="0.05")
+        self.check(order(small), stat(MV), set())
+        self.check(order(leg()), stat(REST), set())
+        self.check(order(small), stat(REST), {"mis:minvalue"})
+        self.check(order(leg(t=ALO)), stat(MV), {"mis:minvalue"})
+
+    def test_value_exactly_ten_is_enough(self):
+        self.check(order(leg(s="0.1")), stat(REST), set())
+        self.check(order(leg(p="99.99", s="0.1")), stat(MV), set())
+
+    def test_native_text_must_be_the_engines(self):
+        self.check(order(leg(a=10000, s="0.05")), stat(MV_SPOT), set())
+        self.check(order(leg(a=100000, s="0.05")), stat(MV_SPOT), {"mis:minvalue"})
+
+    def test_spot(self):
+        sell = {**leg(a=10000, s="0.05"), "b": False}
+        for answer in (REST, MV_SPOT):
+            self.check(order(sell), stat(answer), {"minvalue-spot-sell"})
+            self.check(order(leg(a=10001, s="0.05")), stat(answer), {"minvalue-spot-quote"})
+
+    def test_taker_with_a_reference_price(self):
+        ref = [(prices("1", "100"), DEFAULT)]
+        for size, answer, want in (("0.1", FILLED, {"minvalue-taker"}), ("0.1", MV, {"minvalue-taker"}),
+                                   ("0.11", FILLED, set()), ("0.11", MV, {"mis:minvalue"})):
+            self.check(order(leg(s=size, t=IOC)), stat(answer), want, ref)
+        self.check(order(leg(p="50", s="0.11", t=GTC)), stat(FILLED), {"minvalue-taker-limit"}, ref)
+        self.check(order(leg(p="50", s="0.11", t=IOC)), stat(FILLED), set(), ref)
+        # Refused although the limit value is enough: it crossed.
+        self.check(order(leg(p="200", s="0.06", t=GTC)), stat(MV), {"minvalue-taker"}, ref)
+
+    def test_taker_without_a_reference_price(self):
+        for a in (1, 10000, 100000):
+            self.check(order(leg(a=a, s="0.19", t=IOC)), stat(FILLED), {"minvalue-taker-no-ref"})
+            self.check(order(leg(a=a, s="0.2", t=IOC)), stat(FILLED), set())
+
+    def test_reference_prices_carry_over_to_later_blocks(self):
+        rule = bc.rs.ValueRule(META)
+        bc.scan_block(block((prices("1", "100"), DEFAULT)), rule)
+        s = bc.scan_block(block((order(leg(s="0.1", t=IOC)), stat(FILLED))), rule)
+        self.assertEqual(s.keys, {"minvalue-taker"})
+
+    def test_modify(self):
+        self.check(modify(leg(s="0.05")), DEFAULT, {"modify:minvalue"})
+        self.check(batch(leg(s="0.05")), stat(MV_MODIFY), set())
+        self.check(batch(leg(a=10000, s="0.05")), stat(MV_MODIFY), {"modify:minvalue"})
+
+    def test_other_refusals_and_expired_actions_are_not_judged(self):
+        for text in ("Order could not immediately match against any resting orders. asset=1",
+                     "Post only order would have immediately matched, bbo was 1@2. asset=1"):
+            self.check(order(leg(s="0.05")), stat({"error": text}), set())
+        self.check(order(leg(s="0.05"), builder={"b": U2, "f": 1}), err("Action already expired"), set())
+
+    def test_refused_gtc_that_may_have_crossed_is_counted_apart(self):
+        for tif, want in ((GTC, True), (ALO, False)):
+            s = bc.scan_block(block((order(leg(s="0.05", t=tif)), stat(MV))), bc.rs.ValueRule(META))
+            self.assertEqual(s.gtc_refused, want)
+
+
+class EngineNamesTest(unittest.TestCase):
+    def test_names_are_the_engines_own(self):
+        crates = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "crates")
+        with open(os.path.join(crates, "hl-exec", "src", "types.rs")) as f:
+            names = set(re.findall(r'Self::\w+ => "([a-z-]+)"', f.read()))
+        with open(os.path.join(crates, "p2-node", "src", "hl_exec_engine.rs")) as f:
+            names |= set(re.findall(r'const BUILDER_UNKNOWN: &str = "([a-z-]+)"', f.read()))
+        self.assertEqual(len(names), 6)
+        self.assertEqual(names, {bc.BUILDER, *bc.UNDECIDED})
 
 
 class TableTest(unittest.TestCase):
     SETS = [
         frozenset(),
         frozenset({"shape:vault"}),
-        frozenset({"shape:vault", "ref:tick"}),
-        frozenset({"shape:vault", "ref:minvalue", "mis:minvalue"}),
-        frozenset({"shape:vault", "act:scheduleCancel", "act:foo"}),
+        frozenset({"shape:vault", "builder-approval-unknown"}),
+        frozenset({"minvalue-taker", "builder-approval-unknown"}),
+        frozenset({"shape:vault", "act:scheduleCancel", "mis:minvalue"}),
     ]
 
-    def rows(self, handled):
-        return {name.split(" ")[0]: (a, b) for a, b, name in bc.cumulative(self.SETS, frozenset(handled))}
-
     def test_steps(self):
-        r = self.rows(["shape:vault"])
-        self.assertEqual(r["now"], (2, 2))
-        self.assertEqual(r["0"], (3, 3))
-        self.assertEqual(r["1"], (3, 3))
-        self.assertEqual(r["2"], (4, 3))  # the wrong value prediction keeps its block
-        self.assertEqual(r["4"], (4, 3))
-        self.assertEqual(r["11"], (5, 4))
+        r = {name.split(" ")[0]: n for n, name in bc.cumulative(self.SETS, frozenset({"shape:vault"}))}
+        self.assertEqual((r["now"], r["1"], r["2"], r["3"], r["4"]), (2, 3, 4, 4, 5))
 
-    def test_nothing_handled(self):
-        r = self.rows([])
-        self.assertEqual((r["now"], r["0"], r["1"]), ((1, 1), (1, 1), (3, 3)))
+    def test_top_open_blockers(self):
+        self.assertEqual(bc.open_blockers(self.SETS, frozenset({"shape:vault"}))[0], ("builder-approval-unknown", 2, 1))
 
-    def test_every_key_the_scan_can_give_is_in_exactly_one_step(self):
+    def test_every_key_the_scan_can_give_is_in_exactly_one_step_or_handled(self):
         steps = [k for _, ks in bc.STEPS if ks for k in ks]
         self.assertEqual(len(steps), len(set(steps)))
-        fixed = {"ref:" + k for k, _ in bc.REFUSALS} | {"ref:alo-no-bbo", "ref:other"} | set(bc.SHAPES)
-        self.assertEqual(fixed, {k for k in steps if not k.startswith("act:")})
-        self.assertLessEqual(bc.HANDLED, fixed | {k for k in bc.HANDLED if k.startswith("act:")})
+        fixed = {"ref:" + k for k, _ in bc.REFUSALS} | {"ref:other"} | set(bc.SHAPES) | {bc.BUILDER, *bc.UNDECIDED, *bc.LEFT_OUT}
+        self.assertEqual(fixed, {k for k in steps if not k.startswith("act:")} | bc.HANDLED)
+        self.assertFalse(bc.HANDLED & set(steps))
 
 
 def run(*argv):
@@ -195,8 +278,18 @@ class FileCase(unittest.TestCase):
                 f.write(json.dumps(b) + "\n")
         return path
 
+    def meta(self):
+        for name, content in (("meta.json", {"universe": [{"szDecimals": 2}] * 2}), ("dexmeta.json", {}),
+                              ("spotmeta.json", {"tokens": [], "universe": []})):
+            with open(os.path.join(self.dir.name, name), "w") as f:
+                json.dump(content, f)
+        return self.dir.name
+
 
 class CountCommandTest(FileCase):
+    def count(self, path, *more):
+        return run("count", path, "--meta", self.meta(), *more)
+
     def blocks(self):
         bad = {"error": "Cannot trade token xyz:ABC at 12.5"}
         return [
@@ -206,21 +299,20 @@ class CountCommandTest(FileCase):
         ]
 
     def test_output(self):
-        code, out = run("count", self.write(self.blocks()))
+        code, out = self.count(self.write(self.blocks()))
         self.assertEqual(code, 0)
         self.assertIn("blocks read: 3\n", out)
         self.assertIn("blocks with no known blocker at this commit: 1\n", out)
         self.assertIn(
             "reproduced exactly: not measured (the recorded files hold no book diffs from native "
             "and no starting book; needs host session 1)\n", out)
-        self.assertIn("mis:minvalue: not measured (no --meta)", out)
         self.assertRegex(out, r"(?m)^ +2 +1  Cannot trade token <coin> at <n>$")
         self.assertRegex(out, r"(?m)^ +1  shape:vault \(handled\)$")
 
     def test_same_output_twice_and_json(self):
         path, js = self.write(self.blocks()), os.path.join(self.dir.name, "sets.json")
-        first = run("count", path, "--json", js)
-        self.assertEqual(first, run("count", path, "--json", js))
+        first = self.count(path, "--json", js)
+        self.assertEqual(first, self.count(path, "--json", js))
         with open(js) as f:
             self.assertEqual(json.load(f), [
                 {"height": 1, "blockers": ["shape:vault"]},
@@ -230,12 +322,33 @@ class CountCommandTest(FileCase):
 
     def test_handled_option_replaces_the_set(self):
         path = self.write(self.blocks())
-        self.assertIn("no known blocker at this commit: 0\n", run("count", path, "--handled", "none")[1])
-        self.assertIn("no known blocker at this commit: 2\n", run("count", path, "--handled", "act:foo,shape:vault")[1])
+        self.assertIn("no known blocker at this commit: 0\n", self.count(path, "--handled", "none")[1])
+        self.assertIn("no known blocker at this commit: 2\n", self.count(path, "--handled", "act:foo,shape:vault")[1])
 
     def test_no_address_in_the_output(self):
         b = block((order(leg()), err(f"User or API Wallet {U1} does not exist."), {"user": None}))
-        self.assertNotIn(U1[2:], run("count", self.write([b]))[1])
+        self.assertNotIn(U1[2:], self.count(self.write([b]))[1])
+
+
+    def test_what_if_line_and_open_blockers(self):
+        fee = order(leg(), builder={"b": U2, "f": 1})
+        no = {"error": "Builder fee has not been approved."}
+        path = self.write([block((fee, stat(REST))), block((fee, stat(no))), block((order(leg()), stat(REST)))])
+        out = self.count(path)[1]
+        self.assertIn("no known blocker at this commit: 1\n", out)
+        self.assertIn("WHAT IF all builder approvals were known (they are not): 2\n", out)
+        self.assertRegex(out, r"(?m)^ +2 +1  builder-approval-unknown$")
+
+    def test_blockers_are_also_ranked_by_blocks_held_back_alone(self):
+        foo, bar = ({"type": "foo"}, DEFAULT), ({"type": "bar"}, DEFAULT)
+        sch = ({"type": "scheduleCancel"}, DEFAULT)
+        out = self.count(self.write([block(foo, sch), block(foo, sch), block(bar)]))[1]
+        first = out.split("alone hold back")[1].splitlines()[1]
+        self.assertEqual(first.split(), ["1", "1", "act:bar"])
+
+    def test_meta_is_required(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            run("count", self.write(self.blocks()))
 
 
 class TypesCommandTest(FileCase):
