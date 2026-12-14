@@ -23,6 +23,9 @@
 //!   immediately match against any resting orders").
 //! - self-trade: a resting order of the same user is removed instead of
 //!   filled (Hyperliquid docs; exact-address scope is an assumption).
+//! - minimum value (only where the driver set it, [`Engine::set_min_value`]):
+//!   a GTC or ALO that would rest and is worth less is refused after it took
+//!   its oid. A crossing ALO is refused for crossing first.
 //! - cancel / cancelByCloid: the order must rest on that asset and belong to
 //!   the user.
 //! - modify: target missing -> rejected, nothing placed, no oid (sample:
@@ -42,9 +45,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::book::{Book, BookError, NewOrder, Restored, Taker};
 use crate::types::{
-    ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, ModifyReq,
-    Oid, OrderRef, OrderReq, OrderStatus, RejectReason, RestingOrder, Side, Sz, Tif, User,
-    UserAction,
+    ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, MinValue,
+    ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, RejectReason, RestingOrder, Side, Sz, Tif,
+    User, UserAction,
 };
 
 /// A small multiplicative hasher (`FxHash` constant): deterministic and fast
@@ -159,6 +162,8 @@ pub struct Engine {
     priority_unknown: u64,
     block_start_oid: u64,
     config: EngineConfig,
+    /// Per book. Not block state: `resync` leaves it alone.
+    min_value: Vec<Option<MinValue>>,
     out: BlockOutcome,
     touched: Vec<u32>,
     touched_mark: Vec<bool>,
@@ -193,6 +198,11 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
     }
 }
 
+/// Limit price times size, in ticks times lots. Two `u64` factors fit.
+fn value(o: &OrderReq) -> u128 {
+    u128::from(o.px.0) * u128::from(o.sz.0)
+}
+
 fn status_idx(v: &[OrderStatus]) -> u32 {
     u32::try_from(v.len()).unwrap_or(u32::MAX)
 }
@@ -220,6 +230,7 @@ impl Engine {
         Self {
             touched: Vec::with_capacity(books.len()),
             touched_mark: vec![false; books.len()],
+            min_value: vec![None; books.len()],
             books,
             by_asset,
             oids: HashMap::with_capacity_and_hasher(cap.orders, Fx::default()),
@@ -291,6 +302,27 @@ impl Engine {
         }
         e.block_start_oid = e.next_oid;
         Ok(e)
+    }
+
+    /// Set native's minimum order value for an asset (unknown asset: no-op).
+    pub fn set_min_value(&mut self, asset: Asset, rule: Option<MinValue>) {
+        if let Some(&b) = self.by_asset.get(&asset) {
+            self.min_value[ix(b)] = rule;
+        }
+    }
+
+    /// The minimum value's answer for an order that would rest; `None`: rest it.
+    fn too_small_to_rest(&self, b: u32, o: &OrderReq) -> Option<OrderStatus> {
+        let rule = self.min_value[ix(b)]?;
+        if value(o) >= rule.limit {
+            return None;
+        }
+        let undecided = match o.side {
+            Side::Bid => rule.undecided_buy,
+            Side::Ask => rule.undecided_sell,
+        };
+        let refused = OrderStatus::Rejected(RejectReason::MinValue);
+        Some(undecided.map_or(refused, OrderStatus::Undecided))
     }
 
     /// The book of an asset.
@@ -495,7 +527,7 @@ impl Engine {
     }
 
     fn push_status(&mut self, s: OrderStatus) {
-        if s == OrderStatus::Unsupported {
+        if matches!(s, OrderStatus::Unsupported | OrderStatus::Undecided(_)) {
             self.out.has_unsupported = true;
         }
         self.out.statuses.push(s);
@@ -578,7 +610,7 @@ impl Engine {
         if self.oids.contains_key(&oid) {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
-        let book = &mut self.books[ix(b)];
+        let book = &self.books[ix(b)];
         let new = NewOrder {
             oid,
             user,
@@ -592,6 +624,13 @@ impl Engine {
         if o.tif == Tif::Alo {
             return self.place_alo(b, new, user, o, now);
         }
+        let crosses = book.crossing(o.side, o.px).is_some();
+        if o.tif == Tif::Gtc && !crosses {
+            if let Some(s) = self.too_small_to_rest(b, o) {
+                return s;
+            }
+        }
+        let book = &mut self.books[ix(b)];
         if o.tif == Tif::Gtc && !book.has_room(o.side, o.px, o.sz.0) {
             return OrderStatus::Rejected(RejectReason::LevelOverflow);
         }
@@ -658,13 +697,17 @@ impl Engine {
         now: u64,
     ) -> OrderStatus {
         let oid = new.oid;
-        let book = &mut self.books[ix(b)];
+        let book = &self.books[ix(b)];
         if book.crossing(o.side, o.px).is_some() {
             return OrderStatus::Rejected(RejectReason::AloWouldCross {
                 bid: book.best(Side::Bid),
                 ask: book.best(Side::Ask),
             });
         }
+        if let Some(s) = self.too_small_to_rest(b, o) {
+            return s;
+        }
+        let book = &mut self.books[ix(b)];
         let anchor = book.priority_anchor(
             o.side,
             o.px,

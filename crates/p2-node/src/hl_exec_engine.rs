@@ -42,8 +42,9 @@
 //! Closing them needs the block's order statuses or responses in the contract.
 
 use hl_exec::{
-    Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, ModifyReq, Oid, OrderRef,
-    OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, User,
+    Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, MinValue, ModifyReq, Oid,
+    OrderRef, OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, Undecided,
+    User,
 };
 use hl_node_convert::node::{BookDiff, DiffKind, NodeSide};
 use hl_node_convert::snapshot::{L4Snapshot, SnapshotOrder};
@@ -66,6 +67,36 @@ pub struct AssetGrid {
     pub px_decimals: u32,
     /// Size decimals.
     pub sz_decimals: u32,
+    /// A spot pair quoted in USDC. Missing in grid files written before this
+    /// field: the minimum value of spot orders is then left undecided.
+    #[serde(default)]
+    pub usdc_quote: bool,
+}
+
+impl AssetGrid {
+    fn is_spot(&self) -> bool {
+        (10_000..100_000).contains(&self.asset)
+    }
+
+    /// `dollars` in this asset's ticks times lots. Saturating is exact enough:
+    /// what does not fit is above every price times size.
+    fn dollars(&self, dollars: u128) -> u128 {
+        10u128
+            .saturating_pow(self.px_decimals.saturating_add(self.sz_decimals))
+            .saturating_mul(dollars)
+    }
+
+    /// Native's $10 minimum, as far as recorded blocks 1256340000..=1256359999
+    /// decide it (`scripts/refusal_scan.py`).
+    fn min_value(&self) -> MinValue {
+        let spot = self.is_spot();
+        let quote = (spot && !self.usdc_quote).then_some(Undecided::SpotQuote);
+        MinValue {
+            limit: self.dollars(10),
+            undecided_buy: quote,
+            undecided_sell: quote.or(spot.then_some(Undecided::SpotSell)),
+        }
+    }
 }
 
 /// `hl-exec` as a replay engine.
@@ -80,6 +111,8 @@ pub struct HlExecEngine {
     /// A resync added orders without their cloids: a refused `cancelByCloid`
     /// may only mean "cloid unknown", so its text is not produced.
     cloids_lossy: bool,
+    /// Legs the minimum value rule left undecided, by [`Undecided::name`].
+    undecided: BTreeMap<&'static str, u64>,
 }
 
 enum Plan {
@@ -96,12 +129,15 @@ impl HlExecEngine {
     #[must_use]
     pub fn new(grids: &[AssetGrid]) -> Self {
         let assets: Vec<Asset> = grids.iter().map(|g| g.asset).collect();
-        Self {
+        let mut e = Self {
             inner: hl_exec::Engine::new(&assets, Capacity::default(), EngineConfig::default()),
             grids: grids.to_vec(),
             resync_errors: 0,
             cloids_lossy: false,
-        }
+            undecided: BTreeMap::new(),
+        };
+        e.set_rules();
+        e
     }
 
     /// Like [`Self::new`], but rejects grids `fmt_fixed` cannot print
@@ -113,6 +149,17 @@ impl HlExecEngine {
     pub fn try_new(grids: &[AssetGrid]) -> Result<Self, String> {
         validate_grids(grids)?;
         Ok(Self::new(grids))
+    }
+
+    /// Legs left Unsupported by the minimum value rule so far: name, count.
+    pub fn undecided_legs(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.undecided.iter().map(|(&k, &n)| (k, n))
+    }
+
+    fn set_rules(&mut self) {
+        for g in &self.grids {
+            self.inner.set_min_value(g.asset, Some(g.min_value()));
+        }
     }
 
     fn grid(&self, a: Asset) -> Option<&AssetGrid> {
@@ -242,12 +289,16 @@ impl HlExecEngine {
             "Ioc" => Tif::Ioc,
             _ => return None,
         };
-        let px = fixed(o.get("p")?.as_str()?, g.px_decimals)?;
-        let sz = fixed(o.get("s")?.as_str()?, g.sz_decimals)?;
+        let on_grid = |s: &str, dec| match fixed(s, dec) {
+            Err(BadNumber::Malformed) => None,
+            read => Some(read.ok()),
+        };
+        let px = on_grid(o.get("p")?.as_str()?, g.px_decimals)?;
+        let sz = on_grid(o.get("s")?.as_str()?, g.sz_decimals)?;
         let pre_reject = match (grid_fault(g, px, sz), ctx) {
             (Fault::None, _) => None,
-            (Fault::Refused(r), Ctx::Order) => Some(r),
-            (Fault::Refused(r @ RejectReason::ZeroSize), Ctx::BatchModify) => Some(r),
+            (Fault::Refused(r), Ctx::Order)
+            | (Fault::Refused(r @ RejectReason::ZeroSize), Ctx::BatchModify) => Some(r),
             // Never recorded.
             _ => return None,
         };
@@ -331,6 +382,18 @@ impl HlExecEngine {
             }
             (Ctx::Order, OrderStatus::Rejected(RejectReason::IocNoMatch)) => Some(json!({"error":
                 format!("Order could not immediately match against any resting orders. asset={asset}")})),
+            (Ctx::Order, OrderStatus::Rejected(RejectReason::MinValue)) => {
+                let min = if g.is_spot() { "10 USDC" } else { "$10" };
+                Some(
+                    json!({"error": format!("Order must have minimum value of {min}. asset={asset}")}),
+                )
+            }
+            // Never recorded on a spot pair.
+            (Ctx::BatchModify, OrderStatus::Rejected(RejectReason::MinValue)) => (!g.is_spot())
+                .then(|| {
+                    json!({"error":
+                    "Error placing new order during modify: Order must have minimum value of $10."})
+                }),
             (Ctx::Order, OrderStatus::Rejected(r)) => {
                 static_refusal(r, asset).map(|e| json!({"error": e}))
             }
@@ -580,12 +643,14 @@ impl HlExecEngine {
             EngineConfig::default(),
         )
         .map_err(|e| format!("seed load: {e:?}"))?;
-        let e = Self {
+        let mut e = Self {
             inner,
             grids: grids.to_vec(),
             resync_errors: 0,
             cloids_lossy: false,
+            undecided: BTreeMap::new(),
         };
+        e.set_rules();
         Ok((e, rep))
     }
 
@@ -787,6 +852,11 @@ impl HlExecEngine {
             Some(l) => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
         }
         .clone();
+        for s in &out.statuses {
+            if let OrderStatus::Undecided(u) = s {
+                *self.undecided.entry(u.name()).or_default() += 1;
+            }
+        }
         let mut results = Vec::with_capacity(actions.len());
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
@@ -1022,28 +1092,33 @@ pub fn validate_grids(grids: &[AssetGrid]) -> Result<(), String> {
 
 /// `"12.5"` at 2 decimals -> 1250. `None` if off the grid or malformed.
 fn parse_fixed(s: &str, dec: u32) -> Option<u64> {
-    fixed(s, dec).flatten()
+    fixed(s, dec).ok()
 }
 
-/// Like [`parse_fixed`], but a number with more decimals than `dec` is
-/// `Some(None)`: native has an answer for it, for text that is no number it
-/// was never seen.
-fn fixed(s: &str, dec: u32) -> Option<Option<u64>> {
-    let dec = usize::try_from(dec).ok()?;
+/// Why [`fixed`] gives no integer.
+enum BadNumber {
+    /// More decimals than the grid: native has an answer for it.
+    TooFine,
+    /// No plain decimal, or over `u64`: native was never seen to answer it.
+    Malformed,
+}
+
+/// [`parse_fixed`] with the reason for a failure.
+fn fixed(s: &str, dec: u32) -> Result<u64, BadNumber> {
+    let dec = usize::try_from(dec).map_err(|_| BadNumber::Malformed)?;
     let (w, f) = s.split_once('.').unwrap_or((s, ""));
     let f = f.trim_end_matches('0');
     if w.is_empty() && f.is_empty() || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
-        return None;
+        return Err(BadNumber::Malformed);
     }
     if f.len() > dec {
-        return Some(None);
+        return Err(BadNumber::TooFine);
     }
     let mut frac = f.to_owned();
     frac.extend(std::iter::repeat_n('0', dec - f.len()));
     format!("{}{frac}", if w.is_empty() { "0" } else { w })
         .parse()
-        .ok()
-        .map(Some)
+        .map_err(|_| BadNumber::Malformed)
 }
 
 /// Inverse of [`parse_fixed`], trailing zeros trimmed; `whole_dot0` prints a

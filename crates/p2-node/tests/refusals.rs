@@ -181,6 +181,133 @@ fn cases_with_no_recorded_answer_stay_unsupported() {
     );
     assert_eq!(r, statuses(&json!([{"error":"Order has zero size."}])));
     assert_eq!(d, []);
-    let c = json!({"type":"cancel","cancels":[{"a":0,"o":oid}]});
-    assert_eq!(run(&mut e, Some(A), &c).1.len(), 1);
+    let cancel = json!({"type":"cancel","cancels":[{"a":0,"o":oid}]});
+    assert_eq!(run(&mut e, Some(A), &cancel).1.len(), 1);
+}
+
+const PREFIX: &str = "Error placing new order during modify: ";
+
+/// `Order must have minimum value of $10.`, limit price times size.
+#[test]
+fn recorded_minimum_value_refusals_of_resting_orders() {
+    for (a, buy, px, sz, tif) in [
+        (0, true, "47786", "0.00005", "Alo"),
+        (1, false, "1485", "0.0053", "Gtc"),
+        (110_116, true, "4.31", "2", "Alo"),
+    ] {
+        let text = format!("Order must have minimum value of $10. asset={a}");
+        refused(a, buy, px, sz, tif, &text);
+    }
+    let text = "Order must have minimum value of 10 USDC. asset=10142";
+    refused(10_142, true, "38233", "0.0002", "Alo", text);
+}
+
+/// Exactly $10 rests; one lot less does not.
+#[test]
+fn the_minimum_value_is_ten_dollars_exactly() {
+    for (px, sz, rests) in [
+        ("50000", "0.0002", true),
+        ("50000", "0.00019", false),
+        ("49999", "0.0002", false),
+    ] {
+        let mut e = engine();
+        let d = run(&mut e, Some(A), &order(&[leg(0, true, px, sz, "Alo")])).1;
+        assert_eq!(d.len(), usize::from(rests), "{px} {sz}");
+    }
+}
+
+/// Unlike a tick refusal, this one spends an oid.
+#[test]
+fn a_minimum_value_refusal_takes_its_oid() {
+    let mut e = engine();
+    let good = leg(0, true, "47786", "0.001", "Gtc");
+    let o = order(&[good.clone(), leg(0, true, "47786", "0.00005", "Gtc"), good]);
+    let text = "Order must have minimum value of $10. asset=0";
+    let want = json!([{"resting":{"oid":0}}, {"error":text}, {"resting":{"oid":2}}]);
+    assert_eq!(run(&mut e, Some(A), &o).0, statuses(&want));
+}
+
+/// A post-only order that would cross is refused for that, whatever its value.
+#[test]
+fn crossing_comes_before_the_minimum_value() {
+    let mut e = engine();
+    run(
+        &mut e,
+        Some(A),
+        &order(&[
+            leg(0, false, "50000", "0.01", "Alo"),
+            leg(0, true, "49000", "0.01", "Alo"),
+        ]),
+    );
+    let (r, _) = run(
+        &mut e,
+        Some(A),
+        &order(&[leg(0, true, "50000", "0.0001", "Alo")]),
+    );
+    let text = "Post only order would have immediately matched, bbo was 49000@50000. asset=0";
+    assert_eq!(r, statuses(&json!([{ "error": text }])));
+}
+
+/// The old order is gone: native cancels it before it checks the new value.
+#[test]
+fn minimum_value_on_a_modify() {
+    for (a, good, px, sz) in [
+        (5, "57.57", "57.57", "0.01"),
+        (110_116, "4.31", "4.31", "2"),
+    ] {
+        let mut e = engine();
+        run(
+            &mut e,
+            Some(A),
+            &order(&[leg(a, false, good, "100", "Alo")]),
+        );
+        let (r, d) = run(&mut e, Some(A), &batch(0, &leg(a, false, px, sz, "Alo")));
+        let text = format!("{PREFIX}Order must have minimum value of $10.");
+        assert_eq!(r, statuses(&json!([{ "error": text }])));
+        assert_eq!(d.len(), 1, "the old order leaves");
+    }
+    // Never recorded: the single `modify`, and any modify on a spot pair.
+    let mut e = engine();
+    run(
+        &mut e,
+        Some(A),
+        &order(&[
+            leg(0, true, "47786", "0.001", "Alo"),
+            leg(10_142, true, "38233", "0.001", "Alo"),
+        ]),
+    );
+    let m = json!({"type":"modify","oid":0,"order":leg(0, true, "47786", "0.00005", "Alo")});
+    assert_eq!(run(&mut e, Some(A), &m).0, ActionResult::Unsupported);
+    let m = batch(1, &leg(10_142, true, "38233", "0.0002", "Alo"));
+    assert_eq!(run(&mut e, Some(A), &m).0, ActionResult::Unsupported);
+}
+
+/// Native was seen both ways on spot sells, and a pair not quoted in USDC
+/// needs a price of its quote.
+#[test]
+fn undecided_values_on_spot_stay_unsupported_under_their_own_name() {
+    for (a, buy, name) in [
+        (10_286, false, "minvalue-spot-sell"),
+        (10_308, true, "minvalue-spot-quote"),
+    ] {
+        let mut e = engine();
+        let (r, d) = run(
+            &mut e,
+            Some(A),
+            &order(&[leg(a, buy, "0.03001", "258.11", "Gtc")]),
+        );
+        assert_eq!((r, d.len()), (ActionResult::Unsupported, 0));
+        assert_eq!(e.undecided_legs().collect::<Vec<_>>(), [(name, 1)]);
+    }
+}
+
+/// Token 0 is USDC; the pair's second token is its quote.
+#[test]
+fn the_usdc_quote_comes_from_spot_meta() {
+    let spot = r#"{"universe":[{"name":"X","index":1,"tokens":[1,0]},{"name":"Y","index":2,"tokens":[1,2]}],
+        "tokens":[{"index":0,"szDecimals":8},{"index":1,"szDecimals":2},{"index":2,"szDecimals":2}]}"#;
+    let perps = r#"{"universe":[{"name":"BTC","szDecimals":5}]}"#;
+    let grids = p2_node::grids::build(perps, spot, "[null]", &[]).unwrap();
+    let flags: Vec<_> = grids.iter().map(|g| (g.asset, g.usdc_quote)).collect();
+    assert_eq!(flags, [(0, false), (10_001, true), (10_002, false)]);
 }

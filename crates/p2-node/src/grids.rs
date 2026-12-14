@@ -88,6 +88,7 @@ pub fn build(
             coin: p.name.clone(),
             px_decimals: px_decimals(&p.name, 6, p.sz_decimals)?,
             sz_decimals: p.sz_decimals,
+            usdc_quote: false,
         });
     }
     let spot: SpotMeta = serde_json::from_str(spot_meta).map_err(|e| format!("spotMeta: {e}"))?;
@@ -109,6 +110,8 @@ pub fn build(
             coin: pair.name.clone(),
             px_decimals: px_decimals(&pair.name, 8, token.sz_decimals)?,
             sz_decimals: token.sz_decimals,
+            // Token 0 is USDC.
+            usdc_quote: pair.tokens.get(1) == Some(&0),
         });
     }
     let dexs: Vec<Option<Dex>> =
@@ -152,6 +155,7 @@ pub fn build(
                 px_decimals: px_decimals(&coin, 6, p.sz_decimals)?,
                 coin,
                 sz_decimals: p.sz_decimals,
+                usdc_quote: false,
             });
         }
     }
