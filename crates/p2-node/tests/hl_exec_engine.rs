@@ -107,9 +107,9 @@ fn unmodelled_actions_are_unsupported_never_guessed() {
     let mut ro = order(true, "100", "0.01", "Gtc");
     ro["orders"][0]["r"] = json!(true);
     assert_eq!(run(&mut e, A, &ro).0, ActionResult::Unsupported);
-    // a price off the grid is not guessed into a rejection string.
+    // a price with text that is no number has no recorded answer.
     assert_eq!(
-        run(&mut e, A, &order(true, "100.05", "0.01", "Gtc")).0,
+        run(&mut e, A, &order(true, "1e2", "0.01", "Gtc")).0,
         ActionResult::Unsupported
     );
 }

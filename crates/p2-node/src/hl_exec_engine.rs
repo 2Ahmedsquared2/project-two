@@ -157,14 +157,14 @@ impl HlExecEngine {
                 };
                 let mut out = Vec::with_capacity(legs.len());
                 for o in legs {
-                    match self.leg(o, priority) {
+                    match self.leg(o, priority, Ctx::Order) {
                         Some(l) => out.push(l),
                         None => return Plan::Unsupported,
                     }
                 }
                 Plan::Order(user, out)
             }
-            "modify" => match self.modify_leg(v) {
+            "modify" => match self.modify_leg(v, Ctx::Modify) {
                 Some(m) => Plan::Modify(user, vec![m], false),
                 None => Plan::Unsupported,
             },
@@ -174,7 +174,7 @@ impl HlExecEngine {
                 };
                 let mut out = Vec::with_capacity(ms.len());
                 for m in ms {
-                    match self.modify_leg(m) {
+                    match self.modify_leg(m, Ctx::BatchModify) {
                         Some(l) => out.push(l),
                         None => return Plan::Unsupported,
                     }
@@ -240,7 +240,7 @@ impl HlExecEngine {
 
     /// `{"oid": <number or cloid string>, "order": <leg>}`; a modify carries
     /// no grouping, so no priority fee.
-    fn modify_leg(&self, m: &Value) -> Option<ModifyReq> {
+    fn modify_leg(&self, m: &Value, ctx: Ctx) -> Option<ModifyReq> {
         let target = match m.get("oid")? {
             Value::Number(n) => OrderRef::Oid(Oid(n.as_u64()?)),
             Value::String(c) => OrderRef::Cloid(parse_cloid(c)?),
@@ -248,11 +248,13 @@ impl HlExecEngine {
         };
         Some(ModifyReq {
             target,
-            order: self.leg(m.get("order")?, 0)?,
+            order: self.leg(m.get("order")?, 0, ctx)?,
         })
     }
 
-    fn leg(&self, o: &Value, priority: u64) -> Option<OrderReq> {
+    /// `None` where native's answer is not modelled or not recorded: the
+    /// whole action is then Unsupported.
+    fn leg(&self, o: &Value, priority: u64, ctx: Ctx) -> Option<OrderReq> {
         let asset = u32::try_from(o.get("a")?.as_u64()?).ok()?;
         let g = self.grid(asset)?;
         if o.get("r")?.as_bool()? {
@@ -264,11 +266,16 @@ impl HlExecEngine {
             "Ioc" => Tif::Ioc,
             _ => return None,
         };
-        let px = parse_fixed(o.get("p")?.as_str()?, g.px_decimals)?;
-        let sz = parse_fixed(o.get("s")?.as_str()?, g.sz_decimals)?;
-        if px == 0 || sz == 0 {
-            return None;
-        }
+        let px = fixed(o.get("p")?.as_str()?, g.px_decimals)?;
+        let sz = fixed(o.get("s")?.as_str()?, g.sz_decimals)?;
+        let pre_reject = match (grid_fault(g, px, sz), ctx) {
+            (Fault::None, _) => None,
+            (Fault::Refused(r), Ctx::Order) => Some(r),
+            (Fault::Refused(r @ RejectReason::ZeroSize), Ctx::BatchModify) => Some(r),
+            // Never recorded.
+            _ => return None,
+        };
+        let (px, sz) = (px.unwrap_or(0), sz.unwrap_or(0));
         let cloid = match o.get("c") {
             None | Some(Value::Null) => None,
             Some(c) => Some(parse_cloid(c.as_str()?)?),
@@ -286,7 +293,7 @@ impl HlExecEngine {
             tif,
             cloid,
             priority,
-            pre_reject: None,
+            pre_reject,
             oid_hint: None,
         })
     }
@@ -348,9 +355,15 @@ impl HlExecEngine {
             }
             (Ctx::Order, OrderStatus::Rejected(RejectReason::IocNoMatch)) => Some(json!({"error":
                 format!("Order could not immediately match against any resting orders. asset={asset}")})),
+            (Ctx::Order, OrderStatus::Rejected(r)) => {
+                static_refusal(r, asset).map(|e| json!({"error": e}))
+            }
             (Ctx::Cancel, OrderStatus::Rejected(RejectReason::UnknownOrder)) => {
                 Some(json!({"error":
                 format!("Order was never placed, already canceled, or filled. asset={asset}")}))
+            }
+            (Ctx::BatchModify, OrderStatus::Rejected(RejectReason::ZeroSize)) => {
+                Some(json!({"error": ZERO_SIZE}))
             }
             (Ctx::BatchModify, OrderStatus::Rejected(r)) => {
                 modify_refusal(g, r).map(|e| json!({"error": e}))
@@ -920,7 +933,63 @@ impl HlExecEngine {
 enum Ctx {
     Order,
     Cancel,
+    Modify,
     BatchModify,
+}
+
+/// What the price and size grid say about a leg.
+enum Fault {
+    None,
+    /// Native refuses it for this reason.
+    Refused(RejectReason),
+    /// A combination of faults native was never seen to answer.
+    Unrecorded,
+}
+
+/// Native's checks of price and size, in its order (recorded blocks
+/// 1256340000..=1256359999; `scripts/refusal_scan.py`, section `grid`). `None`
+/// as a price or size: more decimals than the grid has.
+fn grid_fault(g: &AssetGrid, px: Option<u64>, sz: Option<u64>) -> Fault {
+    let Some(px) = px.filter(|&p| p > 0) else {
+        return Fault::Refused(RejectReason::InvalidPrice);
+    };
+    let Some(sz) = sz else {
+        return Fault::Refused(RejectReason::LotSize);
+    };
+    match (on_tick(px, g.px_decimals), sz) {
+        (true, 0) => Fault::Refused(RejectReason::ZeroSize),
+        (true, _) => Fault::None,
+        (false, 0) => Fault::Unrecorded,
+        (false, _) => Fault::Refused(RejectReason::TickSize),
+    }
+}
+
+/// At most 5 significant figures, or a whole number.
+fn on_tick(px: u64, px_decimals: u32) -> bool {
+    let whole = 10u64.checked_pow(px_decimals);
+    if whole.is_some_and(|w| px.is_multiple_of(w)) {
+        return true;
+    }
+    let mut figures = px;
+    while figures >= 100_000 && figures.is_multiple_of(10) {
+        figures /= 10;
+    }
+    figures < 100_000
+}
+
+const ZERO_SIZE: &str = "Order has zero size.";
+
+/// Native's text for an `order` leg refused by the checks of the leg itself.
+fn static_refusal(r: RejectReason, asset: Asset) -> Option<String> {
+    match r {
+        RejectReason::InvalidPrice => Some("Order has invalid price.".into()),
+        RejectReason::LotSize => Some("Order has invalid size.".into()),
+        RejectReason::TickSize => Some(format!(
+            "Price must be divisible by tick size. asset={asset}"
+        )),
+        RejectReason::ZeroSize => Some(ZERO_SIZE.into()),
+        _ => None,
+    }
 }
 
 /// `grouping`: `"na"` is no priority fee, `{"p": N}` is fee rate `N` (38,009
@@ -978,20 +1047,28 @@ pub fn validate_grids(grids: &[AssetGrid]) -> Result<(), String> {
 
 /// `"12.5"` at 2 decimals -> 1250. `None` if off the grid or malformed.
 fn parse_fixed(s: &str, dec: u32) -> Option<u64> {
+    fixed(s, dec).flatten()
+}
+
+/// Like [`parse_fixed`], but a number with more decimals than `dec` is
+/// `Some(None)`: native has an answer for it, for text that is no number it
+/// was never seen.
+fn fixed(s: &str, dec: u32) -> Option<Option<u64>> {
     let dec = usize::try_from(dec).ok()?;
     let (w, f) = s.split_once('.').unwrap_or((s, ""));
     let f = f.trim_end_matches('0');
-    if w.is_empty() && f.is_empty()
-        || f.len() > dec
-        || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit())
-    {
+    if w.is_empty() && f.is_empty() || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
+    }
+    if f.len() > dec {
+        return Some(None);
     }
     let mut frac = f.to_owned();
     frac.extend(std::iter::repeat_n('0', dec - f.len()));
     format!("{}{frac}", if w.is_empty() { "0" } else { w })
         .parse()
         .ok()
+        .map(Some)
 }
 
 /// Inverse of [`parse_fixed`], trailing zeros trimmed; `whole_dot0` prints a
