@@ -2,7 +2,7 @@
 //! the first divergence.
 //!
 //! ```text
-//! book-check <dataset.jsonl> [--candidate ref]
+//! book-check <dataset.jsonl> [--candidate ref|hl-exec]
 //! book-check <dataset.jsonl> --replay [--no-stp] [--no-compare]
 //! ```
 //!
@@ -19,13 +19,14 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use book_check::exec::ExecCandidate;
 use book_check::replay::ReplayConfig;
 use book_check::{check, check_replay, CheckError};
 use hl_book_ref::Book;
 use hl_dataset::Reader;
 
 const USAGE: &str =
-    "usage: book-check <dataset.jsonl> [--candidate ref] | <dataset.jsonl> --replay [--no-stp] [--no-compare]";
+    "usage: book-check <dataset.jsonl> [--candidate ref|hl-exec] | <dataset.jsonl> --replay [--no-stp] [--no-compare]";
 
 struct Args {
     dataset: PathBuf,
@@ -64,9 +65,14 @@ fn parse_args() -> Result<Args, String> {
     if !replay && (!stp || !compare) {
         return Err(format!("--no-stp and --no-compare need --replay\n{USAGE}"));
     }
-    if candidate != "ref" {
+    if candidate != "ref" && candidate != "hl-exec" {
         return Err(format!(
-            "unknown candidate {candidate:?}; known: ref\n{USAGE}"
+            "unknown candidate {candidate:?}; known: ref, hl-exec\n{USAGE}"
+        ));
+    }
+    if replay && candidate != "ref" {
+        return Err(format!(
+            "--candidate {candidate} is not supported with --replay (the raw-action replay drives the reference book only)\n{USAGE}"
         ));
     }
     Ok(Args {
@@ -83,8 +89,9 @@ fn run(args: &Args) -> Result<book_check::Report, CheckError> {
     let reader = Reader::new(BufReader::new(file))?;
     match args.candidate.as_str() {
         "ref" => check(reader, |_| Book::new()),
+        "hl-exec" => check(reader, ExecCandidate::new),
         other => Err(CheckError::Read(hl_dataset::ReadError::Io(
-            std::io::Error::other(format!("unknown candidate {other:?}; known: ref")),
+            std::io::Error::other(format!("unknown candidate {other:?}; known: ref, hl-exec")),
         ))),
     }
 }
