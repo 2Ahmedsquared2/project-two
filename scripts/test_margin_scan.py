@@ -203,5 +203,29 @@ class RuleTest(unittest.TestCase):
         self.assertEqual((t.right_refuse, t.right_accept, t.wrong_accept, t.wrong_refuse, t.masked), (1, 2, 1, 1, 1))
 
 
+class DetailTest(unittest.TestCase):
+    def test_oid_gaps_per_block(self):
+        b = block(
+            [
+                ({"type": "order", "orders": [order(), order(), order(), order()], "grouping": "na"},
+                 ok_orders([{"resting": {"oid": 5}}, {"error": "x"}, {"filled": {"oid": 7, "totalSz": "1"}}, {"resting": {"oid": 8}}]), None),
+            ]
+        )
+        g = ms.oid_gaps(b)
+        self.assertEqual(g, {"oids": 3, "span": 4, "missing": 1, "refused_order_legs": 1})
+
+    def test_detail_tags_and_numbers(self):
+        b = block(
+            [
+                ({"type": "order", "orders": [order(r=True), order()], "grouping": "na"},
+                 ok_orders([{"error": "Order price cannot be more than 80% away from the reference price"}, {"error": "Too many open orders asset=3"}]), None),
+            ]
+        )
+        d = ms.Detail()
+        d.add_block(b)
+        self.assertEqual(d.numbers["Order price cannot be more than <n>% away from the reference price"]["80"], 1)
+        self.assertEqual(d.tags[("Too many open orders asset=<asset>", ("order", "-", "Gtc"))], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

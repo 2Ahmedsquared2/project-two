@@ -299,14 +299,71 @@ def print_rules(name, t, unknown, out=sys.stdout):
             print(f"    {cat}\t{tag}\tn={n}", file=out)
 
 
+def oid_gaps(b):
+    """Do refused order legs use an order id? Order ids handed out in a block
+    form a run; holes in the run, compared with the refused legs, show it."""
+    oids = set()
+    refused = 0
+    bundles = b["abci_block"]["signed_action_bundles"]
+    for (_, bd), (_, rs) in zip(bundles, b["resps"]["Full"]):
+        for sa, r in zip(bd["signed_actions"], rs):
+            if r["res"]["status"] != "ok" or sa["action"].get("type") not in ("order", "batchModify"):
+                continue
+            data = r["res"]["response"].get("data") or {}
+            for s in data.get("statuses", []):
+                if isinstance(s, dict) and "error" in s:
+                    refused += 1
+                elif isinstance(s, dict):
+                    for k in ("resting", "filled"):
+                        if k in s and "oid" in s[k]:
+                            oids.add(s[k]["oid"])
+    span = (max(oids) - min(oids) + 1) if oids else 0
+    return {"oids": len(oids), "span": span, "missing": span - len(oids), "refused_order_legs": refused}
+
+
+class Detail:
+    """Refusal texts by order kind, reduce-only flag and tif, and the numbers inside them."""
+
+    def __init__(self):
+        self.tags = collections.Counter()
+        self.numbers = collections.defaultdict(collections.Counter)
+
+    def add_block(self, b):
+        for leg in legs(b):
+            if leg.err is None or leg.order is None:
+                continue
+            f = fold(leg.err)
+            self.tags[(f, tag_of(leg))] += 1
+            if "<n>%" in f or "Max is" in f or "Required" in f:
+                self.numbers[f][re.search(r"\d+(\.\d+)?", leg.err).group(0)] += 1
+
+
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("census", "rules") or (argv[1] == "rules" and "--meta" not in argv):
+    if len(argv) < 3 or argv[1] not in ("census", "rules", "detail", "oids") or (argv[1] == "rules" and "--meta" not in argv):
         print(__doc__)
         return 2
     cmd = argv[1]
     limit = None
     if "--limit" in argv:
         limit = int(argv[argv.index("--limit") + 1])
+    if cmd == "oids":
+        tot = collections.Counter()
+        zero = 0
+        for b in blocks(argv[2], limit):
+            g = oid_gaps(b)
+            tot.update(g)
+            zero += g["missing"] == 0
+        print(dict(tot), "blocks_with_no_hole", zero)
+        return 0
+    if cmd == "detail":
+        d = Detail()
+        for b in blocks(argv[2], limit):
+            d.add_block(b)
+        for (f, tag), n in d.tags.most_common():
+            print(f"n={n}\t{tag}\t{f}")
+        for f, c in d.numbers.items():
+            print("numbers", f, dict(c.most_common(12)))
+        return 0
     if cmd == "census":
         print_census(census(blocks(argv[2], limit)))
         return 0
