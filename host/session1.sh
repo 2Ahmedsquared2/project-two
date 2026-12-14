@@ -8,8 +8,8 @@
 #        add --only N to run one step again (1..7) after a stop or a crash
 #        add --detach to the real run: it goes on as the systemd unit session1 when the connection drops
 #
-# This script runs no AWS command. Starting and stopping the machine, the
-# security group ports and the copy to the bucket are printed as MANUAL steps
+# This script runs no AWS command. Starting and stopping the machine, reading
+# the security group rule and the copy to the bucket are printed as MANUAL steps
 # for the `aws` agent. Names are placeholders: <INSTANCE>, <BUCKET>, <PROFILE>.
 #
 # Writes only under $SESSION1_DIR (default $HOME/session1). A stop condition
@@ -514,6 +514,7 @@ preflight() {
   PF_FAILED=0
   pf_files
   pf_cargo
+  pf_python
   pf_disk
   pf_clock
   pf_binary
@@ -543,6 +544,16 @@ pf_files() {
 pf_cargo() {
   if have_cargo; then pf_ok "cargo is on PATH"; else pf_fail "cargo is not on PATH and not in $HOME/.cargo/bin"; fi
   if have_units; then pf_ok "systemd-run is there"; else pf_fail "systemd-run is missing: native runs in its own unit"; fi
+}
+
+pf_python() { # session1_input.py needs 3.9 (re.Pattern[bytes], dict[int, bytes])
+  local v
+  v="$(python3 -I -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2> /dev/null || true)"
+  if awk -v v="$v" 'BEGIN { n = split(v, a, "."); exit !(n == 2 && (a[1] + 0 > 3 || (a[1] + 0 == 3 && a[2] + 0 >= 9))) }'; then
+    pf_ok "python3 $v"
+  else
+    pf_fail "python3 is '${v:-missing}', host/session1_input.py needs 3.9 or later"
+  fi
 }
 
 pf_disk() {
@@ -640,9 +651,9 @@ pf_states() { # the newest state may be cut off by the last stop, so the one bef
 
 step1() {
   step_begin 1 "Start, disk and memory, host record" "$B1"
-  check "preflight (also alone: --preflight): node files and their home, cargo, ${START_FREE_GB} GB free, clock within ${MAX_CLOCK_OFF_S} s, hl-node --version and flags, an old timing line, an old state; a failure exits 2 before anything starts" step1_preflight
+  check "preflight (also alone: --preflight): node files and their home, cargo, python3, ${START_FREE_GB} GB free, clock within ${MAX_CLOCK_OFF_S} s, hl-node --version and flags, an old timing line, an old state; a failure exits 2 before anything starts" step1_preflight
   manual "start the machine <INSTANCE> with profile <PROFILE> in <REGION>; re-read the list price first (the plan quotes it from 2026-11-19)"
-  manual "open inbound 4001 and 4002 in the security group <SG> for the session only; nothing else, 3001 never"
+  manual "read the inbound rule for 4001 and 4002 in the security group <SG> and write it down; change nothing. If it does not let them in, or if 3001 is open, report it before going on"
   note "the auto-stop timer was set before this step: power-off ${AUTO_STOP_MIN} min after boot. It is read again at every stop check"
   manual "before this script: Ahmed's sign-in works and the Mac has 10 GB free for the results"
   if ((DRY == 0)); then
@@ -1009,22 +1020,25 @@ step6() {
   put steps.log "step 6 end"
 }
 
-tool() { # tool NAME SECONDS CMD... : with a time limit and a memory cap; the exit goes to step6.log, never further
+TOOL_RC=0
+tool() { # tool NAME SECONDS CMD... : with a time limit and a memory cap; the exit goes to step6.log and TOOL_RC, and stops nothing
   local name="$1" secs="$2" mem rc=0
   shift 2
+  TOOL_RC=1 # not run is not a success
   if ((DRY == 1)); then plan "timeout -k $KILL_S $secs $*"; return 0; fi
   mem=$(($(avail_mb) - MIN_AVAIL_MB))
   if ((mem > TOOL_MEM_MB)); then mem="$TOOL_MEM_MB"; fi
   if ((mem < 1000)); then put step6.log "$name: not run, only $mem MB of memory to spare"; return 0; fi
   sudo -n systemd-run --scope --quiet --collect "--uid=$(id -u)" "--gid=$(id -g)" -p "MemoryMax=${mem}M" -p MemorySwapMax=0 -- \
     env "HOME=$HOME" timeout -k "$KILL_S" "$secs" "$@" > "$SESSION_DIR/tool-$name.log" 2>&1 || rc=$?
+  TOOL_RC="$rc"
   put step6.log "$name: exit $rc (124 = time limit, 137 = killed), output in tool-$name.log"
 }
 
 build_input() {
   local in="$SESSION_DIR/input" h0 h1 d
   mkdir -p "$in"
-  for d in blocks diffs statuses times; do : > "$in/$d.jsonl"; done # nothing from an earlier run counts
+  for d in blocks diffs statuses times node; do : > "$in/$d.jsonl"; done # nothing from an earlier run counts
   if [ ! -s "$SESSION_DIR/l4/PAIR" ]; then put step6.log "no snapshot pair: no window to cut or replay (snapshots.txt)"; return 0; fi
   read -r h0 h1 < "$SESSION_DIR/l4/PAIR"
   if ((h1 - h0 > REPLAY_MAX_BLOCKS)); then put step6.log "window refused: $((h1 - h0)) blocks, over $REPLAY_MAX_BLOCKS"; return 0; fi
@@ -1054,6 +1068,15 @@ run_step6_tools() {
   fi
 }
 
+convert_good() { # did this run's convert write a whole dataset that is worth a book-check
+  local k log="$SESSION_DIR/tool-convert.log"
+  if ((TOOL_RC != 0)); then return 1; fi
+  for k in gap_blocks orig_sz_mismatches checks_out_of_range; do
+    if ! grep -Eq "\"$k\": 0,?\$" "$log"; then return 1; fi
+  done
+  put step6.log "convert: $(sed -n 's/.*"unknown_coin_diffs": \([0-9]*\).*/\1/p' "$log") diffs left out, on coins not in meta.json (builder dexes)"
+}
+
 step6_calls() { # step6_calls H0 H1 DEX_METAS BOOKS
   local s="$SESSION_DIR" in="$SESSION_DIR/input" seed="$SESSION_DIR/l4/start-$1.json" last="$SESSION_DIR/l4/second-$2.json"
   local g=(grids --meta "$s/info-meta.json" --spot-meta "$s/info-spotMeta.json" --perp-dexs "$s/info-perpDexs.json")
@@ -1063,9 +1086,15 @@ step6_calls() { # step6_calls H0 H1 DEX_METAS BOOKS
   tool replay "$T_REPLAY" "$BIN/p2-node" replay --blocks "$in/blocks.jsonl" --diffs "$in/diffs.jsonl" --snapshot-height "$1" \
     --engine hl-exec --grids "$s/grids.json" --seed-snapshot "$seed" --end-snapshot "$last" \
     --passes 5 --prewarm-passes 1 --window-blocks "$REPLAY_WARM_BLOCKS" --paced sleep --native-times "$in/times.jsonl" --out "$s/replay-out"
+  # No --strict: it fails on the first diff of a builder dex coin, also with --coin. A missing height is an
+  # error without it; convert_good reads its two other findings. A failed convert writes no --out file.
   tool convert "$T_CONVERT" "$BIN/hl-node-convert" --meta "$s/meta.json" --diffs "$in/diffs.jsonl" --statuses "$in/statuses.jsonl" \
-    --seed "$seed" --check "$last" --strict --out "$s/node.jsonl"
-  tool book-check "$T_BOOKS" "$BIN/book-check" "$s/node.jsonl" --candidate hl-exec --expect-books "$4"
+    --seed "$seed" --check "$last" --out "$in/node.jsonl"
+  if ((DRY == 1)) || convert_good; then
+    tool book-check "$T_BOOKS" "$BIN/book-check" "$in/node.jsonl" --candidate hl-exec --expect-books "$4"
+  else
+    put step6.log "book-check: not run, convert failed or its stats are not clean (tool-convert.log)"
+  fi
   tool census "$T_CENSUS" "$BIN/hl-block" census --json "$in/blocks.jsonl"
 }
 
@@ -1079,10 +1108,10 @@ step7() {
   cmd_soft sudo "$here/tune.sh" --undo
   check "record the final hash and version (from the stored path; start hash compared)" final_hash
   check "pack: data written since synced.marker, states and snapshots into session1-<utc>.tar.zst (gzip if no zstd); the small records into records.tgz; each read back (zstd -t, file count), SHA256SUMS" pack_session
-  note "left out: catch-up output, input/, replay-out/ and node.jsonl (they can be rebuilt). Without synced.marker only records.tgz is made"
+  note "left out: catch-up output, input/ and replay-out/ (they can be rebuilt). Without synced.marker only records.tgz is made"
   upload_lines
   manual "copy records.tgz, and nothing else, from the bucket to the Mac"
-  manual "close inbound 4001 and 4002 in <SG>; stop the machine <INSTANCE>; confirm it is stopped"
+  manual "leave the security group <SG> as it is; stop the machine <INSTANCE>; confirm it is stopped"
   manual "write hours run (this session's elapsed time is in steps.log) and the bill estimate in the spend record and the ledger"
   put steps.log "step 7 end $(date -u +%FT%TZ); session over"
   say ""

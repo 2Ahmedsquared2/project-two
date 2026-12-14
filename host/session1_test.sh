@@ -145,6 +145,11 @@ out="$(T_OFFSET=0.6 fn "$work/pf" preflight)"; pf_refuses "clock 0.6 s off" "0.6
 out="$(T_OFFSET=0.5 fn "$work/pf" preflight)"; expect "preflight: 0.5 s off is accepted" 0 $? PASSED "$out"
 out="$(T_OFFSET=unknown fn "$work/pf" preflight)"; pf_refuses "clock offset unreadable" "clock" "$out" $?
 out="$(fn "$work/pf" 'have_cargo() { false; }; preflight')"; pf_refuses "no cargo" "cargo" "$out" $?
+stub python3 'if [ -z "$T_PY" ]; then exit 127; fi; echo "$T_PY"'
+out="$(fn "$work/pf" preflight)"; pf_refuses "no python3" "python3" "$out" $?
+for v in 2.7 3.8 garbage; do out="$(T_PY=$v fn "$work/pf" preflight)"; pf_refuses "python3 is $v" "python3.*3.9" "$out" $?; done
+for v in 3.9 3.10 4.0; do out="$(T_PY=$v fn "$work/pf" preflight)"; expect "preflight: python3 $v is enough" 0 $? "ok: python3 $v" "$out"; done
+rm "$stubs/python3"
 node_home pf2
 rm "$work/pf2/visor.json"
 out="$(T_FREE=10 fn "$work/pf2" preflight)"; rc=$?
@@ -593,6 +598,9 @@ lines 10 30; echo '{"abci_block":{"ti' >> "$w/b"; out="$(cut_it 14 20)"; expect 
 # ---- item 11: step 6 calls the final tools, inside its budget, and stops nothing ----
 g="$work/six"
 tool() { printf '#!/bin/sh\necho "%s $*" >> "$HOME/calls"\n%s\n' "$1" "$2" > "$g/bin/$1"; chmod +x "$g/bin/$1"; }
+converts() { # converts MISMATCHES OUT_OF_RANGE GAPS : a good run, with the stats hl-node-convert prints
+  printf 'for a; do o="$a"; done; echo data > "$o"; printf "{\\n  \\"gap_blocks\\": %s,\\n  \\"orig_sz_mismatches\\": %s,\\n  \\"unknown_coin_diffs\\": 41,\\n  \\"checks_out_of_range\\": %s,\\n  \\"examples\\": []\\n}\\n"' "$3" "$1" "$2"
+}
 six() { # six CODE
   rm -rf "$g"; node_home six; mkdir -p "$g/session1/abci" "$g/session1/l4" "$g/hl/data/replica_cmds/s/d" "$g/hl/data/node_raw_book_diffs/hourly/d" "$g/hl/data/node_order_statuses/hourly/d"
   touch -t 202612010100 "$g/session1/synced.marker" "$g/session1/capture-A.start"
@@ -604,7 +612,8 @@ six() { # six CODE
   echo '{"universe":[{"name":"X"}],"tokens":[]}' > "$g/session1/info-spotMeta.json"
   echo '[null,{"name":"dexa"},{"name":"dexb"}]' > "$g/session1/info-perpDexs.json"
   echo '{"universe":[]}' > "$g/session1/info-meta-dexa.json"; cp "$g/session1/info-meta-dexa.json" "$g/session1/info-meta-dexb.json"
-  for n in p2-node hl-node-convert book-check hl-block; do tool "$n" "exit 0"; done
+  for n in p2-node book-check hl-block; do tool "$n" "exit 0"; done
+  tool hl-node-convert "$(converts 0 0 0)"
   fn "$g" "$polls"'stop_native() { :; }; '"$1 step6; echo WENT-ON"
 }
 stub timeout 'echo "timeout $*" >> "$HOME/calls"; while [ "$1" = -k ]; do shift 2; done; shift; exec "$@"'
@@ -615,12 +624,31 @@ expect "step 6 ends" 0 "$rc" "WENT-ON" "$out"
 expect "grids from the info answers" 0 0 "^p2-node grids --meta $S/info-meta.json --spot-meta $S/info-spotMeta.json --perp-dexs $S/info-perpDexs.json --dex-meta dexa=$S/info-meta-dexa.json,dexb=$S/info-meta-dexb.json --out $S/grids.json\$" "$call"
 expect "the replay is seeded, checked, paced and next to native" 0 0 "^p2-node replay .*--snapshot-height 14 --engine hl-exec --grids $S/grids.json --seed-snapshot $S/l4/start-14.json --end-snapshot $S/l4/second-20.json .*--paced sleep --native-times $S/input/times.jsonl" "$call"
 expect "convert has seed and check" 0 0 "^hl-node-convert --meta $S/meta.json .*--seed $S/l4/start-14.json --check $S/l4/second-20.json" "$call"
-expect "book-check: 3 coins times 1 check snapshot" 0 0 "^book-check $S/node.jsonl --candidate hl-exec --expect-books 3\$" "$call"
+expect "book-check: 3 coins times 1 check snapshot" 0 0 "^book-check $S/input/node.jsonl --candidate hl-exec --expect-books 3\$" "$call"
 [ "$(grep -c '^timeout -k' <<<"$call")" -ge 7 ] && ok "every tool has a timeout" || bad "every tool has a timeout"
 refute "and a memory cap" "nocap" "$(grep '^systemd-run' <<<"$call" | grep -v 'MemoryMax=4904M.*MemorySwapMax=0' | sed 's/^/nocap /')"
 [ "$(grep -c '^systemd-run.*--scope' <<<"$call")" -ge 7 ] && ok "each in its own scope" || bad "each in its own scope"
 sum="$(sed -n 's/^timeout -k \([0-9]*\) \([0-9]*\) .*/\1 \2/p' <<<"$call" | awk '{t += $1 + $2} END {print t + 300}')"
 [ "$sum" -gt 1000 ] && [ "$sum" -le 1800 ] && ok "all limits and the stop of native fit 30 min ($sum s)" || bad "all limits fit 30 min ($sum s)"
+# Diffs of builder dex coins are always there, and --strict fails on the first one, with or without --coin.
+refute "convert runs without --strict: builder dex coins would always fail it" "^hl-node-convert.* --strict" "$call"
+refute "and gaps stay an error" "^hl-node-convert.* --allow-gaps" "$call"
+expect "the coins it left out are counted in the records" 0 0 "convert.*41 diffs.*not in meta.json" "$(cat "$S/step6.log")"
+no_check() { # no_check NAME CONVERT-BODY : no book-check after this convert, though an older node.jsonl is there
+  B="$2" six 'mkdir -p "$SESSION_DIR/input"; echo old > "$SESSION_DIR/input/node.jsonl"; echo old > "$SESSION_DIR/node.jsonl"; printf "#!/bin/sh\n%s\n" "$B" > "$BIN/hl-node-convert";' > "$work/o"
+  expect "$1: step 6 goes on" 0 $? "WENT-ON" "$(cat "$work/o")"
+  refute "$1: no book-check" "^book-check" "$(cat "$g/calls")"
+  expect "$1: the reason is recorded" 0 0 "book-check: not run" "$(cat "$S/step6.log")"
+  grep -q "^hl-block census" "$g/calls" && ok "$1: the census still runs" || bad "$1: the census still runs"
+  [ ! -s "$S/input/node.jsonl" ] || [ "$(cat "$S/input/node.jsonl")" != old ] && ok "$1: no older output is left" || bad "$1: no older output is left"
+}
+no_check "convert exits 1" "exit 1"
+no_check "convert exits 2" "exit 2"
+no_check "convert is killed half way" 'for a; do o="$a"; done; echo half > "$o"; exit 137'
+no_check "a size differs from the tracked one" "$(converts 1 0 0)"
+no_check "the check snapshot is outside the window" "$(converts 0 1 0)"
+no_check "a gap was filled" "$(converts 0 0 1)"
+no_check "convert prints no stats" "exit 0"
 out="$(six 'timeout_broken=1; tool_fails() { for n in p2-node hl-node-convert book-check hl-block; do printf "#!/bin/sh\nexit 137\n" > "$BIN/$n"; done; }; tool_fails;')"
 expect "killed tools stop nothing" 0 $? "WENT-ON" "$out"
 expect "they are recorded" 0 0 "replay: exit 137" "$(cat "$S/step6.log")"
@@ -658,6 +686,9 @@ out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry
 expect "the commit is logged" 0 $? "rev-parse HEAD" "$out"
 expect "the upload line" 0 0 "aws s3 cp .*records.tgz s3://<BUCKET>/session1-" "$out"
 expect "the read-back line" 0 0 "aws s3 cp s3://<BUCKET>/session1-.* - .*| sha256sum" "$out"
+refute "no step opens or closes a port" "\(open\|close\) inbound" "$out"
+[ "$(grep -c 'MANUAL.*4001 and 4002.*<SG>.*change nothing' <<<"$out")" = 1 ] && ok "the rule is read and not changed" || bad "the rule is read and not changed"
+[ "$(grep -c 'MANUAL.*leave.*<SG>.*as it is' <<<"$out")" = 1 ] && ok "and left as it is at the end" || bad "and left as it is at the end"
 refute "no gap text is left" "SESSION1_GRIDS\|MISSING STEP\|DEPENDS ON" "$(cat "$script")"
 
 exit "$fail"
