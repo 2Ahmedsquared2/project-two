@@ -1109,4 +1109,69 @@ fn "$b4" 'final_hash' > /dev/null
 [ ! -e "$b4/session1/hl-node.end.bin" ] && ok "a native that stayed has no second copy" || bad "a native that stayed has no second copy"
 expect "and its note says that it is the same" 0 0 "same" "$(cat "$b4/session1/binary-note.txt" 2> /dev/null)"
 
+# Round 3, S1: the second snapshot at the chain's own speed, 0.07 s a block, with a request that takes its time.
+# FIRST and SECOND: one word for each request, its seconds and f (fails) or k (answers); after the last word 1k.
+# No block is written from STALL_A to STALL_B (s since boot); then native is at the tip again at once.
+pace='FIRST="" SECOND="" STALL_A=0 STALL_B=0 n1=0 n2=0
+  wrote() { local t; t="$(uptime_s)"; if ((t >= STALL_A && t < STALL_B)); then t=$STALL_A; fi; echo "$t"; }
+  last_height() { echo $(($(wrote) * 100 / 7)); }
+  block_ms() { echo $(((1800000000 + $(wrote) - 1) * 1000)); }
+  nth() { local n="$1"; shift; if ((n <= $#)); then echo "${!n}"; else echo 1k; fi; }
+  list_expected() { :; }; hash_unchanged() { :; }; link_new_states() { :; }
+  curl() {
+    local w=1k o
+    case "$*" in *fileSnapshot*) ;; *) return 7 ;; esac
+    o="$(printf "%s" "$*" | sed "s/.*\"outPath\":\"\([^\"]*\)\".*/\1/")"
+    case "$o" in
+      */start.part) n1=$((n1 + 1)); w="$(nth "$n1" $FIRST)" ;;
+      */second.part) n2=$((n2 + 1)); w="$(nth "$n2" $SECOND)"; echo "ASK $(uptime_s)" >> "$HOME/asks" ;;
+    esac
+    echo $(($(uptime_s) + ${w%?})) > "$HOME/up"
+    case "$w" in *f) return 28 ;; esac
+    echo "[$(last_height),[]]" > "$o"
+  }
+  run() { step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"; }; '
+paced() { # paced SETTINGS : one capture A; asks has the time of each request for the second snapshot
+  rm -rf "$s/session1"; mkdir "$s/session1"; : > "$s/asks"
+  fn "$s" "$polls$pace$1; run"
+}
+pair_len() { if [ -s "$s/session1/l4/PAIR" ]; then awk '{print $2 - $1}' "$s/session1/l4/PAIR"; else echo 0; fi; }
+usable() { # usable NAME RC OUTPUT : the capture went to its end and left a pair the replay takes
+  local n; n="$(pair_len)"
+  if [ "$2" = 0 ] && grep -q '^DONE' <<< "$3" && ((n >= 20100 && n <= 25300)); then ok "$1 ($n blocks)"; else bad "$1 (exit $2, pair of $n blocks)"; fi
+}
+asks() { wc -l < "$s/asks" | tr -d ' '; }
+over() { grep -c "NO SECOND SNAPSHOT" "$s/session1/STATUS.txt" 2> /dev/null; }
+out="$(paced 'SECOND="1f 1f 1f"')"; usable "three fast failures of the second snapshot still give a pair" $? "$out"
+expect "a late second snapshot says after how many tries it came" 0 0 "second book snapshot is there after 4 tries" "$(cat "$s/session1/STATUS.txt")"
+[ "$(over)" = 0 ] && ok "and nothing says that it was given up" || bad "and nothing says that it was given up"
+for w in 30f 60f 120f; do
+  out="$(paced "SECOND=$w")"; usable "a second snapshot that fails after ${w%f} s is asked for again and gives a pair" $? "$out"
+done
+out="$(paced 'SECOND="90f 60f"')"; [ "$(asks)" -ge 3 ] && ok "after two slow failures it is asked again while the height is inside the longest window" || bad "after two slow failures it is asked $(asks) times"
+for w in 1f 120f; do
+  out="$(paced 'SECOND="$(printf "'"$w"' %.0s" {1..200})"')"; rc=$?
+  expect "a second snapshot that always fails (${w%f} s) does not stop the recording" 0 "$rc" "^DONE at 12[01] min" "$out"
+  [ "$(over)" = 1 ] && [ "$(grep -c "NO SECOND SNAPSHOT" <<< "$out")" = 1 ] && ok "the give-up is one line in STATUS.txt and one in the log (${w%f} s)" || bad "the give-up is one line in STATUS.txt and one in the log (${w%f} s): $(over)"
+  expect "and it is the last word on it (${w%f} s)" 0 0 "ATTENTION.*NO SECOND SNAPSHOT after $(asks) tries.*not asked again" "$(grep 'second\|SECOND' "$s/session1/STATUS.txt" | tail -n 1)"
+done
+# Capture A ends while the second is asked for: 27 min hold the 20,100 blocks and three polls.
+out="$(paced 'CAPTURE_A_MIN=27; SECOND="1f 1f 119k"')"; usable "a success that comes as capture A ends counts" $? "$out"
+[ "$(asks)" = 3 ] && ok "and it is not asked for once more after it" || bad "and it is not asked for once more after it ($(asks) requests)"
+out="$(paced 'CAPTURE_A_MIN=27; SECOND="1f 1f 1f"')"; usable "after a failure in the last minute the end of capture A asks at once" $? "$out"
+out="$(paced 'CAPTURE_A_MIN=27; SECOND="1f 1f 1f 1f 1f 1f 1f 1f"')"; rc=$?
+expect "a failure at the end of capture A too is the give-up" 0 "$rc" "^DONE" "$out"
+[ "$(over)" = 1 ] && ok "said once" || bad "said once ($(over))"
+refute "and no line after it promises another try" "Asked again" "$(tail -n 1 "$s/session1/STATUS.txt")"
+# Native stands still right after a slow failure: asked again, but not at every poll, since that request may be what holds it.
+out="$(paced 'SECOND=120f; STALL_A=2150; STALL_B=2390')"; usable "a stall of native after a slow failure still leaves a pair" $? "$out"
+first="$(sed -n '1s/ASK //p' "$s/asks")"; next="$(sed -n '2s/ASK //p' "$s/asks")"
+[ -n "$next" ] && ((next - first - 120 >= 180)) && ok "native that stands still has 3 min before the next request" || bad "native that stands still has 3 min before the next request: $first, $next"
+out="$(paced 'SECOND="120f 120f 120f 120f"; STALL_A=2150; STALL_B=9999')"; expect "a real stall still stops capture A" 3 $? "STOP CONDITION.*no new block for 5 min" "$out"
+# The first comes late: everything counts from it.
+out="$(paced 'FIRST="1f 120f 1f 120f 1f 1f 1f 1f"; SECOND=120f')"; usable "a late first snapshot and a slow failure of the second give a pair" $? "$out"
+[ "$(cut -d' ' -f1 "$s/session1/l4/PAIR" 2> /dev/null)" -gt 25000 ] 2> /dev/null && ok "counted from the late one" || bad "counted from the late one"
+expect "a pair over the longest window is said at once" 0 0 "ATTENTION.*25301 blocks.*longest window" "$(short 26301; cat "$work/short26301/session1/STATUS.txt" 2> /dev/null)"
+refute "one of exactly the longest is fine" "ATTENTION" "$(short 26300; cat "$work/short26300/session1/STATUS.txt" 2> /dev/null)"
+
 exit "$fail"

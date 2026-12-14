@@ -57,7 +57,7 @@ MAX_TGZ_BYTES=500000000 # a larger records.tgz is not for the Mac: its disk is s
 SNAP_LATER_BLOCKS=10000 # a third book snapshot this long after the first
 SNAP_END_MIN=5          # and a fourth this long before the end of capture A
 SNAP_FIRST_MIN=60       # the first snapshot is asked for again this long; 20,100 blocks at 0.07 s (24 min) still fit after it
-SNAP_RETRY_MIN=3        # with this pause: a request that ran out of time may still be at work in native
+SNAP_RETRY_MIN=3        # with this pause: a request that ran out of time may still be at work in native; the second has it only while native writes no block
 SNAP_TIMEOUT_S=120      # one snapshot request; under STALL_STOP_MIN, so that it never looks like a stall
 # Replay window. 'p2-node replay' reads its blocks as a stream, so memory no longer
 # limits it (91 MB for 20,000 blocks, measured on the Mac, not on the host); time does:
@@ -997,42 +997,54 @@ user_answers() { # users-TYPE.jsonl for users of the newest fills, from the loca
   fi
   put snapshots.txt "user answers: $got for $n users at $(date -u +%FT%TZ)"
 }
-SNAP_SECOND=0 SNAP_SECOND_NEXT=0 # SNAP_SECOND_NEXT: seconds since boot, the pause after a failed try
+SNAP_SECOND=0 SNAP_SECOND_NEXT=0 SNAP_SECOND_OVER=0 # tries; after a failure: s since boot of the next try while native stands still; 1 = given up
 take_second() { # take_second WHY : the second snapshot; writes l4/PAIR and how many blocks it holds and why
   local h0 n
   h0="$(first_height)"
   SNAP_SECOND=$((SNAP_SECOND + 1))
   take_snapshot second
-  if [ -z "$SNAP_H" ]; then
-    SNAP_SECOND_NEXT=$(($(uptime_s) + SNAP_RETRY_MIN * 60))
-    status "ATTENTION: the second book snapshot failed (try $SNAP_SECOND, snapshots.txt). Asked again every $SNAP_RETRY_MIN min while a pair would still fit the longest window ($REPLAY_MAX_BLOCKS blocks); the recording goes on"
-    return 0
-  fi
+  if [ -z "$SNAP_H" ]; then SNAP_SECOND_NEXT=$(($(uptime_s) + SNAP_RETRY_MIN * 60)); return 0; fi
   n=$((SNAP_H - h0))
   echo "$h0 $SNAP_H" > "$SESSION_DIR/l4/PAIR"
   echo "$1" > "$SESSION_DIR/l4/PAIR.why"
+  if ((SNAP_SECOND > 1)); then status "the second book snapshot is there after $SNAP_SECOND tries, height $SNAP_H"; fi
   if ((n < REPLAY_BLOCKS)); then
     put snapshots.txt "pair: $n blocks, fewer than the $REPLAY_BLOCKS wanted: $1"
   else
     put snapshots.txt "pair: $n blocks, $1"
   fi
+  if ((n > REPLAY_MAX_BLOCKS)); then status "ATTENTION: the replay pair is $n blocks, over the longest window ($REPLAY_MAX_BLOCKS): the replay refuses it. The recording goes on"; fi
 }
-snapshot_due() { # snapshot_due NOW END [final] : the other snapshots, once each; the second of the pair when its height is reached, or at the end
+second_due() { # second_due H0 HEIGHT [stalled|final] : the second of the pair, at its height or at the end of capture A
+  # Before any failure nothing limits it: a late pair is better than none. After one it is asked again at every poll while a
+  # pair can still fit the longest window: a pause would use up the blocks that are left. Only a native that writes no block
+  # gets the pause, since the failed request may be what holds it, and a second one on top could make it the stall that ends capture A.
+  local h0="$1" h="$2" when="${3:-}" tries="$SNAP_SECOND" why="a pair taken now would be over $REPLAY_MAX_BLOCKS blocks"
+  if [ -z "$h0" ] || [ -s "$SESSION_DIR/l4/PAIR" ] || ((SNAP_SECOND_OVER == 1)); then return 0; fi
+  if ((SNAP_SECOND == 0 || h <= h0 + REPLAY_MAX_BLOCKS)); then
+    if ((h >= h0 + REPLAY_BLOCKS)); then
+      if ((SNAP_SECOND > 0)) && [ "$when" = stalled ] && (($(uptime_s) < SNAP_SECOND_NEXT)); then return 0; fi
+      take_second "reached the wanted height"
+    elif [ "$when" = final ]; then
+      take_second "capture A ended first"
+    fi
+    if [ -s "$SESSION_DIR/l4/PAIR" ] || ((SNAP_SECOND == 0)); then return 0; fi
+    if [ "$when" != final ]; then
+      if ((SNAP_SECOND > tries)); then status "ATTENTION: the second book snapshot failed (try $SNAP_SECOND, snapshots.txt). Asked again at the next poll, while a pair can still fit the longest window ($REPLAY_MAX_BLOCKS blocks); the recording goes on"; fi
+      return 0
+    fi
+    why="capture A is over"
+  fi
+  SNAP_SECOND_OVER=1
+  status "ATTENTION: NO SECOND SNAPSHOT after $SNAP_SECOND tries, not asked again: $why. No replay pair; the recording goes on"
+}
+snapshot_due() { # snapshot_due NOW END [stalled|final] : the other snapshots, once each; stalled: this poll saw no new block
   local h0 h
   if [ "${3:-}" != final ]; then snapshot_first; fi
   h0="$(first_height)"
   h="$(last_height)"
   if ((SNAP_LATER == 0)) && [ -n "$h0" ] && ((${h:-0} >= h0 + SNAP_LATER_BLOCKS)); then SNAP_LATER=1; take_snapshot later; fi
-  # Like the first: after a failure it is asked again with a pause (the final call asks at once), while a pair taken now
-  # would still be no longer than the replay takes. Before any failure nothing limits it: a late pair is better than none.
-  if [ -n "$h0" ] && [ ! -s "$SESSION_DIR/l4/PAIR" ] &&
-    { ((SNAP_SECOND_NEXT == 0)) || { ((${h:-0} + SNAP_TIMEOUT_S * 100 / 7 < h0 + REPLAY_MAX_BLOCKS)) && { [ "${3:-}" = final ] || (($(uptime_s) >= SNAP_SECOND_NEXT)); }; }; }; then
-    if ((${h:-0} >= h0 + REPLAY_BLOCKS)); then
-      take_second "reached the wanted height"
-    elif [ "${3:-}" = final ]; then
-      take_second "capture A ended first"
-    fi
-  fi
+  second_due "$h0" "${h:-0}" "${3:-}"
   if [ "${3:-}" != final ] && ((SNAP_END == 0 && $2 - $1 <= SNAP_END_MIN * 60)); then SNAP_END=1; take_snapshot end; fi
 }
 
@@ -1065,7 +1077,7 @@ capture_wait() {
     fi
     prev="$b"
     if ((i % 5 == 0)); then link_new_states; fi
-    snapshot_due "$now" "$end"
+    if ((ok == 1)); then snapshot_due "$now" "$end"; else snapshot_due "$now" "$end" stalled; fi
     # A snapshot may take minutes (the first one, with the account state and the trigger snapshot, up to 5): the
     # block that was read before it is still the last one seen, so the time it took is no stall.
     if ((ok == 1)); then good=$(($(now_ms) / 1000)); fi
