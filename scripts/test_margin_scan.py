@@ -148,5 +148,60 @@ class CensusTest(unittest.TestCase):
             os.unlink(path)
 
 
+class RuleTest(unittest.TestCase):
+    def test_price_rule_five_sig_figs_and_decimals(self):
+        # perp, szDecimals 5 (BTC-like): max 1 decimal place
+        self.assertTrue(ms.px_ok("12345", 5, False))
+        self.assertTrue(ms.px_ok("123456", 5, False))  # integers always valid
+        self.assertFalse(ms.px_ok("74653.7", 5, False))  # 6 significant figures
+        self.assertTrue(ms.px_ok("7465.3", 5, False))
+        self.assertFalse(ms.px_ok("7465.35", 5, False))  # 2 decimals > 6 - 5
+        self.assertTrue(ms.px_ok("0.05782", 1, False))  # 5 decimals allowed, 4 sig figs
+        self.assertFalse(ms.px_ok("0.057821", 1, False))  # 6 decimals > 5
+        # spot: max decimals 8 - szDecimals
+        self.assertTrue(ms.px_ok("0.001234", 2, True))
+        self.assertFalse(ms.px_ok("0.0012345", 2, True))  # 7 decimals > 6
+
+    def test_size_rule(self):
+        self.assertTrue(ms.sz_ok("1.001", 3))
+        self.assertFalse(ms.sz_ok("1.0001", 3))
+        self.assertTrue(ms.sz_ok("25", 0))
+        self.assertTrue(ms.sz_ok("0.50", 1))  # trailing zero is not a decimal
+
+    def test_min_value(self):
+        self.assertTrue(ms.below_min_value("9.99", "1"))
+        self.assertFalse(ms.below_min_value("10", "1"))
+        self.assertFalse(ms.below_min_value("0.5", "20"))
+
+    def test_expiry(self):
+        l = ms.Leg("order", order(), None, None, "leg", 1000, 999, False, "na")
+        self.assertTrue(ms.expired(l))
+        l.expires_ms = 1000
+        self.assertFalse(ms.expired(l))
+        l.expires_ms = None
+        self.assertFalse(ms.expired(l))
+
+    def test_meta_ids(self):
+        meta = ms.build_meta(
+            {"universe": [{"name": "BTC", "szDecimals": 5}]},
+            {"tokens": [{"index": 0, "szDecimals": 8}, {"index": 1, "szDecimals": 2}], "universe": [{"tokens": [1, 0], "index": 0}]},
+            {"1": {"name": "xyz", "meta": {"universe": [{"name": "xyz:A", "szDecimals": 3}]}}},
+        )
+        self.assertEqual(meta[0], (5, False, True))
+        self.assertEqual(meta[10000], (2, True, True))  # (szDecimals, is_spot, quote_is_usdc)
+        self.assertEqual(meta[110000], (3, False, True))
+
+    def test_tally_four_outcomes(self):
+        t = ms.Tally()
+        fam = ("minimum value",)
+        t.add(True, "Order must have minimum value of $10.", fam)  # right refuse
+        t.add(False, None, fam)  # right accept
+        t.add(False, "Order must have minimum value of $10.", fam)  # wrong accept
+        t.add(True, None, fam)  # wrong refuse, native accepted
+        t.add(True, "Insufficient margin", fam)  # predicted refuse, native refused for another reason
+        t.add(False, "Insufficient margin", fam)  # not this rule's family: counts as right accept
+        self.assertEqual((t.right_refuse, t.right_accept, t.wrong_accept, t.wrong_refuse, t.masked), (1, 2, 1, 1, 1))
+
+
 if __name__ == "__main__":
     unittest.main()
