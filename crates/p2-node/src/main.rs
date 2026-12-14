@@ -12,12 +12,13 @@ use p2_node::engine::Engine;
 use p2_node::engines::{EchoEngine, NullEngine};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid, SeedReport};
 use p2_node::replay::{height_at, load_native_diffs, Misaligned, ReplayBlock, ReplayError};
-use p2_node::timing::{prewarm, run_passes, Timed, TimingConfig};
+use p2_node::timing::{paced_pass, prewarm, run_passes, Pass, Timed, TimingConfig, Wait};
 
 const USAGE: &str = "usage:
   p2-node replay --blocks <replica_cmds file> --diffs <node_raw_book_diffs batch file> --snapshot-height <H>
                  --engine null|echo|hl-exec [--grids FILE [--seed-snapshot FILE [--seed-next-oid N]] [--end-snapshot FILE]]
                  [--passes N>=5] [--prewarm-passes N] [--window-blocks N]
+                 [--paced spin|sleep [--native-times <node_fast_block_times file>]]
                  [--core C] [--require-mlock] [--out DIR]
   p2-node gen --blocks N --actions K --seed S --out-blocks F --out-diffs F
   p2-node warm-trial --config cold|warm|warm-no-pin|warm-no-arena|warm-no-prewarm
@@ -31,6 +32,9 @@ const USAGE: &str = "usage:
                  answer is an error; --check-snapshot fails when a book in an l4 snapshot has no grid)
   p2-node native-times <node_fast_block_times file>
                  (native's own apply_duration per block: median/p90/p99/max/mean, ns)
+--paced runs every block once first, released at the recorded block-time gaps, and prints it by load
+bin (idle, expected, peak, burst) next to native's apply_duration for the same heights. Its first
+--window-blocks blocks are the warm-up and are in no bin. A row under 200 blocks is \"not measured\".
 --seed-snapshot starts hl-exec from a native l4Snapshots file at --snapshot-height (the oid counter is
 --seed-next-oid, else derived from the first block's native data, and the report says which);
 --end-snapshot compares the whole final book with a native snapshot at the last height: exit 1 on a
@@ -127,6 +131,8 @@ fn main() -> ExitCode {
                 "--passes",
                 "--prewarm-passes",
                 "--window-blocks",
+                "--paced",
+                "--native-times",
                 "--core",
                 "--out",
             ],
@@ -278,6 +284,18 @@ fn replay(a: &Args) -> ExitCode {
         if let Some(flag) = only.iter().find(|f| a.get(f).is_some()) {
             return usage(&format!("{flag} needs --engine hl-exec"));
         }
+    }
+    let wait = match a.get("--paced") {
+        None => None,
+        Some("spin") => Some(Wait::Spin),
+        Some("sleep") => Some(Wait::Sleep),
+        Some(_) => return usage("--paced must be spin or sleep"),
+    };
+    if wait.is_none() && a.get("--native-times").is_some() {
+        return usage("--native-times needs --paced: native ran each block once, at these gaps");
+    }
+    if wait.is_some() && window == 0 {
+        return usage("--paced needs --window-blocks: the warm-up blocks before the window");
     }
     let grids: Vec<AssetGrid> = if engine == "hl-exec" {
         let Some(path) = a.get("--grids") else {
@@ -440,6 +458,34 @@ fn replay(a: &Args) -> ExitCode {
         .map_or_else(|_| HlExecEngine::new(&grids), |(e, _)| e),
         None => HlExecEngine::new(&grids),
     };
+    // Before any other pass: the process must not have executed these blocks.
+    // (Loading decoded them, to check that they line up with native's files.)
+    let paced = match wait.map(|w| {
+        let native_ns = native_column(a.get("--native-times"), &blocks)?;
+        let pass = match engine {
+            "echo" => paced_pass(
+                &mut EchoEngine::new(native.clone()),
+                &lines,
+                &blocks,
+                snapshot,
+                window,
+                w,
+            ),
+            "hl-exec" => paced_pass(&mut new_hl(), &lines, &blocks, snapshot, window, w),
+            _ => paced_pass(&mut NullEngine, &lines, &blocks, snapshot, window, w),
+        };
+        // Only a whole native snapshot is a confirmed state to start from.
+        let confirmed = engine == "hl-exec" && seed.as_ref().is_some_and(|s| s.1.skipped() == 0);
+        let pass = pass.map_err(|e| e.to_string())?;
+        Ok::<_, String>(paced_window(&pass, &blocks, &native_ns, confirmed, window))
+    }) {
+        None => None,
+        Some(Ok(samples)) => Some(samples),
+        Some(Err(e)) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
     let timed = match engine {
         "echo" => gated_passes(
             &mut || EchoEngine::new(native.clone()),
@@ -496,6 +542,19 @@ fn replay(a: &Args) -> ExitCode {
     report.push_str(&seed_text);
     report.push_str(&first.to_text());
     report.push_str(&end_text);
+    if let Some(samples) = &paced {
+        let late = samples.iter().filter(|s| s.lag_ns > 1_000_000).count();
+        let _ = writeln!(
+            report,
+            "paced pass: each block once, wait {}, warm-up {window} blocks before the window, \
+             {late} of {} released more than 1 ms late, worst {} ns",
+            a.get("--paced").unwrap_or_default(),
+            samples.len(),
+            samples.iter().map(|s| s.lag_ns).max().unwrap_or(0)
+        );
+        let with_native = a.get("--native-times").is_some();
+        report.push_str(&p2_node::bins::table(samples, with_native).to_text());
+    }
     report.push_str(&timed.summary().to_text());
     if engine != "hl-exec" || timed.outputs_matched.0 != timed.outputs_matched.1 {
         let _ = writeln!(
@@ -509,7 +568,13 @@ fn replay(a: &Args) -> ExitCode {
         let w = std::fs::create_dir_all(&out)
             .and_then(|()| std::fs::write(out.join("report.txt"), &report))
             .and_then(|()| std::fs::write(out.join("blocks.csv"), timed.to_csv()))
-            .and_then(|()| std::fs::write(out.join("warm.txt"), &warm));
+            .and_then(|()| std::fs::write(out.join("warm.txt"), &warm))
+            .and_then(|()| match &paced {
+                Some(samples) => {
+                    std::fs::write(out.join("paced.csv"), p2_node::bins::to_csv(samples))
+                }
+                None => Ok(()),
+            });
         if let Err(e) = w {
             eprintln!("{}: {e}", out.display());
             return ExitCode::from(1);
@@ -522,6 +587,49 @@ fn replay(a: &Args) -> ExitCode {
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
+}
+
+/// Native's `apply_duration` for each block, all `None` without a file.
+fn native_column(path: Option<&str>, blocks: &[ReplayBlock]) -> Result<Vec<Option<u64>>, String> {
+    let Some(path) = path else {
+        return Ok(vec![None; blocks.len()]);
+    };
+    let ids: Vec<(u64, u64)> = blocks
+        .iter()
+        .map(|b| (b.height(), b.block().time_ns))
+        .collect();
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|t| p2_node::native_times::by_height(&t))
+        .and_then(|m| p2_node::native_times::join(&ids, &m))
+        .map_err(|e| format!("--native-times {path}: {e}"))
+}
+
+/// The paced pass after its `warmup` blocks. No block counts when the engine
+/// did not start from a `confirmed` state.
+fn paced_window(
+    pass: &Pass,
+    blocks: &[ReplayBlock],
+    native_ns: &[Option<u64>],
+    confirmed: bool,
+    warmup: u64,
+) -> Vec<p2_node::bins::Sample> {
+    pass.rows
+        .iter()
+        .zip(blocks)
+        .zip(native_ns)
+        .skip(usize::try_from(warmup).unwrap_or(usize::MAX))
+        .map(|((r, b), &native_ns)| p2_node::bins::Sample {
+            height: r.height,
+            time_ns: b.block().time_ns,
+            actions: r.actions,
+            counted: r.counted && confirmed,
+            lag_ns: r.lag_ns,
+            exec_ns: r.exec_ns,
+            parse_exec_ns: r.parse_exec_ns,
+            native_ns,
+        })
+        .collect()
 }
 
 /// Reads `--seed-snapshot` and picks the oid counter. `None` without the flag.
@@ -828,20 +936,14 @@ fn native_times(a: &Args) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let mut v = Vec::new();
-    for (i, l) in text
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-    {
-        match p2_node::native_times::parse_line(l) {
-            Ok(t) => v.push(t),
-            Err(e) => {
-                eprintln!("{path}:{}: {e}", i + 1);
-                return ExitCode::from(1);
-            }
+    let mut v: Vec<_> = match p2_node::native_times::by_height(&text) {
+        Ok(m) => m.into_values().collect(),
+        Err(e) => {
+            eprintln!("{path}: {e}");
+            return ExitCode::from(1);
         }
-    }
+    };
+    v.sort_unstable_by_key(|t| t.height);
     if v.is_empty() {
         eprintln!("{path}: no blocks");
         return ExitCode::from(1);
@@ -849,11 +951,6 @@ fn native_times(a: &Args) -> ExitCode {
     let contiguous = v
         .windows(2)
         .all(|w| w[0].height.checked_add(1) == Some(w[1].height));
-    let mut ns: Vec<u64> = v.iter().map(|t| t.apply_ns).collect();
-    ns.sort_unstable();
-    let p = |m| p2_node::timing::percentile(&ns, m).unwrap_or(0);
-    let n = u128::try_from(ns.len()).unwrap_or(1).max(1);
-    let mean = ns.iter().map(|&x| u128::from(x)).sum::<u128>() / n;
     println!(
         "blocks {}, heights {}..={}, contiguous {}",
         v.len(),
@@ -861,13 +958,10 @@ fn native_times(a: &Args) -> ExitCode {
         v.last().map_or(0, |t| t.height),
         if contiguous { "yes" } else { "NO" }
     );
-    println!(
-        "apply_duration ns: median {} p90 {} p99 {} max {} mean {}",
-        p(500),
-        p(900),
-        p(990),
-        ns.last().copied().unwrap_or(0),
-        mean
-    );
+    let ns: Vec<u64> = v.iter().map(|t| t.apply_ns).collect();
+    match p2_node::stats::Stats::of(ns, v.len()) {
+        Some(stats) => println!("apply_duration ns: {stats}"),
+        None => println!("apply_duration: {}", p2_node::stats::not_measured(v.len())),
+    }
     ExitCode::SUCCESS
 }

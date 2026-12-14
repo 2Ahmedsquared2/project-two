@@ -53,3 +53,10 @@ fn summary_rows() {
     assert_eq!(cols[4], "100");
     assert_eq!(*cols.last().unwrap(), "300");
 }
+
+#[test]
+fn no_samples_is_not_a_zero() {
+    let s = summarize("cold", &[vec![100]], 1);
+    let row = s.lines().find(|l| l.contains("events 1-9")).unwrap();
+    assert!(row.contains("not measured"), "{s}");
+}
