@@ -4,7 +4,9 @@
 #
 # Usage: host/session1.sh --dry-run               print every step, command and budget; change nothing
 #        host/session1.sh --preflight             on the host: the checks that need no synced node; only reads
-#        host/session1.sh --i-have-ahmeds-yes     the real run, on the Tokyo host, after Ahmed said yes
+#        host/session1.sh --i-have-ahmeds-yes --port-3001-closed
+#                                                 the real run, on the Tokyo host, after Ahmed said yes
+#                                                 and after port 3001 was seen closed from outside
 #        add --only N to run one step again (1..5, 7) after a stop or a crash
 #        add --detach to the real run: it goes on as the systemd unit session1 when the connection drops
 #
@@ -96,6 +98,7 @@ DRY=0
 REAL=0
 PREFLIGHT=0
 DETACH=0
+PORT_CLOSED=0
 PF_FAILED=0
 ONLY=""
 REPLAY_DIR=""
@@ -116,12 +119,14 @@ usage() {
   cat <<'EOF'
 usage: host/session1.sh --dry-run
        host/session1.sh --preflight
-       host/session1.sh --i-have-ahmeds-yes [--detach] [--only N]
+       host/session1.sh --i-have-ahmeds-yes --port-3001-closed [--detach] [--only N]
        host/session1.sh replay DIR
 --dry-run prints every step, its commands and budget and changes nothing.
 --preflight checks on the host what can be checked before native runs; it only
 reads, and exits 2 when something is missing.
 The real run starts native and needs Ahmed's yes for the paid session.
+--port-3001-closed says that the inbound rule was read and lets nobody reach port
+3001: native answers requests there that write files. Only --only 7 goes without it.
 --detach starts it as the systemd unit session1 and returns: a dropped
 connection does not stop it. Its output goes to run.log in the session directory.
 replay DIR works on a saved recording, on any machine: it checks the hashes,
@@ -141,6 +146,7 @@ parse_args() {
       --preflight) PREFLIGHT=1; shift ;;
       --i-have-ahmeds-yes) REAL=1; shift ;;
       --detach) DETACH=1; shift ;;
+      --port-3001-closed) PORT_CLOSED=1; shift ;;
       --only)
         if (($# < 2)); then usage >&2; exit 2; fi
         ONLY="$2"; shift 2 ;;
@@ -160,6 +166,9 @@ parse_args() {
     exit 2
   fi
   case "$ONLY" in "" | [1-57]) ;; *) echo "session1.sh: --only takes 1 to 5 or 7; the replay is 'session1.sh replay DIR'" >&2; exit 2 ;; esac
+  if ((REAL == 1 && PORT_CLOSED == 0)) && [ "$ONLY" != 7 ]; then # 7 stops native, the others need it running
+    echo "session1.sh: refused, nothing was started. Native answers requests on port 3001 that write files as this user. Read the inbound rule; when nobody outside can reach 3001, add --port-3001-closed." >&2; exit 2
+  fi
   if ((DRY == 0)) && [ "$(uname -s)" != Linux ]; then
     echo "session1.sh: a real run or a preflight is for the Linux host only (this is $(uname -s))" >&2; exit 2
   fi
@@ -555,6 +564,7 @@ preflight() {
   pf_python
   pf_disk
   pf_clock
+  pf_timer
   pf_binary
   pf_native_times
   pf_states
@@ -577,6 +587,15 @@ pf_files() {
       say "      node files are in $h but this run's HOME is $HOME: run this script as the user who owns $h"
     fi
   done
+}
+
+pf_timer() { # alone, this sees what the machine set at boot; in a real run, what the script has just set
+  local at after
+  at="$(timer_at)"
+  if [ "$at" = none ]; then pf_fail "no power-off is scheduled ($SCHED_FILE): nothing bounds the bill before the script runs"; return 0; fi
+  after=$(((at - $(now_ms) / 1000 + $(uptime_s) + 30) / 60))
+  if ((after > AUTO_STOP_MIN)); then pf_fail "the power-off is scheduled $after min after boot, past the limit of ${AUTO_STOP_MIN}"
+  else pf_ok "a power-off is scheduled $after min after boot"; fi
 }
 
 pf_units() {
@@ -686,11 +705,13 @@ pf_states() { # the newest state may be cut off by the last stop, so the one bef
 
 step1() {
   step_begin 1 "Start, disk and memory, host record" "$B1"
-  check "preflight (also alone: --preflight): node files and their home, systemd-run, python3, ${START_FREE_GB} GB free, clock within ${MAX_CLOCK_OFF_S} s, hl-node --version and flags, an old timing line, an old state; a failure exits 2 before anything starts" step1_preflight
+  check "preflight (also alone: --preflight): node files and their home, systemd-run, python3, ${START_FREE_GB} GB free, clock within ${MAX_CLOCK_OFF_S} s, a scheduled power-off, hl-node --version and flags, an old timing line, an old state; a failure exits 2 before anything starts" step1_preflight
   manual "start the machine <INSTANCE> with profile <PROFILE> in <REGION>; re-read the list price first (the plan quotes it from 2026-11-19)"
   manual "read the inbound rule for 4001 and 4002 in the security group <SG> and write it down; change nothing. If it does not let them in, or if 3001 is open, report it before going on"
   note "the auto-stop timer was set before this step: power-off ${AUTO_STOP_MIN} min after boot. It is read again at every stop check"
   manual "before this script: Ahmed's sign-in works and the Mac has 10 GB free for the results"
+  manual "before this script: port 3001 is closed to the outside in <SG>; --port-3001-closed says so"
+  manual "before this script: the shutdown behaviour of <INSTANCE> is 'stop', not 'terminate': the auto-stop timer powers off from inside, and 'terminate' would delete the disk with the recording"
   if ((DRY == 0)); then
     mkdir -p "$SESSION_DIR"
     if [ ! -s "$SESSION_DIR/start_epoch" ]; then date +%s > "$SESSION_DIR/start_epoch"; fi
@@ -804,15 +825,21 @@ accept_growth() {
 }
 
 info_answer() { # info_answer NAME BODY : keep the answer as info-NAME.json, local first, public as the fallback
-  local a src=local
+  local a src=local f="$SESSION_DIR/info-$1.json"
   a="$(curl -s -f -m 20 -X POST "$INFO_URL" -H 'content-type: application/json' -d "$2")" || a=""
   if [ -z "$a" ] || [ "$a" = null ]; then
     src=public
     a="$(curl -s -f -m 20 -X POST https://api.hyperliquid.xyz/info -H 'content-type: application/json' -d "$2")" || a=""
   fi
-  if [ -z "$a" ]; then src="NO"; fi
-  printf '%s\n' "$a" > "$SESSION_DIR/info-$1.json"
-  put meta-source.txt "info-$1.json: $src answer, $(date -u +%FT%TZ)" > /dev/null
+  if [ -z "$a" ] || [ "$a" = null ]; then
+    src="NO answer"
+    if [ -s "$f" ]; then src="NO answer, the earlier one is kept"; else : > "$f"; fi
+  else
+    src="$src answer"
+    printf '%s\n' "$a" > "$f.part"
+    mv "$f.part" "$f"
+  fi
+  put meta-source.txt "info-$1.json: $src, $(date -u +%FT%TZ)" > /dev/null
 }
 info_dexes() { # info_dexes TYPE : one answer for the main dex and one for each builder dex
   local d
@@ -1136,6 +1163,7 @@ upload_lines() { # the keys start with session1-, the only ones the upload role 
 
 mac_line() { # is records.tgz small enough for the Mac; it stays in out/ either way
   local f="$SESSION_DIR/out/records.tgz" n limit="$((MAX_TGZ_BYTES / 1000000)) MB"
+  manual "records.tgz holds host names, addresses and peers (logs, host-before, host-after): never commit a file from it as it is"
   if ((DRY == 1)); then
     manual "copy records.tgz, and nothing else, from the bucket to the Mac; not when it is over $limit (the real run prints its size and says which)"
   elif [ ! -s "$f" ]; then
@@ -1386,7 +1414,10 @@ main() {
   if [ -n "$REPLAY_DIR" ]; then replay; exit 0; fi
   if ((PREFLIGHT == 1)); then preflight; exit 0; fi
   if ((DETACH == 1)); then
-    if [ -n "$ONLY" ]; then detach --i-have-ahmeds-yes --only "$ONLY"; else detach --i-have-ahmeds-yes; fi
+    local again=(--i-have-ahmeds-yes)
+    if ((PORT_CLOSED == 1)); then again+=(--port-3001-closed); fi
+    if [ -n "$ONLY" ]; then again+=(--only "$ONLY"); fi
+    detach "${again[@]}"
     exit 0
   fi
   trap on_exit EXIT

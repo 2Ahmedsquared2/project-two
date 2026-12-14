@@ -48,7 +48,7 @@ rc=$?
 
 # A real run off Linux (this Mac) is refused even with the flag.
 if [ "$(uname -s)" != Linux ]; then
-  HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --i-have-ahmeds-yes >/dev/null 2>&1
+  HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --i-have-ahmeds-yes --port-3001-closed >/dev/null 2>&1
   rc=$?
   [ "$rc" = 2 ] && [ ! -e "$work/home/session1" ] && ok "real run off Linux refused, nothing created" || bad "real run off Linux refused (got $rc)"
 fi
@@ -100,6 +100,7 @@ fn() { # fn HOME CODE : run CODE in a fresh bash that has sourced the script
 }
 node_home() { # node_home NAME : a home with the files a machine that ran native before has
   local h="$work/$1" d
+  mkdir -p "$h/bin"; echo 420 > "$h/up"; printf 'USEC=%s\nMODE=poweroff\n' "$(((1800000000 + 240 * 60) * 1000000))" > "$h/scheduled" # as set at boot
   mkdir -p "$h/bin" "$h/hl/data/node_fast_block_times/hourly/20261201" "$h/hl/data/periodic_abci_states/20261201"
   for d in hl-visor visor.json override_gossip_config.json; do echo x > "$h/$d"; done
   echo "--write-order-statuses --write-raw-book-diffs --write-fills --write-misc-events --batch-by-block --replica-cmds-style <S> --serve-info --disable-output-file-buffering" > "$h/help.txt"
@@ -191,37 +192,56 @@ HOME="$work/home" bash "$script" --preflight --dry-run >/dev/null 2>&1; rc=$?
 out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
 grep -A3 '^=== STEP 1' <<<"$out" | grep -q 'CHECK: preflight' && ok "preflight comes first in step 1" || bad "preflight comes first in step 1"
 
+real='step1() { echo STEP1; }; step2() { :; }; step3() { :; }; step4() { :; }; step5() { :; }; step7() { echo STEP7; }; '
+# ---- N1: 3001 answers requests that write files, so "closed" is said before anything starts ----
+node_home port
+for a in "" "--detach" "--only 2" "--detach --only 5"; do
+  rm -f "$work/port/calls"
+  out="$(T_LINUX=1 fn "$work/port" "$real"'set_timer() { echo TIMER; }; step2() { echo STEP2; }; step5() { echo STEP5; }; main --i-have-ahmeds-yes '"$a")"
+  expect "a real run ($a) without --port-3001-closed is refused" 2 $? "refused.*3001.*--port-3001-closed" "$out"
+  refute "and starts nothing ($a)" "TIMER\|STEP" "$out"
+  [ ! -e "$work/port/calls" ] && [ ! -e "$work/port/session1" ] && ok "no unit, no file ($a)" || bad "no unit, no file ($a)"
+done
+out="$(T_LINUX=1 fn "$work/port" "$real"'main --i-have-ahmeds-yes --detach --only 7')"
+expect "--only 7 starts no native and needs no word on 3001" 0 $? "started as the unit" "$out"
+
+# ---- N3: the timer the machine sets at boot is seen by --preflight ----
+node_home boot; rm -f "$work/boot/scheduled"
+out="$(fn "$work/boot" preflight)"; pf_refuses "no power-off scheduled at boot" "power-off" "$out" $?
+out="$(fn "$work/boot" 'sched 240 reboot; preflight')"; pf_refuses "a scheduled reboot" "power-off" "$out" $?
+out="$(fn "$work/boot" 'sched 240; preflight')"; expect "preflight names the power-off it found" 0 $? "ok: .*power-off.*240 min after boot" "$out"
+out="$(fn "$work/boot" 'sched 401; preflight')"; pf_refuses "a power-off past boot + 400" "power-off" "$out" $?
+
 # ---- item 2: the auto-stop timer, and the session limit counted from boot ----
 t="$work/tm"
 node_home tm
-real='step1() { echo STEP1; }; step2() { :; }; step3() { :; }; step4() { :; }; step5() { :; }; step7() { echo STEP7; }; '
 run_main() { T_LINUX=1 fn "$t" "$real$1"; }
-out="$(run_main 'at_min 7; sched 240; main --i-have-ahmeds-yes; echo "stops at $(left_min)"')"; rc=$?
+out="$(run_main 'at_min 7; sched 240; main --i-have-ahmeds-yes --port-3001-closed; echo "stops at $(left_min)"')"; rc=$?
 expect "a real run sets the timer to 400 min after boot" 0 "$rc" "stops at 400" "$out"
 [ "$(cat "$t/calls")" = "shutdown -h +393" ] && ok "one shutdown call, the old timer never cancelled first" || bad "one shutdown call: $(cat "$t/calls")"
 expect "the timer is read back and logged" 0 0 "timer.*400 min after boot" "$(cat "$t/session1/steps.log" 2>/dev/null)"
-out="$(run_main 'set_timer() { echo TIMER; }; step1() { echo STEP1; exit 0; }; main --i-have-ahmeds-yes')"
+out="$(run_main 'set_timer() { echo TIMER; }; step1() { echo STEP1; exit 0; }; main --i-have-ahmeds-yes --port-3001-closed')"
 [ "$(grep -n TIMER <<<"$out" | cut -d: -f1)" = 1 ] && ok "the timer is the first action" || bad "the timer is the first action: $out"
-out="$(run_main 'echo 421 > "$HOME/up"; main --i-have-ahmeds-yes; left_min')"
+out="$(run_main 'echo 421 > "$HOME/up"; main --i-have-ahmeds-yes --port-3001-closed; left_min')"
 expect "a part of a minute is never rounded past 400" 0 $? "^399$" "$out"
 for how in broken silent; do
   rm -rf "$t/session1" "$t/scheduled"; : > "$t/timer-$how"
-  out="$(run_main 'at_min 7; main --i-have-ahmeds-yes')"; rc=$?
+  out="$(run_main 'at_min 7; main --i-have-ahmeds-yes --port-3001-closed')"; rc=$?
   expect "a timer that is $how refuses the session" 2 "$rc" "timer" "$out"
   refute "no step runs without a timer ($how)" STEP "$out"
   rm "$t/timer-$how"
 done
-out="$(run_main 'at_min 7; sched 240 reboot; : > "$HOME/timer-silent"; main --i-have-ahmeds-yes')"
+out="$(run_main 'at_min 7; sched 240 reboot; : > "$HOME/timer-silent"; main --i-have-ahmeds-yes --port-3001-closed')"
 expect "a scheduled reboot is not a power-off timer" 2 $? "timer" "$out"
 mkdir -p "$t/session1"; echo 1 > "$t/session1/start_epoch"
 out="$(run_main 'at_min 7; main --i-have-ahmeds-yes --only 7')"
 expect "--only 7 still packs when the timer cannot be set" 0 $? "STEP7" "$out"
 rm -rf "$t/session1" "$t/timer-silent"
-out="$(T_LINUX=1 T_FREE=10 fn "$t" 'at_min 7; main --i-have-ahmeds-yes')"; rc=$?
+out="$(T_LINUX=1 T_FREE=10 fn "$t" 'at_min 7; main --i-have-ahmeds-yes --port-3001-closed')"; rc=$?
 expect "a refused preflight exits 2 in a real run" 2 "$rc" "PREFLIGHT FAILED" "$out"
 expect "a refused session gets the short timer back" 0 0 "^240$" "$(fn "$t" left_min)"
 echo x > "$t/session1/flags-A.txt"
-out="$(T_LINUX=1 T_FREE=10 fn "$t" 'at_min 7; main --i-have-ahmeds-yes --only 1')"
+out="$(T_LINUX=1 T_FREE=10 fn "$t" 'at_min 7; main --i-have-ahmeds-yes --port-3001-closed --only 1')"
 expect "the timer is not shortened once native has run" 0 0 "^400$" "$(fn "$t" left_min)"
 
 stops='step7() { echo STEP7; }; '
@@ -508,7 +528,7 @@ for a in "--detach" "--detach --dry-run" "--detach --preflight"; do
   expect "$a without the yes flag is refused" 2 "$rc" "refused" "$out"
 done
 [ ! -e "$d/calls" ] && [ ! -e "$d/session1" ] && ok "and nothing was started or created" || bad "and nothing was started or created"
-det() { T_LINUX=1 SESSION1_VISOR=/v fn "$d" "$real main --detach --i-have-ahmeds-yes $1"; }
+det() { T_LINUX=1 SESSION1_VISOR=/v fn "$d" "$real main --detach --i-have-ahmeds-yes --port-3001-closed $1"; }
 out="$(det "")"; rc=$?
 expect "--detach starts a unit and returns" 0 "$rc" "systemctl is-active session1" "$out"
 expect "it prints how to read the log" 0 "$rc" "tail -n 50 $d/session1/run.log" "$out"
@@ -519,9 +539,9 @@ expect "the unit is session1" 0 0 "--unit=session1 " "$call"
 expect "it runs as this user" 0 0 "--uid=$(id -u) " "$call"
 expect "its log is in the session directory" 0 0 "StandardOutput=append:$d/session1/run.log" "$call"
 expect "it gets the session directory and the settings" 0 0 "SESSION1_DIR=$d/session1 .*SESSION1_VISOR=/v" "$call"
-expect "it runs this script with the yes flag" 0 0 "host/session1.sh --i-have-ahmeds-yes\$" "$call"
+expect "it runs this script with the yes flag" 0 0 "host/session1.sh --i-have-ahmeds-yes --port-3001-closed\$" "$call"
 rm "$d/calls"; det "--only 4" > /dev/null
-expect "--only is passed on" 0 0 "--i-have-ahmeds-yes --only 4\$" "$(cat "$d/calls" 2> /dev/null)"
+expect "--only is passed on" 0 0 "--i-have-ahmeds-yes --port-3001-closed --only 4\$" "$(cat "$d/calls" 2> /dev/null)"
 : > "$d/unit-broken"
 out="$(det "")"; expect "a unit that does not start is reported" 2 $? "NOT STARTED" "$out"
 out="$(fn "$d" "$polls"'cmd_bg visor-A "$VISOR" run-non-validator --x')"
@@ -882,8 +902,24 @@ out="$(fn "$g" write_meta)"; expect "the info answers are kept" 0 $? "" "$out"
 [ -s "$S/info-meta.json" ] && [ -s "$S/info-spotMeta.json" ] && [ -s "$S/info-perpDexs.json" ] && [ -s "$S/info-meta-dexa.json" ] && [ -s "$S/meta.json" ] && ok "one file each" || bad "one file each"
 : > "$g/no-spot"; fn "$g" write_meta > /dev/null
 expect "a public answer is named as one" 0 0 "info-spotMeta.json.*public" "$(cat "$S/meta-source.txt")"
+cp "$S/info-spotMeta.json" "$g/spot-kept"; cp "$S/meta.json" "$g/meta-kept"
+for a in 'exit 7' 'exit 0' 'echo null'; do
+  stub curl "$a"; out="$(fn "$g" write_meta)"; rc=$?
+  expect "no answer at all ($a) is no error" 0 "$rc" "" "$out"
+  cmp -s "$S/info-spotMeta.json" "$g/spot-kept" && cmp -s "$S/meta.json" "$g/meta-kept" && ok "the saved answers are kept ($a)" || bad "the saved answers are kept ($a)"
+  expect "and that is said ($a)" 0 0 "info-spotMeta.json: NO answer, the earlier one is kept" "$(tail -n 4 "$S/meta-source.txt")"
+done
+rm "$S/info-spotMeta.json"; fn "$g" "info_answer spotMeta '{}'" > /dev/null
+[ -e "$S/info-spotMeta.json" ] && [ ! -s "$S/info-spotMeta.json" ] && ok "with none saved the file is there and empty" || bad "with none saved the file is there and empty"
+[ -z "$(find "$S" -name '*.part')" ] && ok "no .part is left" || bad "no .part is left"
 out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
 expect "the commit is logged" 0 $? "rev-parse HEAD" "$out"
+expect "the shutdown behaviour is read before the start" 0 0 "MANUAL.*before this script.*shutdown behaviour.*stop.*not.*terminate" "$out"
+expect "3001 is confirmed closed before the start" 0 0 "MANUAL.*before this script.*3001.*closed" "$out"
+expect "the records name the host: not for the repo" 0 0 "MANUAL.*records.tgz.*never commit" "$out"
+for f in records.tgz session1-20261214T000000Z.tar.zst session1-20261214T000000Z.tar.gz; do
+  git -C "$here/.." check-ignore -q --no-index "$f" && ok "git ignores $f" || bad "git ignores $f"
+done
 expect "the upload line" 0 0 "aws s3 cp .*records.tgz s3://<BUCKET>/session1-" "$out"
 expect "the dry run names the limit for the Mac" 0 0 "MANUAL.*records.tgz.*to the Mac.*500 MB" "$out"
 refute "no line for SHA256SUMS itself" "line for SHA256SUMS in" "$out"
