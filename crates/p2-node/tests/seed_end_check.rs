@@ -486,29 +486,35 @@ fn label_names_the_failed_condition() {
         (
             LabelFacts {
                 seeded: false,
-                ..ok
+                ..ok.clone()
             },
             "not seeded",
         ),
         (
             LabelFacts {
                 end_state: None,
-                ..ok
+                ..ok.clone()
             },
             "end-state check not run",
         ),
         (
             LabelFacts {
                 end_state: Some((false, 12)),
-                ..ok
+                ..ok.clone()
             },
             "DIFFERS",
         ),
-        (LabelFacts { resynced: 2, ..ok }, "2 blocks resynced"),
+        (
+            LabelFacts {
+                resynced: 2,
+                ..ok.clone()
+            },
+            "2 blocks resynced",
+        ),
         (
             LabelFacts {
                 unsupported_blocks: 1,
-                ..ok
+                ..ok.clone()
             },
             "1 blocks with an unsupported action",
         ),
@@ -521,6 +527,16 @@ fn label_names_the_failed_condition() {
 }
 
 fn cli(seed: Option<&str>, end_snap: Option<&str>, seed_height: &str) -> std::process::Output {
+    let btc = r#"[{"asset":0,"coin":"BTC","pxDecimals":1,"szDecimals":3}]"#;
+    cli_grids(btc, seed, end_snap, seed_height)
+}
+
+fn cli_grids(
+    grids: &str,
+    seed: Option<&str>,
+    end_snap: Option<&str>,
+    seed_height: &str,
+) -> std::process::Output {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "p2n-seed-{}-{}",
@@ -534,10 +550,7 @@ fn cli(seed: Option<&str>, end_snap: Option<&str>, seed_height: &str) -> std::pr
         std::fs::write(&p, t).unwrap();
         p.to_str().unwrap().to_owned()
     };
-    let grids = w(
-        "g.json",
-        r#"[{"asset":0,"coin":"BTC","pxDecimals":1,"szDecimals":3}]"#,
-    );
+    let grids = w("g.json", grids);
     let mut args = vec![
         "replay".to_owned(),
         "--blocks".into(),
@@ -608,6 +621,28 @@ fn cli_exits_nonzero_on_a_difference_and_on_a_wrong_seed_height() {
     assert!(out.contains("not seeded"), "{out}");
 }
 
+/// D1 from the command line: the run passes, and its label names the coin.
+#[test]
+fn cli_names_a_coin_missing_from_natives_snapshot() {
+    let two = r#"[{"asset":1,"coin":"ETH","pxDecimals":1,"szDecimals":3},{"asset":0,"coin":"BTC","pxDecimals":1,"szDecimals":3}]"#;
+    let o = cli_grids(two, Some(&seed_book("1.0")), Some(&end_book("1.0")), "10");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let label = out
+        .lines()
+        .find(|l| l.contains("like-for-like"))
+        .unwrap_or_default();
+    assert!(
+        label.contains("like-for-like on the modelled books only")
+            && label.contains("not in native's snapshot: ETH"),
+        "{out}"
+    );
+}
+
 fn eth_grid() -> AssetGrid {
     AssetGrid {
         asset: 1,
@@ -623,7 +658,7 @@ fn eth_grid() -> AssetGrid {
 fn a_coin_missing_from_natives_snapshot_with_an_empty_book_is_named_not_failed() {
     let s = L4Snapshot::from_json(&seed_book("1.0")).unwrap();
     let (e, _) =
-        HlExecEngine::from_snapshot(&[grid(), eth_grid()], &s, H, &NextOid::given(500)).unwrap();
+        HlExecEngine::from_snapshot(&[eth_grid(), grid()], &s, H, &NextOid::given(500)).unwrap();
     let c = e.end_check(&s, Some(H));
     assert!(c.difference.is_none(), "{c:?}");
     assert!(c.passed(), "{c:?}");
@@ -639,12 +674,12 @@ fn a_coin_missing_from_natives_snapshot_with_an_empty_book_is_named_not_failed()
         not_in_native: c.not_in_native.clone(),
         ..LabelFacts::default()
     };
-    let l = verdict_label(5, 5, &facts);
+    let label = verdict_label(5, 5, &facts);
     assert!(
-        l.starts_with("like-for-like on the modelled books only"),
-        "{l}"
+        label.starts_with("like-for-like on the modelled books only"),
+        "{label}"
     );
-    assert!(l.contains("not in native's snapshot: ETH"), "{l}");
+    assert!(label.contains("not in native's snapshot: ETH"), "{label}");
 }
 
 /// D1. Our book for the missing coin holds orders: we cannot show they match.
@@ -653,7 +688,7 @@ fn a_coin_missing_from_natives_snapshot_with_an_empty_book_is_named_not_failed()
 fn a_coin_missing_from_natives_snapshot_with_orders_of_ours_is_a_difference() {
     let seed = L4Snapshot::from_json(&with_book(&seed_book("1.0"), "ETH", 2)).unwrap();
     let (e, rep) =
-        HlExecEngine::from_snapshot(&[grid(), eth_grid()], &seed, H, &NextOid::given(500)).unwrap();
+        HlExecEngine::from_snapshot(&[eth_grid(), grid()], &seed, H, &NextOid::given(500)).unwrap();
     assert_eq!(rep.loaded, 6);
     let native_end = L4Snapshot::from_json(&seed_book("1.0")).unwrap();
     let c = e.end_check(&native_end, Some(H));

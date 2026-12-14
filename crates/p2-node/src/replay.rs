@@ -552,7 +552,8 @@ impl Replay {
             match self.end_state {
                 None => "not run",
                 Some(true)
-                    if self.unmodelled != Unmodelled::default() || !self.not_in_native.is_empty() =>
+                    if self.unmodelled != Unmodelled::default()
+                        || !self.not_in_native.is_empty() =>
                     "every compared book equals native's",
                 Some(true) => "final book equals native's",
                 Some(false) => "final book DIFFERS from native's",
