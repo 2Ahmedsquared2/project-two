@@ -846,6 +846,7 @@ lacks() { # lacks NAME RC TEXT CODE : the recording after CODE
   recording; (cd "$S" && eval "$4"); out="$(fn "$r" "$rec7")"; expect "$1" "$2" $? "$3" "$out"
 }
 D="$r/hl/data"
+expect "RECORDING.txt says which binary belongs to the state files" 0 0 "hl-node.bin" "$(cat "$S/RECORDING.txt")"
 lacks "no node_fills" 5 "MISSING must *node_fills" 'rm -r "$D/node_fills"'
 expect "it is in the list at the end, and the session is over" 0 0 "SESSION OVER" "$(sed -n '/RECORDING INCOMPLETE/,$p' <<<"$out")"
 lacks "no order statuses" 5 "MISSING must *node_order_statuses" 'rm -r "$D/node_order_statuses"'
@@ -1068,3 +1069,26 @@ except TypeError as e: print("ALL AT THE END", e)' "$here" > "$work/rows" 2>&1
 expect "each item is printed when it is known, so a check cut off says how far it came" 0 0 "^MISSING must" "$(cat "$work/rows")"
 
 exit "$fail"
+# Round 2, N3: native's binary is saved with its hash when capture A starts, and again at the end when the hash changed.
+mkbin() { # mkbin HOME : a home whose native process 77 runs the build in run-bin
+  node_home "${1##*/}"; mkdir -p "$1/proc/77" "$1/session1"
+  printf '#!/bin/sh\necho build-1\n' > "$1/run-bin"; chmod +x "$1/run-bin"; ln -s "$1/run-bin" "$1/proc/77/exe"
+}
+b3="$work/bin3"; mkbin "$b3"
+nb='PROC="$HOME/proc"; native_pid() { echo 77; }; last_height() { echo 5; }; '
+out="$(fn "$b3" "$nb"'touch "$SESSION_DIR/synced.marker"; capture_start')"
+grep -q build-1 "$b3/session1/hl-node.bin" 2> /dev/null && ok "native's binary is saved when capture A starts" || bad "native's binary is saved when capture A starts"
+sum1="$(shasum -a 256 "$b3/run-bin" | cut -d' ' -f1)"
+grep -q "^$sum1  .*capture-A" "$b3/session1/binary-hash.txt" 2> /dev/null && ok "with its hash" || bad "with its hash: $(cat "$b3/session1/binary-hash.txt" 2> /dev/null)"
+printf '#!/bin/sh\necho build-2\n' > "$b3/run-bin"
+echo "aaa  x" > "$b3/session1/binary-hash.txt.tmp"; rm "$b3/session1/binary-hash.txt.tmp"
+out="$(fn "$b3" 'final_hash')"
+grep -q build-1 "$b3/session1/hl-node.bin" && ok "an upgraded native does not replace the copy from the start of capture A" || bad "an upgraded native does not replace the copy from the start of capture A"
+grep -q build-2 "$b3/session1/hl-node.end.bin" 2> /dev/null && ok "the build at the end is saved apart" || bad "the build at the end is saved apart"
+expect "and the note says which belongs to the state files" 0 0 "hl-node.bin.*state files.*hl-node.end.bin" "$(tr '\n' ' ' < "$b3/session1/binary-note.txt" 2> /dev/null)"
+b4="$work/bin4"; mkbin "$b4"
+fn "$b4" "$nb"'touch "$SESSION_DIR/synced.marker"; capture_start' > /dev/null
+fn "$b4" 'final_hash' > /dev/null
+[ ! -e "$b4/session1/hl-node.end.bin" ] && ok "a native that stayed has no second copy" || bad "a native that stayed has no second copy"
+expect "and its note says that it is the same" 0 0 "same" "$(cat "$b4/session1/binary-note.txt" 2> /dev/null)"
+
