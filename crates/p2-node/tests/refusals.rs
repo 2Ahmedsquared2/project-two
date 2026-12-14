@@ -3,9 +3,10 @@
 //! with `scripts/refusal_scan.py`; the users are made up.
 #![allow(clippy::unwrap_used)]
 
-use hl_node_convert::node::BookDiff;
+use hl_node_convert::node::{BookDiff, NodeSide};
+use hl_node_convert::snapshot::{CoinBook, L4Snapshot, SnapshotOrder};
 use p2_node::engine::{ActionResult, Engine, UserAction};
-use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine};
+use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
 use serde_json::{json, Value};
 
 const B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -27,8 +28,8 @@ const ASSETS: [(u32, u32); 12] = [
     (200_014, 3),
 ];
 
-fn engine() -> HlExecEngine {
-    let grids: Vec<AssetGrid> = ASSETS
+fn grids() -> Vec<AssetGrid> {
+    ASSETS
         .iter()
         .map(|&(asset, sz_decimals)| {
             let spot = (10_000..100_000).contains(&asset);
@@ -38,8 +39,11 @@ fn engine() -> HlExecEngine {
             }))
             .unwrap()
         })
-        .collect();
-    HlExecEngine::try_new(&grids).unwrap()
+        .collect()
+}
+
+fn engine() -> HlExecEngine {
+    HlExecEngine::try_new(&grids()).unwrap()
 }
 
 fn run(e: &mut HlExecEngine, user: Option<&str>, action: &Value) -> (ActionResult, Vec<BookDiff>) {
@@ -541,4 +545,65 @@ fn a_vault_order_with_a_builder_is_undecided() {
     let out = e.execute_block(1_000_000_000, &[ua]);
     assert_eq!(out.results, [ActionResult::Unsupported]);
     assert_eq!(e.undecided_legs().collect::<Vec<_>>(), [(NO_APPROVAL, 1)]);
+}
+
+/// An engine that starts from native's snapshot refuses like an empty one.
+#[test]
+fn the_refusals_hold_on_an_engine_built_from_a_snapshot() {
+    let ask = SnapshotOrder {
+        coin: None,
+        user: B.into(),
+        side: NodeSide::Ask,
+        limit_px: "50000.0".into(),
+        sz: "1.0".into(),
+        oid: 7,
+        is_trigger: false,
+        cloid: None,
+        timestamp_ms: Some(1),
+        reduce_only: false,
+    };
+    let snap = L4Snapshot {
+        height: 5,
+        books: vec![CoinBook {
+            coin: "C0".into(),
+            bids: vec![],
+            asks: vec![ask],
+        }],
+    };
+    let (mut e, report) =
+        HlExecEngine::from_snapshot(&grids(), &snap, 5, &NextOid::given(8)).unwrap();
+    assert_eq!(report.loaded, 1);
+
+    // Tick, lot, zero size and minimum value; only the last spends an oid (8).
+    for (px, sz, text) in [
+        (
+            "47845.1",
+            "0.51522",
+            "Price must be divisible by tick size. asset=0",
+        ),
+        ("46839.1", "0.001046", "Order has invalid size."),
+        ("46839", "0", "Order has zero size."),
+        (
+            "47786",
+            "0.00005",
+            "Order must have minimum value of $10. asset=0",
+        ),
+    ] {
+        let (r, d) = run(&mut e, Some(A), &order(&[leg(0, true, px, sz, "Gtc")]));
+        assert_eq!(r, statuses(&json!([{ "error": text }])));
+        assert_eq!(d, []);
+    }
+    // A small order that meets the loaded ask: without and with a reference.
+    let small = order(&[leg(0, true, "50000", "0.0003", "Ioc")]);
+    assert_eq!(run(&mut e, Some(A), &small).0, ActionResult::Unsupported);
+    run(&mut e, None, &prices(&json!([["1", "50000"]])));
+    let (r, _) = run(&mut e, Some(A), &small);
+    let filled = json!([{"filled":{"totalSz":"0.0003","avgPx":"50000.0","oid":10}}]);
+    assert_eq!(r, statuses(&filled));
+    // Builder fees.
+    assert!(!builder_runs(&mut e, 10));
+    assert!(e.approve_builder(A, B, 10));
+    assert!(builder_runs(&mut e, 10));
+    let names: Vec<_> = e.undecided_legs().collect();
+    assert_eq!(names, [(NO_APPROVAL, 1), (NO_REF, 1)]);
 }
