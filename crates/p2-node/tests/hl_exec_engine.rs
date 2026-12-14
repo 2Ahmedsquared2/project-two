@@ -128,6 +128,38 @@ fn resync_loads_native_state() {
     assert_eq!(d[0].oid, 7);
 }
 
+/// A native diff that does not fit our book is drift: it must reach the
+/// report's `resync errors`, not be applied.
+#[test]
+fn resync_counts_a_diff_that_does_not_fit_the_book() {
+    let mut e = engine();
+    run(&mut e, A, &order(true, "100", "0.01", "Gtc"));
+    e.execute_block(2_000_000_000, &[]);
+    let native: Vec<BookDiff> = serde_json::from_value(json!([{"user":A,"oid":0,"coin":"BTC","px":"100.0","side":"B","raw_book_diff":{"update":{"origSz":"0.02","newSz":"0.005"}}}])).unwrap();
+    e.resync(6, &native);
+    assert_eq!(e.resync_errors(), 1);
+}
+
+/// The two known gaps after a resync (see the module docs): never a guess,
+/// the block is Unsupported or its oid differs.
+#[test]
+fn resync_knows_no_cloid_and_no_oid_that_did_not_rest() {
+    let mut e = engine();
+    let cloid = "0x0000000000000000000000000000abcd";
+    let mut o = order(true, "100", "0.01", "Gtc");
+    o["orders"][0]["c"] = json!(cloid);
+    let (_, native) = run(&mut e, A, &o);
+    e.resync(5, &native);
+    assert_eq!(e.resync_errors(), 0);
+    let by_cloid = json!({"type":"cancelByCloid","cancels":[{"asset":0,"cloid":cloid}]});
+    assert_eq!(run(&mut e, A, &by_cloid).0, ActionResult::Unsupported);
+    // An IOC that fills nothing spends oid 1; the block has no diff to show it.
+    run(&mut e, B, &order(false, "200", "0.01", "Ioc"));
+    e.resync(6, &[]);
+    let (_, d) = run(&mut e, B, &order(false, "200", "0.01", "Gtc"));
+    assert_eq!(d[0].oid, 1);
+}
+
 #[test]
 fn statuses_echo_cloid_and_print_whole_sizes_like_native() {
     let mut e = engine();

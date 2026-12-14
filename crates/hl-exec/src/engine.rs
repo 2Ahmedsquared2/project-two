@@ -104,19 +104,33 @@ pub enum LoadError {
     DuplicateOid(Oid),
     /// A book operation failed (zero size, crossed, overflow).
     Book(Oid, BookError),
+    /// The oid to assign next is at or below a resting oid (`resting` is the
+    /// largest): the engine would reach it and refuse valid orders.
+    NextOidTooLow {
+        /// The oid counter the snapshot asks for.
+        next: Oid,
+        /// The largest resting oid.
+        resting: Oid,
+    },
 }
 
-/// Why [`Engine::resync`] could not apply a native diff. The engine is then
-/// in an unspecified (but invariant-respecting) state: reload it.
+/// Why [`Engine::resync`] could not apply a native diff (the `usize` is its
+/// index). The engine is then back at the start of the block; see there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResyncError {
     /// The diff's asset is not in the table.
     UnknownAsset(usize, Asset),
     /// A `New` for an oid that already rests.
     DuplicateOid(usize, Oid),
+    /// A `New` with the largest possible oid: none is left to assign next.
+    NoOidLeft(usize, Oid),
     /// An `Update` / `Remove` for an oid that does not rest.
     UnknownOid(usize, Oid),
-    /// A book operation failed.
+    /// An `Update` to size 0 (a full fill) whose `Remove` does not follow in
+    /// the same block.
+    FilledNotRemoved(usize, Oid),
+    /// A book operation failed, or the diff's `orig`, price, side or user is
+    /// not the resting order's: our book had already drifted from native's.
     Book(usize, Oid, BookError),
 }
 
@@ -203,7 +217,8 @@ impl Engine {
 
     /// Load the resting orders of an `l4Snapshots` (each side in the
     /// snapshot's queue order: front of queue first). `next_oid` is the oid
-    /// native will assign next, if known (else one past the largest oid).
+    /// native will assign next, if known (else one past the largest oid); it
+    /// must be above every resting oid.
     pub fn from_l4_snapshot(
         assets: &[Asset],
         orders: impl IntoIterator<Item = RestingOrder>,
@@ -249,6 +264,12 @@ impl Engine {
             b.begin();
         }
         e.next_oid = next_oid.map_or(max.saturating_add(1), |o| o.0);
+        if !e.oids.is_empty() && e.next_oid <= max {
+            return Err(LoadError::NextOidTooLow {
+                next: Oid(e.next_oid),
+                resting: Oid(max),
+            });
+        }
         e.block_start_oid = e.next_oid;
         Ok(e)
     }
@@ -389,6 +410,20 @@ impl Engine {
         let start = status_idx(&self.out.statuses);
         let mut unsupported = false;
         if expires_after.is_some_and(|ea| ea < block_time_ms) {
+            // No leg takes an oid, so every hint is a mismatch.
+            match *a {
+                UserAction::Order { orders, .. } => {
+                    for o in orders {
+                        self.no_oid(o.oid_hint);
+                    }
+                }
+                UserAction::Modify { modifies, .. } => {
+                    for m in modifies {
+                        self.no_oid(m.order.oid_hint);
+                    }
+                }
+                UserAction::Cancel { .. } | UserAction::Noop | UserAction::Unsupported(_) => {}
+            }
             return ActionResponse {
                 start,
                 end: start,
@@ -689,7 +724,32 @@ impl Engine {
     /// native raw book diffs, in order) instead, so a replay can continue
     /// from native's book after a mismatch. The oid counter is set past the
     /// largest new oid in `native` (or restored to the block start).
+    ///
+    /// Every `Update` and `Remove` is compared with the order it changes
+    /// (user, side, price, and `orig` against the current size), and an
+    /// `Update` to 0 needs its `Remove` later in `native`. A difference means
+    /// that our book was not native's before this block.
+    ///
+    /// All or nothing: after an error none of `native` is applied and the
+    /// engine (books, cloid index, oid counter) is exactly where the block
+    /// started. That book is consistent but known to differ from native's, or
+    /// `native` is malformed: reload a snapshot, or call `resync` again with
+    /// corrected diffs. Do not count later blocks as compared with native.
+    ///
+    /// # Errors
+    /// The first diff that does not fit the book; see [`ResyncError`].
     pub fn resync(&mut self, native: &[BookDiff]) -> Result<(), ResyncError> {
+        self.undo_block();
+        let r = self.apply_native(native);
+        if r.is_err() {
+            self.undo_block();
+        }
+        r
+    }
+
+    /// Undo every book, cloid index and oid counter change since the block
+    /// started.
+    fn undo_block(&mut self) {
         let Self {
             books,
             touched,
@@ -698,15 +758,21 @@ impl Engine {
             cloid_journal,
             ..
         } = self;
+        let mut back: Vec<(Oid, u32, u32)> = Vec::new();
         for &b in touched.iter() {
             books[ix(b)].rollback(|r| match r {
                 Restored::Unrested(n) => {
                     oids.remove(&n.oid);
                 }
-                Restored::Back(n, slot) => {
-                    oids.insert(n.oid, (b, slot));
-                }
+                Restored::Back(n, slot) => back.push((n.oid, b, slot)),
             });
+        }
+        // Native's diffs can move an oid between books and back, so which
+        // orders rest is known only once every book is rolled back.
+        for (oid, b, slot) in back {
+            if books[ix(b)].node(slot).is_some_and(|n| n.oid == oid) {
+                oids.insert(oid, (b, slot));
+            }
         }
         // Undo the block's cloid index changes newest first, so an entry a
         // new order overwrote comes back too.
@@ -717,6 +783,33 @@ impl Engine {
             };
         }
         self.next_oid = self.block_start_oid;
+    }
+
+    /// The resting order an `Update` or `Remove` names, if user, side and
+    /// price are the order's own.
+    fn named_by(&self, i: usize, b: u32, d: &BookDiff) -> Result<(u32, Sz), ResyncError> {
+        let &(_, slot) = self
+            .oids
+            .get(&d.oid)
+            .filter(|&&(ob, _)| ob == b)
+            .ok_or(ResyncError::UnknownOid(i, d.oid))?;
+        let n = self.books[ix(b)].raw_node(slot);
+        let wrong = if n.user != d.user {
+            BookError::UserMismatch
+        } else if n.side != d.side {
+            BookError::SideMismatch
+        } else if n.px != d.px {
+            BookError::PxMismatch
+        } else {
+            return Ok((slot, n.sz));
+        };
+        Err(ResyncError::Book(i, d.oid, wrong))
+    }
+
+    fn apply_native(&mut self, native: &[BookDiff]) -> Result<(), ResyncError> {
+        // Orders updated to 0 whose `Remove` has not come yet, with the index
+        // of that update. Allocates only when a block has a full fill.
+        let mut filled: HashMap<Oid, usize, Fx> = HashMap::default();
         for (i, d) in native.iter().enumerate() {
             let b = *self
                 .by_asset
@@ -728,6 +821,8 @@ impl Engine {
                     if self.oids.contains_key(&d.oid) {
                         return Err(ResyncError::DuplicateOid(i, d.oid));
                     }
+                    let after = d.oid.0.checked_add(1);
+                    let after = after.ok_or(ResyncError::NoOidLeft(i, d.oid))?;
                     let anchor = match insert_before {
                         Some(a) => Some(
                             self.oids
@@ -754,36 +849,42 @@ impl Engine {
                         )
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
                     self.index_rest(b, slot, d.user, d.cloid, d.oid);
-                    self.next_oid = self.next_oid.max(d.oid.0.saturating_add(1));
+                    self.next_oid = self.next_oid.max(after);
                 }
-                // Native writes a full fill as `update` to 0 then `remove`:
-                // the remove that follows takes the order out.
-                DiffKind::Update { new: Sz(0), .. } => {}
-                DiffKind::Update { new, .. } => {
-                    let &(ob, slot) = self
-                        .oids
-                        .get(&d.oid)
-                        .filter(|&&(ob, _)| ob == b)
-                        .ok_or(ResyncError::UnknownOid(i, d.oid))?;
-                    self.books[ix(ob)]
+                DiffKind::Update { orig, new } => {
+                    let (slot, sz) = self.named_by(i, b, d)?;
+                    if let Some(&at) = filled.get(&d.oid) {
+                        return Err(ResyncError::FilledNotRemoved(at, d.oid));
+                    }
+                    if orig != sz {
+                        return Err(ResyncError::Book(i, d.oid, BookError::OrigMismatch));
+                    }
+                    if new == Sz(0) {
+                        // Native writes a full fill as `update` to 0, then
+                        // `remove` after the taker's whole run: that remove
+                        // takes the order out.
+                        filled.insert(d.oid, i);
+                        continue;
+                    }
+                    self.books[ix(b)]
                         .resize(slot, new)
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
                 }
                 DiffKind::Remove => {
-                    let &(ob, slot) = self
-                        .oids
-                        .get(&d.oid)
-                        .filter(|&&(ob, _)| ob == b)
-                        .ok_or(ResyncError::UnknownOid(i, d.oid))?;
-                    let n = *self.books[ix(ob)].raw_node(slot);
-                    self.unindex(d.oid, n.user);
-                    self.books[ix(ob)]
+                    let (slot, _) = self.named_by(i, b, d)?;
+                    filled.remove(&d.oid);
+                    self.unindex(d.oid, d.user);
+                    self.books[ix(b)]
                         .remove(slot)
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
                 }
             }
         }
-        Ok(())
+        // The earliest one, so the answer does not depend on map order.
+        match filled.into_iter().min_by_key(|&(_, i)| i) {
+            Some((oid, i)) => Err(ResyncError::FilledNotRemoved(i, oid)),
+            None => Ok(()),
+        }
     }
 
     /// Set the oid counter (e.g. from native's next response after a resync
@@ -821,6 +922,9 @@ fn book_reject(e: BookError) -> RejectReason {
         BookError::Crossed
         | BookError::AnchorMismatch
         | BookError::UnknownSlot
-        | BookError::OrigMismatch => RejectReason::DuplicateOid,
+        | BookError::OrigMismatch
+        | BookError::PxMismatch
+        | BookError::SideMismatch
+        | BookError::UserMismatch => RejectReason::DuplicateOid,
     }
 }

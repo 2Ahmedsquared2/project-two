@@ -69,6 +69,12 @@ pub enum BookError {
     UnknownSlot,
     /// An update's `orig` is not the order's current size.
     OrigMismatch,
+    /// An update or remove names another price than the order's.
+    PxMismatch,
+    /// An update or remove names the other side.
+    SideMismatch,
+    /// An update or remove names another owner.
+    UserMismatch,
     /// More than `u32::MAX - 1` orders or levels.
     CapacityExhausted,
 }
