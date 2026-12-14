@@ -18,6 +18,7 @@ fn user(n: u8) -> String {
 
 fn grid() -> AssetGrid {
     AssetGrid {
+        usdc_quote: false,
         asset: 0,
         coin: "BTC".into(),
         px_decimals: 1,
