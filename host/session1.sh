@@ -15,9 +15,6 @@
 # Writes only under $SESSION1_DIR (default $HOME/session1). A stop condition
 # stops native, packs what was captured (step 7; before the tip only the small
 # records) and exits 3. A pack that fails exits 4 and leaves the raw files.
-# Written for hl-node-convert as in PR 111 (strict about gaps by default,
-# --allow-gaps relaxes it). On a build without --allow-gaps (this base) it
-# passes --no-gaps instead, which asks for the same thing.
 set -euo pipefail
 
 # ---- limits (the plan's section 4; changing one is a commit with a reason) ----
@@ -38,11 +35,24 @@ MAJFLT_PER_MIN=1000     # native major faults per 60 s that count as "rising", w
 MAJFLT_STREAK_STOP=3    # this many such stretches of 60 s or more in a row stop the session
 TIP_LAG_S=10            # at the tip: wall clock now minus the node's L1 time under this, 3 polls in a row
 TIP_EARLY_S=-2          # and not under this: clocks differ a little, more than that is a wrong clock
-LINE_LAG_S=60           # the newest written block may be this old at the tip (native buffers its files)
+LINE_LAG_S=60           # the newest written block may be this old at the tip (every line is flushed: --disable-output-file-buffering)
 CAPTURE_A_MIN=120
 STALL_STOP_MIN=5        # stop condition: capture A without a new, recent block for this long
 STOP_WAIT_S=300         # native gets this long to stop before the pack goes on without it
 MAX_RECORD_BYTES=50000000 # a larger file is not a small record: it stays out of records.tgz
+SNAP_LATER_BLOCKS=10000 # a third book snapshot this long after the first
+SNAP_END_MIN=5          # and a fourth this long before the end of capture A
+SNAP_TIMEOUT_S=120      # one snapshot request; under STALL_STOP_MIN, so that it never looks like a stall
+PAIR_WAIT_S=180         # 500 blocks are under a minute at the tip; after this the second one is taken anyway
+# Replay window. Memory, not time, is the limit: 'p2-node replay' took about 15 KB
+# per action on generated blocks; at 930 actions a block that is an ESTIMATED 14 MB
+# per block, so 500 blocks are about 7 GB and 10,000 (140 GB) cannot fit in 61 GB.
+REPLAY_BLOCKS=500
+REPLAY_MAX_BLOCKS=1000  # the second snapshot may come late; a longer window is refused
+REPLAY_WARM_BLOCKS=100  # the paced pass counts none of these
+TOOL_MEM_MB=24000       # cap of each step 6 tool; less when less is available
+# Seconds for each step 6 tool. With KILL_S each and STOP_WAIT_S they fit B6.
+T_GRIDS=30 T_CUT=240 T_REPLAY=480 T_CONVERT=180 T_BOOKS=120 T_CENSUS=180 T_L4=120 KILL_S=10
 TEST_B_WINDOW_MIN=10
 TEST_A_RECORD_MIN=30
 
@@ -53,9 +63,9 @@ TOTAL_BUDGET=$((B1 + B2 + B3 + B4 + B5 + B6 + B7))
 # Whether native accepts --batch-by-block with --stream-with-block-info is
 # UNCONFIRMED (the README is silent), so neither set uses the second flag.
 FLAGS_A=(--write-order-statuses --write-raw-book-diffs --write-fills --write-misc-events
-  --batch-by-block --replica-cmds-style actions-and-responses --serve-info)
+  --batch-by-block --replica-cmds-style actions-and-responses --serve-info --disable-output-file-buffering)
 FLAGS_B=(--write-raw-book-diffs --write-fills
-  --batch-by-block --replica-cmds-style actions-and-responses --serve-info)
+  --batch-by-block --replica-cmds-style actions-and-responses --serve-info --disable-output-file-buffering)
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$here/.." && pwd)"
@@ -148,7 +158,7 @@ cmd_bg() { # cmd_bg UNIT CMD... : start native
 }
 detach() { # detach ARGS... : this script again, with ARGS, as the unit session1
   local v e=("SESSION1_DIR=$SESSION_DIR")
-  for v in SESSION1_HL_HOME SESSION1_VISOR SESSION1_HL_NODE SESSION1_GRIDS; do
+  for v in SESSION1_HL_HOME SESSION1_VISOR SESSION1_HL_NODE; do
     if [ -n "${!v:-}" ]; then e+=("$v=${!v}"); fi
   done
   mkdir -p "$SESSION_DIR"
@@ -371,13 +381,28 @@ sync_verdict() { # sync_verdict GAINED_S WALL_S LAG_S ELAPSED_S : print speed an
   printf ', %d min left, %d min in all\n' $(((left + 59) / 60)) $((($4 + left + 59) / 60))
   (($4 + left <= SYNC_STOP_MIN * 60))
 }
+newest_height() { # newest_height FIND-TEST... : the largest height that names a state or replica_cmds file
+  { find "$HL_HOME/data/replica_cmds" "$HL_HOME/data/periodic_abci_states" -type f "$@" 2> /dev/null || true; } |
+    sed -n 's|.*/\([0-9][0-9]*\)\(\.rmp\)\{0,1\}$|\1|p' | sort -n | tail -n1
+}
+files_moved() { # did native write a state or replica_cmds file above every height from before this start
+  local new old
+  new="$(newest_height -newer "$SESSION_DIR/sync.marker")"
+  old="$(newest_height ! -newer "$SESSION_DIR/sync.marker")"
+  ((${new:-0} > ${old:-0}))
+}
+SYNC_BLIND=0 # 1 = blocks are applied, but there are no block times to measure
 SYNC_T="" SYNC_B="" SYNC_LAST="" # window start (s since boot), block time there (ms), newest block time seen (ms)
 sync_watch() { # sync_watch BLOCK_MS|none WAITED_S : at every poll of the sync
   local b="$1" now wall behind line rc=0
   now="$(uptime_s)"
   if [ "$b" = none ]; then
     if [ -z "$SYNC_LAST" ]; then
-      if (($2 >= SYNC_FIRST_BLOCK_MIN * 60)); then halt "no block was applied in the first ${SYNC_FIRST_BLOCK_MIN} min"; fi
+      if ((SYNC_BLIND == 0)) && files_moved; then
+        SYNC_BLIND=1
+        put sync-time.txt "after $(($2 / 60)) min: height $(newest_height -newer "$SESSION_DIR/sync.marker") is written but node_fast_block_times has no line: the speed cannot be projected, the ${SYNC_STOP_MIN} min limit decides"
+      fi
+      if ((SYNC_BLIND == 0 && $2 >= SYNC_FIRST_BLOCK_MIN * 60)); then halt "no block was applied in the first ${SYNC_FIRST_BLOCK_MIN} min"; fi
       return 0
     fi
     b="$SYNC_LAST" # a reading that fails counts as no progress, so a dead node shows
@@ -465,12 +490,6 @@ link_new_states() { # keep every periodic_abci_states file written since capture
       ln "$f" "$SESSION_DIR/abci/$(basename "$f")" 2> /dev/null || cp "$f" "$SESSION_DIR/abci/$(basename "$f")"
     fi
   done < <(files_since "$HL_HOME/data/periodic_abci_states" "$SESSION_DIR/capture-A.start")
-}
-
-have_flag() { # have_flag BINARY FLAG : does the built tool's usage text mention the flag
-  local out
-  out="$("$1" 2>&1 < /dev/null || true; "$1" --help 2>&1 < /dev/null || true)"
-  grep -q -- "$2" <<< "$out"
 }
 
 # ================= preflight =================
@@ -636,6 +655,7 @@ step1() {
   fi
   check "disk free is at least ${MIN_FREE_GB} GB on the data volume" check_stops
   check "MemAvailable is at least ${MIN_AVAIL_MB} MB" check_stops
+  check "the commit this runs from: git rev-parse HEAD, into steps.log" log_commit
   cmd free -m
   cmd df -h "$HL_HOME"
   cmd nproc
@@ -644,6 +664,8 @@ step1() {
   note "--hugepages 0: our side runs nothing timed in this session, so no memory is taken from native (risk 5)"
   put steps.log "step 1 end"
 }
+
+log_commit() { put steps.log "commit $(git -C "$REPO_DIR" rev-parse HEAD 2> /dev/null || echo unknown)"; }
 
 step1_preflight() { if ! (preflight); then refuse_session; fi; }
 
@@ -686,7 +708,7 @@ step2() {
   check "record sha256 and version of the running binary" record_hash start
   unconfirmed "hl-node --version prints a version; check: read binary-version.txt. If empty, record the output of 'hl-node --help' by hand"
   check "wait for the tip: lag under ${TIP_LAG_S} s on 3 polls in a row; warn at ${SYNC_WARN_MIN} min, STOP at ${SYNC_STOP_MIN} min" wait_sync
-  note "early stop: no block applied in ${SYNC_FIRST_BLOCK_MIN} min; or, every ${SYNC_WINDOW_MIN} min from the first one, a speed of 1 or less or a projection over ${SYNC_STOP_MIN} min"
+  note "early stop: no block applied in ${SYNC_FIRST_BLOCK_MIN} min; or, every ${SYNC_WINDOW_MIN} min from the first one, a speed of 1 or less or a projection over ${SYNC_STOP_MIN} min. With new state or replica_cmds heights but no block times only the ${SYNC_STOP_MIN} min limit stops"
   check "the release build: its state is recorded; a failed one stops neither the sync nor the capture" record_build
   put steps.log "step 2 end"
 }
@@ -712,9 +734,9 @@ step3() {
   manual_height_check
   check "p2-node native-times reads a line written in this session (recorded in accept.txt; the raw file is kept either way)" accept_native_times
   check "every hourly file grows over 60 s: node_order_statuses node_raw_book_diffs node_fills misc_events node_fast_block_times" accept_growth
-  unconfirmed "node_fast_block_times is written under flag set A and lives in ${HL_HOME}/data/node_fast_block_times/hourly/{date}/{hour}; check: 'ls ${HL_HOME}/data' in the first 10 minutes. The earlier node that produced the first 2000 blocks ran with --stream-with-block-info and --disable-output-file-buffering and wrote it; if it is absent here the session stops (nothing to compare with)"
-  unconfirmed "the local info server answers meta and spotMeta; check: the next command. If not, the public info API is used and the file says so"
-  check "write meta.json from the local info server (fallback: public API)" write_meta
+  unconfirmed "node_fast_block_times is written under flag set A and lives in ${HL_HOME}/data/node_fast_block_times/hourly/{date}/{hour}; check: 'ls ${HL_HOME}/data' in the first 10 minutes. An earlier node that also had --stream-with-block-info wrote it; if it is absent here the session stops (nothing to compare with)"
+  unconfirmed "the local info server answers meta per dex; check: meta-source.txt. An answer it does not give comes from the public API and is named there"
+  check "keep the info answers (info-*.json) and write meta.json from them" write_meta
   check "memory headroom and native major faults written to memory-start.txt" write_memory_start
   put steps.log "step 3 end"
 }
@@ -761,18 +783,28 @@ accept_growth() {
   check_stops
 }
 
-write_meta() {
-  local m s src=local
-  m="$(curl -s -m 60 -X POST "$INFO_URL" -H 'content-type: application/json' -d '{"type":"meta"}')" || m=""
-  s="$(curl -s -m 60 -X POST "$INFO_URL" -H 'content-type: application/json' -d '{"type":"spotMeta"}')" || s=""
-  if [ -z "$m" ] || [ -z "$s" ]; then
+info_answer() { # info_answer NAME BODY : keep the answer as info-NAME.json, local first, public as the fallback
+  local a src=local
+  a="$(curl -s -f -m 20 -X POST "$INFO_URL" -H 'content-type: application/json' -d "$2")" || a=""
+  if [ -z "$a" ] || [ "$a" = null ]; then
     src=public
-    m="$(curl -s -m 60 -X POST https://api.hyperliquid.xyz/info -H 'content-type: application/json' -d '{"type":"meta"}')"
-    s="$(curl -s -m 60 -X POST https://api.hyperliquid.xyz/info -H 'content-type: application/json' -d '{"type":"spotMeta"}')"
+    a="$(curl -s -f -m 20 -X POST https://api.hyperliquid.xyz/info -H 'content-type: application/json' -d "$2")" || a=""
   fi
-  printf '{"meta":%s,"spotMeta":%s}\n' "$m" "$s" > "$SESSION_DIR/meta.json"
-  put meta-source.txt "meta.json from the $src info API at $(date -u +%FT%TZ)" > /dev/null
+  if [ -z "$a" ]; then src="NO"; fi
+  printf '%s\n' "$a" > "$SESSION_DIR/info-$1.json"
+  put meta-source.txt "info-$1.json: $src answer, $(date -u +%FT%TZ)" > /dev/null
 }
+write_meta() {
+  local d
+  info_answer meta '{"type":"meta"}'
+  info_answer spotMeta '{"type":"spotMeta"}'
+  info_answer perpDexs '{"type":"perpDexs"}'
+  for d in $(input_py dexs "$SESSION_DIR/info-perpDexs.json" || true); do
+    info_answer "meta-$d" "{\"type\":\"meta\",\"dex\":\"$d\"}"
+  done
+  printf '{"meta":%s,"spotMeta":%s}\n' "$(cat "$SESSION_DIR/info-meta.json")" "$(cat "$SESSION_DIR/info-spotMeta.json")" > "$SESSION_DIR/meta.json"
+}
+input_py() { python3 -I "$here/session1_input.py" "$@"; }
 
 write_memory_start() {
   {
@@ -786,6 +818,10 @@ write_memory_start() {
 step4() {
   step_begin 4 "Capture A: flag set A, ${CAPTURE_A_MIN} min at the tip" "$B4"
   check "start the window, or continue the one an earlier run of this step started (capture-A.start is written once)" capture_start
+  plan curl -X POST "$INFO_URL" -d "$(snapshot_body "$SESSION_DIR/l4/<label>.part")"
+  check "book snapshots: one now and one ${REPLAY_BLOCKS} blocks later (the replay pair)" snapshot_pair
+  note "a third ${SNAP_LATER_BLOCKS} blocks after the first and a fourth ${SNAP_END_MIN} min before the end; all are kept, with the wall time of each in snapshots.txt, since a snapshot may slow native"
+  unconfirmed "fileSnapshot is answered when the file is complete; check: snapshots.txt. A file without height or end is kept as .bad and recorded"
   note "expected files: see the capture table in docs/bench/SESSION1.md; periodic_abci_states files are hard-linked into ${SESSION_DIR}/abci as they appear (the node may prune them)"
   check "until ${CAPTURE_A_MIN} min after capture-A.start: every minute the stop conditions and a new block under ${LINE_LAG_S} s old, STOP after ${STALL_STOP_MIN} min without one; every 5 minutes new state files are linked" capture_wait
   cmd touch "$SESSION_DIR/capture-A.end"
@@ -803,6 +839,51 @@ capture_start() {
     echo $(($(now_ms) / 1000)) > "$f"
     put capture-A.txt "start $(date -u +%FT%TZ) height $(last_height)"
   fi
+}
+
+snapshot_body() { # snapshot_body OUT : the README's fileSnapshot request
+  printf '{"type":"fileSnapshot","request":{"type":"l4Snapshots","includeUsers":true,"includeTriggerOrders":false},"outPath":"%s","includeHeightInOutput":true}' "$1"
+}
+SNAP_H="" SNAP_LATER=0 SNAP_END=0
+take_snapshot() { # take_snapshot LABEL : l4/LABEL-<height in the file>.json; sets SNAP_H, empty when it failed
+  local tmp="$SESSION_DIR/l4/$1.part" t0 ms rc=0
+  SNAP_H=""
+  mkdir -p "$SESSION_DIR/l4"
+  t0="$(now_ms)"
+  curl -s -f -m "$SNAP_TIMEOUT_S" -X POST "$INFO_URL" -H 'content-type: application/json' -d "$(snapshot_body "$tmp")" > /dev/null || rc=$?
+  ms=$(($(now_ms) - t0))
+  if ((rc == 0)) && [ -s "$tmp" ] && [ "$(tail -c 8 "$tmp" | tr -d '[:space:]' | tail -c 2)" = "]]" ]; then
+    SNAP_H="$(head -c 60 "$tmp" | sed -n '1s/^[[:space:]]*\[[[:space:]]*\([0-9][0-9]*\)[[:space:]]*,.*/\1/p')"
+  fi
+  if [ -n "$SNAP_H" ]; then
+    mv "$tmp" "$SESSION_DIR/l4/$1-$SNAP_H.json"
+    put snapshots.txt "$1 height $SNAP_H wall_ms $ms at $(date -u +%FT%TZ)"
+  else
+    if [ -e "$tmp" ]; then mv "$tmp" "$SESSION_DIR/l4/$1.bad"; fi
+    put snapshots.txt "$1 FAILED (curl exit $rc, or no height or end in the file) wall_ms $ms"
+  fi
+}
+snapshot_pair() { # the window of the replay: l4/PAIR holds the two heights written in the files
+  local h0 h t0
+  if [ -s "$SESSION_DIR/l4/PAIR" ]; then return 0; fi
+  take_snapshot start
+  h0="$SNAP_H"
+  if [ -z "$h0" ]; then return 0; fi
+  t0="$(uptime_s)"
+  while (($(uptime_s) - t0 < PAIR_WAIT_S)); do
+    h="$(last_height)"
+    if ((${h:-0} >= h0 + REPLAY_BLOCKS)); then break; fi
+    sleep 5
+  done
+  take_snapshot second
+  if [ -n "$SNAP_H" ]; then echo "$h0 $SNAP_H" > "$SESSION_DIR/l4/PAIR"; fi
+}
+snapshot_due() { # snapshot_due NOW END : the third and the fourth, once each
+  local h0="" h
+  if [ -s "$SESSION_DIR/l4/PAIR" ]; then h0="$(cut -d' ' -f1 "$SESSION_DIR/l4/PAIR")"; fi
+  h="$(last_height)"
+  if ((SNAP_LATER == 0)) && [ -n "$h0" ] && ((${h:-0} >= h0 + SNAP_LATER_BLOCKS)); then SNAP_LATER=1; take_snapshot later; fi
+  if ((SNAP_END == 0 && $2 - $1 <= SNAP_END_MIN * 60)); then SNAP_END=1; take_snapshot end; fi
 }
 
 capture_wait() {
@@ -832,6 +913,7 @@ capture_wait() {
     fi
     prev="$b"
     if ((i % 5 == 0)); then link_new_states; fi
+    snapshot_due "$now" "$end"
     i=$((i + 1))
   done
   link_new_states
@@ -917,91 +999,74 @@ test_a_rest() {
 }
 
 step6() {
-  step_begin 6 "Native stopped: census, convert with seed and check, book-check, one replay" "$B6"
+  step_begin 6 "Native stopped: grids, one short replay, convert, book-check, census" "$B6"
   check "stop native" stop_native_or_halt
-  local l4="$SESSION_DIR/l4" input="$SESSION_DIR/input"
-  note "first and last linked state files are the seed height H0 and the end height H1; their names are the heights"
-  cmd mkdir -p "$l4" "$input"
-  check "pick first and last .rmp in $SESSION_DIR/abci by height (numeric order)" pick_states
-  plan "<hl-node path from hl-node.path>" --chain "$CHAIN" translate-abci-state "<first.rmp>" "$l4/state-H0.json"
-  plan "<hl-node path from hl-node.path>" --chain "$CHAIN" translate-abci-state "<last.rmp>" "$l4/state-H1.json"
-  plan "<hl-node path from hl-node.path>" --chain "$CHAIN" compute-l4-snapshots "<first.rmp>" "$l4/seed-H0.json"
-  plan "<hl-node path from hl-node.path>" --chain "$CHAIN" compute-l4-snapshots "<last.rmp>" "$l4/check-H1.json"
-  unconfirmed "compute-l4-snapshots writes the JSON that hl-node-convert --seed reads; check: the convert command below fails with a parse error if not. Translation is done for the first and last state only"
-  plan "$BIN/hl-block" census --json "$HL_HOME/data/replica_cmds"
-  note "replica_cmds files are named by height and hold many blocks (UNCONFIRMED: check ls -l in the first minutes); the window file is the files changed since capture-A.start, joined oldest first, cut to start at H0+1"
-  check "build the window files in $input (blocks.jsonl, diffs.jsonl); a misaligned start is caught by the replay's block-time check" build_input
-  note "hl-node-convert strict about gaps: PR 111 form has no flag and --allow-gaps relaxes it; on this base --no-gaps asks for the same. The script probes the built tool's usage and picks"
-  plan "$BIN/hl-node-convert" --meta "$SESSION_DIR/meta.json" --diffs "<each hourly node_raw_book_diffs file in the window, oldest first>" \
-    --statuses "<each hourly node_order_statuses file in the window, oldest first>" --seed "$l4/seed-H0.json" --check "$l4/check-H1.json" \
-    --strict "[--no-gaps only on a build without --allow-gaps]" --out "$SESSION_DIR/node.jsonl"
-  plan "$BIN/book-check" "$SESSION_DIR/node.jsonl"
-  note "book-check on this base compares nothing if the dataset holds no book records; read its output, a pass is not read as a result until task 4 has merged"
-  plan "$BIN/p2-node" replay --blocks "$input/blocks.jsonl" --diffs "$input/diffs.jsonl" --snapshot-height "<H0>" --engine hl-exec --grids "<grids file>" --out "$SESSION_DIR/replay-out"
-  note "DEPENDS ON A LATER PR: --seed-snapshot $l4/seed-H0.json --end-snapshot $l4/check-H1.json are added to the replay command only when the built p2-node lists them in its usage; without them the run prints not like-for-like"
-  unconfirmed "the --grids file for hl-exec is a JSON array of {asset,coin,pxDecimals,szDecimals}; no tool in the repo writes it from meta.json. MISSING STEP: the replay runs only when SESSION1_GRIDS names such a file, made on the Mac beforehand from a meta.json of the same day; otherwise it is recorded as not run"
-  check "run the above with every failure recorded in step6.log instead of stopping" run_step6_tools
+  note "the window is H0 < h <= H1, the heights IN the first two snapshot files, about ${REPLAY_BLOCKS} blocks and never over ${REPLAY_MAX_BLOCKS}: memory is the limit (see REPLAY_BLOCKS)"
+  note "every tool has a timeout (with the stop of native all fit ${B6} min) and a memory cap of ${TOOL_MEM_MB} MB, or what is available less ${MIN_AVAIL_MB} MB; a failure goes to step6.log and stops nothing"
+  check "cut blocks, diffs, statuses and block times to the window; a gap, a duplicate or a missing last height is refused" build_input
+  check "run the tools" run_step6_tools
+  if ((DRY == 1)); then step6_calls "<H0>" "<H1>" "<dex>=$SESSION_DIR/info-meta-<dex>.json,..." "<coins x 1>"; fi
   put steps.log "step 6 end"
 }
 
-pick_states() {
-  local first last
-  first="$(ls "$SESSION_DIR/abci" | sed 's/\.rmp$//' | sort -n | head -n1)"
-  last="$(ls "$SESSION_DIR/abci" | sed 's/\.rmp$//' | sort -n | tail -n1)"
-  if [ -z "$first" ] || [ "$first" = "$last" ]; then halt "fewer than two state files linked: no seed and end snapshot"; fi
-  printf '%s\n%s\n' "$first" "$last" > "$SESSION_DIR/abci/HEIGHTS"
+tool() { # tool NAME SECONDS CMD... : with a time limit and a memory cap; the exit goes to step6.log, never further
+  local name="$1" secs="$2" mem rc=0
+  shift 2
+  if ((DRY == 1)); then plan "timeout -k $KILL_S $secs $*"; return 0; fi
+  mem=$(($(avail_mb) - MIN_AVAIL_MB))
+  if ((mem > TOOL_MEM_MB)); then mem="$TOOL_MEM_MB"; fi
+  if ((mem < 1000)); then put step6.log "$name: not run, only $mem MB of memory to spare"; return 0; fi
+  sudo -n systemd-run --scope --quiet --collect "--uid=$(id -u)" "--gid=$(id -g)" -p "MemoryMax=${mem}M" -p MemorySwapMax=0 -- \
+    env "HOME=$HOME" timeout -k "$KILL_S" "$secs" "$@" > "$SESSION_DIR/tool-$name.log" 2>&1 || rc=$?
+  put step6.log "$name: exit $rc (124 = time limit, 137 = killed), output in tool-$name.log"
 }
 
 build_input() {
-  local h0 f0 skip
-  h0="$(head -n1 "$SESSION_DIR/abci/HEIGHTS")"
-  files_since "$HL_HOME/data/replica_cmds" "$SESSION_DIR/capture-A.start" > "$SESSION_DIR/input/blocks.list" || true
-  files_since "$HL_HOME/data/node_raw_book_diffs" "$SESSION_DIR/synced.marker" > "$SESSION_DIR/input/diffs.list" || true
-  files_since "$HL_HOME/data/node_order_statuses" "$SESSION_DIR/synced.marker" > "$SESSION_DIR/input/statuses.list" || true
-  f0="$(head -n1 "$SESSION_DIR/input/blocks.list" | xargs -r basename)"
-  skip=$((h0 + 1 - f0))
-  if ((skip < 0)); then skip=0; fi
-  xargs -r cat < "$SESSION_DIR/input/blocks.list" | tail -n "+$((skip + 1))" > "$SESSION_DIR/input/blocks.jsonl"
-  xargs -r cat < "$SESSION_DIR/input/diffs.list" > "$SESSION_DIR/input/diffs.jsonl"
+  local in="$SESSION_DIR/input" h0 h1 d
+  mkdir -p "$in"
+  for d in blocks diffs statuses times; do : > "$in/$d.jsonl"; done # nothing from an earlier run counts
+  if [ ! -s "$SESSION_DIR/l4/PAIR" ]; then put step6.log "no snapshot pair: no window to cut or replay (snapshots.txt)"; return 0; fi
+  read -r h0 h1 < "$SESSION_DIR/l4/PAIR"
+  if ((h1 - h0 > REPLAY_MAX_BLOCKS)); then put step6.log "window refused: $((h1 - h0)) blocks, over $REPLAY_MAX_BLOCKS"; return 0; fi
+  for d in blocks:replica_cmds diffs:node_raw_book_diffs statuses:node_order_statuses times:node_fast_block_times; do
+    files_since "$HL_HOME/data/${d#*:}" "$SESSION_DIR/synced.marker" > "$in/${d%%:*}.list"
+  done
+  tool cut "$T_CUT" python3 -I "$here/session1_input.py" cut --h0 "$h0" --h1 "$h1" --lists "$in" --out "$in"
 }
 
 run_step6_tools() {
-  local first last hlnode h0 gaps log="$SESSION_DIR/step6.log" args=() f
-  first="$(head -n1 "$SESSION_DIR/abci/HEIGHTS")"
-  last="$(tail -n1 "$SESSION_DIR/abci/HEIGHTS")"
-  h0="$first"
-  hlnode="$(cat "$SESSION_DIR/hl-node.path")"
+  local first dexs="" d n hlnode
   put step6.log "$(build_state)"
-  if [ ! -x "$hlnode" ]; then put step6.log "hl-node path $hlnode not executable" > /dev/null; return 0; fi
-  gaps=--no-gaps
-  if have_flag "$BIN/hl-node-convert" --allow-gaps; then gaps=""; fi
-  {
-    "$hlnode" --chain "$CHAIN" translate-abci-state "$SESSION_DIR/abci/$first.rmp" "$SESSION_DIR/l4/state-H0.json" || echo "translate H0 failed $?"
-    "$hlnode" --chain "$CHAIN" translate-abci-state "$SESSION_DIR/abci/$last.rmp" "$SESSION_DIR/l4/state-H1.json" || echo "translate H1 failed $?"
-    "$hlnode" --chain "$CHAIN" compute-l4-snapshots "$SESSION_DIR/abci/$first.rmp" "$SESSION_DIR/l4/seed-H0.json" || echo "l4 H0 failed $?"
-    "$hlnode" --chain "$CHAIN" compute-l4-snapshots "$SESSION_DIR/abci/$last.rmp" "$SESSION_DIR/l4/check-H1.json" || echo "l4 H1 failed $?"
-    "$BIN/hl-block" census --json "$HL_HOME/data/replica_cmds" > "$SESSION_DIR/census.json" || echo "census exit $?"
-    args=(--meta "$SESSION_DIR/meta.json" --seed "$SESSION_DIR/l4/seed-H0.json" --check "$SESSION_DIR/l4/check-H1.json" --strict)
-    if [ -n "$gaps" ]; then args+=("$gaps"); fi
-    while IFS= read -r f; do if [ -n "$f" ]; then args+=(--diffs "$f"); fi; done < "$SESSION_DIR/input/diffs.list"
-    while IFS= read -r f; do if [ -n "$f" ]; then args+=(--statuses "$f"); fi; done < "$SESSION_DIR/input/statuses.list"
-    "$BIN/hl-node-convert" "${args[@]}" --out "$SESSION_DIR/node.jsonl" || echo "convert exit $?"
-    "$BIN/book-check" "$SESSION_DIR/node.jsonl" || echo "book-check exit $?"
-    local rargs=(replay --blocks "$SESSION_DIR/input/blocks.jsonl" --diffs "$SESSION_DIR/input/diffs.jsonl" --snapshot-height "$h0" --engine hl-exec --out "$SESSION_DIR/replay-out")
-    if [ -n "${SESSION1_GRIDS:-}" ]; then
-      rargs+=(--grids "$SESSION1_GRIDS")
-    else
-      echo "no SESSION1_GRIDS: replay not run"
-      return 0
-    fi
-    if have_flag "$BIN/p2-node" --seed-snapshot; then
-      rargs+=(--seed-snapshot "$SESSION_DIR/l4/seed-H0.json" --end-snapshot "$SESSION_DIR/l4/check-H1.json")
-    else
-      echo "p2-node has no --seed-snapshot/--end-snapshot yet: replay is not like-for-like"
-    fi
-    "$BIN/p2-node" "${rargs[@]}" || echo "replay exit $?"
-  } >> "$log" 2>&1
-  say "    step 6 tool output in $log"
+  if [ -s "$SESSION_DIR/input/blocks.jsonl" ]; then
+    for d in $(input_py dexs "$SESSION_DIR/info-perpDexs.json" || true); do dexs="$dexs${dexs:+,}$d=$SESSION_DIR/info-meta-$d.json"; done
+    n="$(input_py books "$SESSION_DIR/info-meta.json" "$SESSION_DIR/info-spotMeta.json" 1 || echo 0)"
+    step6_calls $(cat "$SESSION_DIR/l4/PAIR") "$dexs" "$n"
+  else
+    put step6.log "replay, convert and book-check not run: no window input"
+  fi
+  # The second way to a snapshot, from a state file: only whether it works. The .rmp files are kept for later.
+  hlnode="$(cat "$SESSION_DIR/hl-node.path" 2> /dev/null || true)"
+  first="$(find "$SESSION_DIR/abci" -name '*.rmp' 2> /dev/null | sort | head -n1)"
+  if [ -x "$hlnode" ] && [ -n "$first" ]; then
+    tool compute-l4 "$T_L4" "$hlnode" --chain "$CHAIN" compute-l4-snapshots "$first" "$SESSION_DIR/l4/computed-$(basename "$first" .rmp).json"
+  else
+    put step6.log "compute-l4: not run, no state file or no hl-node path"
+  fi
+}
+
+step6_calls() { # step6_calls H0 H1 DEX_METAS BOOKS
+  local s="$SESSION_DIR" in="$SESSION_DIR/input" seed="$SESSION_DIR/l4/start-$1.json" last="$SESSION_DIR/l4/second-$2.json"
+  local g=(grids --meta "$s/info-meta.json" --spot-meta "$s/info-spotMeta.json" --perp-dexs "$s/info-perpDexs.json")
+  if [ -n "$3" ]; then g+=(--dex-meta "$3"); fi
+  tool grids "$T_GRIDS" "$BIN/p2-node" "${g[@]}" --out "$s/grids.json"
+  # --paced sleep, not spin: native keeps its cores if it still runs. 5 passes are the tool's minimum.
+  tool replay "$T_REPLAY" "$BIN/p2-node" replay --blocks "$in/blocks.jsonl" --diffs "$in/diffs.jsonl" --snapshot-height "$1" \
+    --engine hl-exec --grids "$s/grids.json" --seed-snapshot "$seed" --end-snapshot "$last" \
+    --passes 5 --prewarm-passes 1 --window-blocks "$REPLAY_WARM_BLOCKS" --paced sleep --native-times "$in/times.jsonl" --out "$s/replay-out"
+  tool convert "$T_CONVERT" "$BIN/hl-node-convert" --meta "$s/meta.json" --diffs "$in/diffs.jsonl" --statuses "$in/statuses.jsonl" \
+    --seed "$seed" --check "$last" --strict --out "$s/node.jsonl"
+  tool book-check "$T_BOOKS" "$BIN/book-check" "$s/node.jsonl" --candidate hl-exec --expect-books "$4"
+  tool census "$T_CENSUS" "$BIN/hl-block" census --json "$in/blocks.jsonl"
 }
 
 step7() {
@@ -1015,7 +1080,7 @@ step7() {
   check "record the final hash and version (from the stored path; start hash compared)" final_hash
   check "pack: data written since synced.marker, states and snapshots into session1-<utc>.tar.zst (gzip if no zstd); the small records into records.tgz; each read back (zstd -t, file count), SHA256SUMS" pack_session
   note "left out: catch-up output, input/, replay-out/ and node.jsonl (they can be rebuilt). Without synced.marker only records.tgz is made"
-  manual "copy $SESSION_DIR/out/* to s3://<BUCKET>/<PREFIX>/ in <REGION> with profile <PROFILE>; read the checksums back and compare with SHA256SUMS"
+  upload_lines
   manual "copy records.tgz, and nothing else, from the bucket to the Mac"
   manual "close inbound 4001 and 4002 in <SG>; stop the machine <INSTANCE>; confirm it is stopped"
   manual "write hours run (this session's elapsed time is in steps.log) and the bill estimate in the spend record and the ledger"
@@ -1026,6 +1091,17 @@ step7() {
     exit 4
   fi
   say "SESSION OVER. Hand to the aws agent: the MANUAL lines above. Nothing else runs."
+}
+
+upload_lines() { # the keys start with session1-, the only ones the upload role may write
+  local id f files="session1-<utc>.tar.zst records.tgz SHA256SUMS"
+  id="session1-$( ((DRY == 0)) && date -u +%Y%m%dT%H%M%SZ || echo '<utc>')"
+  if ((DRY == 0)); then files="$(ls "$SESSION_DIR/out")"; fi
+  for f in $files; do
+    manual "aws s3 cp $SESSION_DIR/out/$f s3://<BUCKET>/$id/$f --region <REGION>"
+    manual "aws s3 cp s3://<BUCKET>/$id/$f - --region <REGION> | sha256sum    (must be the line for $f in SHA256SUMS)"
+  done
+  note "no upload role, or a refusal: the data stays on this disk, in $SESSION_DIR/out and $HL_HOME/data. Do not delete the disk"
 }
 
 final_hash() {
