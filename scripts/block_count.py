@@ -7,14 +7,16 @@ and folded texts; no address, hash or raw block.
 
 Run with `python3 -I scripts/block_count.py <command> ...`:
 
-  count FILE [--meta M] [--json OUT] [--handled KEYS|none] [--limit N]
-      Blocks with no known blocker, blocks per blocker, and how that number
-      grows as blockers are handled in the order of STEPS. `--meta M` (the
-      folder of `docs/MARGIN_AND_LIMITS.md`, section Commands) also tests the
-      minimum-value rule. `--json` writes the blocker keys of every block.
-      `--handled` replaces the HANDLED set, to ask "what if".
+  count FILE --meta M [--json OUT] [--handled KEYS|none] [--limit N]
+      Blocks with no known blocker, the same if all builder approvals were
+      known, blocks per blocker, and how the number grows as blockers are
+      handled in the order of STEPS. `--meta M` (the folder of
+      `docs/MARGIN_AND_LIMITS.md`, section Commands) holds the price and size
+      grids. `--json` writes the blocker keys of every block. `--handled`
+      replaces the HANDLED set, to ask "what if".
   types FILE [--handled KEYS|none] [--limit N]
-      Census of every action type that is not order flow.
+      Census of every action type that is not order flow. It has no grids, so
+      it does not see blockers from tick, lot or minimum value.
   firings FILE [FILE ...] [--limit N]
       `scheduleCancel` times that pass with no later call of the same user, and
       what later cancels of that user's orders are answered. Files are read in
@@ -22,6 +24,11 @@ Run with `python3 -I scripts/block_count.py <command> ...`:
 
 The number is an upper bound: a block can also diverge for a reason that the
 block does not show (a liquidation, a TWAP slice, a wrong book before it).
+
+The engine is not run: the files hold no starting book. Each leg gets the
+engine's rule, and native's answer shows whether it crossed. Where the engine
+counts an undecided leg by name (`HlExecEngine::undecided_legs`), the blocker has
+that name; a test reads the names from the Rust source.
 
 Tests: `python3 -I scripts/test_block_count.py`.
 """
@@ -32,19 +39,29 @@ import json
 import os
 import re
 import sys
+from decimal import Decimal
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import margin_scan as ms  # noqa: E402
+import refusal_scan as rs  # noqa: E402
 import vault_scan as vs  # noqa: E402
 
 # The blocker keys the engine handles at this commit. A PR that makes the engine
 # handle one more moves its key in here, in the same PR, and quotes `count`
 # before and after. What the engine does: header of crates/p2-node/src/hl_exec_engine.rs.
-HANDLED = frozenset({"shape:vault"})
+# A refusal in here is given with native's text; where the engine's answer differs
+# or is left out, the block carries a `mis:`, `modify:` or UNDECIDED key instead.
+HANDLED = frozenset({"shape:vault", "ref:tick", "ref:lot", "ref:zerosize", "ref:minvalue"})
+# The engine's own names for orders it leaves undecided.
+BUILDER = "builder-approval-unknown"
+UNDECIDED = ("minvalue-taker", "minvalue-taker-no-ref", "minvalue-taker-limit", "minvalue-spot-sell", "minvalue-spot-quote")
+# Unsupported in the engine without a name of their own, and wrong answers.
+MIS_GRID, MIS_VALUE = "mis:grid", "mis:minvalue"
+LEFT_OUT = ("modify:grid", "modify:minvalue", "grid-unrecorded", MIS_GRID, MIS_VALUE)
 
 FLOW = frozenset({*vs.FLOW, "noop"})
 SHAPES = (
-    "shape:vault", "shape:user-null", "shape:builder-fee-order", "shape:tpsl-grouping", "shape:reduce-only-leg",
+    "shape:vault", "shape:user-null", "shape:tpsl-grouping", "shape:reduce-only-leg",
     "shape:trigger-leg", "shape:other-tif", "shape:modify-fill",
 )
 # Refusals the engine gives itself, with native's text: not a blocker.
@@ -59,14 +76,12 @@ REFUSALS = (
     ("reduceonly-refusal", "Reduce only order would increase"), ("oicap", "open interest is at cap"),
     ("band", "away from the reference price"), ("zerosize", "zero size"),
 )
-# The order in which blockers are planned to be handled. Step 0 holds what the
-# first, uncommitted version of this count wrongly took as handled.
+# The order in which blockers are planned to be handled.
 STEPS = (
-    ("0 price and size refusals, post-only refusal without bbo, modify leg that fills",
-     {"ref:tick", "ref:lot", "ref:alo-no-bbo", "shape:modify-fill"}),
-    ("1 vault address as the book owner", {"shape:vault"}),
-    ("2 minimum value refusal", {"ref:minvalue", "ref:zerosize"}),
-    ("3 orders with a builder fee", {"shape:builder-fee-order"}),
+    ("1 builder approvals", {BUILDER}),
+    ("2 minimum value of orders that fill at once, and on spot", set(UNDECIDED)),
+    ("3 modify legs that fill or are refused, post-only refusal without bbo, wrong predictions",
+     {"shape:modify-fill", "ref:alo-no-bbo", *LEFT_OUT}),
     ("4 scheduleCancel", {"act:scheduleCancel"}),
     ("5 reduce-only legs (positions)", {"shape:reduce-only-leg", "ref:reduceonly-refusal"}),
     ("6 margin refusal, updateLeverage, updateIsolatedMargin", {"ref:margin", "act:updateLeverage", "act:updateIsolatedMargin"}),
@@ -77,9 +92,6 @@ STEPS = (
     ("10 unknown user, other refusals", {"shape:user-null", "ref:other"}),
     ("11 every other action type", None),
 )
-# A rule the engine would apply that is known to be wrong on this block. It
-# counts only once the refusal it predicts is in the handled set.
-MIS, MIS_OF = "mis:minvalue", "ref:minvalue"
 NOT_MEASURED = ("reproduced exactly: not measured (the recorded files hold no book diffs from native "
                 "and no starting book; needs host session 1)")
 
@@ -119,9 +131,10 @@ def action_shapes(sa, r):
         yield "shape:user-null"
     if sa.get("vaultAddress") is not None:
         yield "shape:vault"
+    expired = r["res"]["status"] != "ok" and "already expired" in str(r["res"]["response"])
     if kind == "order":
-        if act.get("builder") is not None:
-            yield "shape:builder-fee-order"
+        if not expired and act.get("builder") is not None:
+            yield BUILDER
         g = act.get("grouping")
         if not (g == "na" or (isinstance(g, dict) and "p" in g)):
             yield "shape:tpsl-grouping"
@@ -137,74 +150,140 @@ def action_shapes(sa, r):
         yield "shape:modify-fill"
 
 
+def grid_text(px, sz):
+    """The engine's refusal of an order with these faults (`grid_fault` in
+    hl_exec_engine.rs), or None where it has no answer."""
+    if px in ("zero", "decimals"):
+        return "Order has invalid price."
+    if sz == "lot":
+        return "Order has invalid size."
+    if px and sz:
+        return None
+    return "Price must be divisible by tick size." if px else "Order has zero size."
+
+
+def taker_key(o, value, ref):
+    """`too_small_to_take` in crates/hl-exec/src/engine.rs, for an order that crosses."""
+    if ref is None or ref <= 0:
+        return "minvalue-taker-no-ref" if value < 20 else None
+    if ref * Decimal(o["s"]) < Decimal("10.01"):
+        return "minvalue-taker"
+    return "minvalue-taker-limit" if o["t"]["limit"]["tif"] == "Gtc" and value < rs.MIN_VALUE else None
+
+
+def leg_key(kind, o, err, status, rule):
+    """The blocker that the grid or the minimum value gives one order leg, or None.
+    Legs that another key already blocks (reduce-only, trigger) are not judged."""
+    m, tif = rule.meta.get(o["a"]), o.get("t", {}).get("limit", {}).get("tif")
+    if m is None or o.get("r") or tif not in vs.OK_TIF or (err is not None and err.startswith(ms.SKIP)):
+        return None
+    sz_decimals, spot, usdc = m
+    family = ms.family_of(err) if err is not None else None
+    px, sz = rs.px_fault(o["p"], sz_decimals, spot), rs.sz_fault(o["s"], sz_decimals)
+    if px or sz:
+        text = grid_text(px, sz)
+        if text is None:
+            return "grid-unrecorded"
+        if kind == "modify" or (kind == "batchModify" and "zero size" not in text):
+            return "modify:grid"
+        return None if err is not None and text in err else MIS_GRID
+    if family in ("tick", "lot"):
+        return MIS_GRID
+    refused = family == "minvalue"
+    if err is not None and not refused:
+        return None
+    value = Decimal(o["p"]) * Decimal(o["s"])
+    # Refused for a value that is enough at its limit price: a Gtc that crossed.
+    crossed = tif == "Ioc" or (isinstance(status, dict) and "filled" in status) or (refused and tif == "Gtc" and value >= rs.MIN_VALUE)
+    if crossed:
+        return taker_key(o, value, rule.reference(o["a"])) or (MIS_VALUE if refused else None)
+    if value >= rs.MIN_VALUE:
+        return MIS_VALUE if refused else None
+    if spot and not usdc:
+        return "minvalue-spot-quote"
+    if spot and not o["b"]:
+        return "minvalue-spot-sell"
+    if kind == "modify" or (spot and kind == "batchModify"):
+        return "modify:minvalue"
+    return None if refused and f"minimum value of {'10 USDC' if spot else '$10'}" in err else MIS_VALUE
+
+
 class BlockScan:
     """Blocker keys of one block and the facts the report needs about it."""
 
-    __slots__ = ("keys", "other", "minvalue_masked", "unknown_asset")
+    __slots__ = ("keys", "other", "gtc_refused", "unknown_asset")
 
     def __init__(self):
         self.keys = set()
         self.other = collections.Counter()  # folded `ref:other` text -> legs
-        self.minvalue_masked = False  # the value rule refuses a leg native refused for another reason
+        self.gtc_refused = False  # a Gtc refused for its value, taken as resting: the file does not show if it crossed
         self.unknown_asset = False  # a leg on an asset id that is not in the meta answers
 
 
-def scan_block(b, meta=None, rules=None):
+def scan_block(b, rule=None):
+    """`rule`: a `refusal_scan.ValueRule`, which keeps the reference prices from
+    block to block; without it tick, lot and minimum value are not judged."""
     out = BlockScan()
     for sa, r in vs.actions(b):
-        kind = sa["action"].get("type")
+        act = sa["action"]
+        kind = act.get("type")
+        if rule is not None:
+            rule.see(act)
         if kind not in FLOW:
             out.keys.add(f"act:{kind}")
             continue
         out.keys.update(action_shapes(sa, r))
-        for text, n in errors(sa["action"], r):
+        for text, n in errors(act, r):
             key = refusal_key(text)
             if key:
                 out.keys.add(key)
             if key == "ref:other":
                 out.other[norm(text)] += n
-    if meta is not None:
-        check_min_value(b, meta, rules or ms.Scan(), out)
+        if rule is not None:
+            judge_legs(act, r, rule, out)
     return out
 
 
-def check_min_value(b, meta, rules, out):
-    """Compare margin_scan.py's minimum-value rule with native on every order leg."""
-    for leg in ms.legs(b):
-        if leg.order is None:
-            continue
-        out.unknown_asset |= leg.order["a"] not in meta
-        preds = {}
-        ms._leg_rules(leg, meta, rules, preds)
-        # A leg the rule cannot judge is not refused by it.
-        refuse = preds.get("minvalue", False)
-        native = leg.err is not None and ms.family_of(leg.err) == "minvalue"
-        if refuse and leg.err is not None and not native:
-            out.minvalue_masked = True
-        elif refuse != native:
-            out.keys.add(MIS)
+def judge_legs(act, r, rule, out):
+    statuses = vs.statuses(r) or ()
+    for i, o in enumerate(vs.order_legs(act)):
+        out.unknown_asset |= o["a"] not in rule.meta
+        err = vs.err_of(r, i)
+        key = leg_key(act["type"], o, err, statuses[i] if i < len(statuses) else None, rule)
+        if key:
+            out.keys.add(key)
+        elif err is not None and ms.family_of(err) == "minvalue":
+            out.gtc_refused |= o.get("t", {}).get("limit", {}).get("tif") == "Gtc"
 
 
 def remaining(keys, handled):
     """The blockers left in a block when `handled` is handled."""
-    left = keys - handled
-    return left if MIS_OF in handled else left - {MIS}
+    return keys - handled
 
 
 def cumulative(sets, handled):
-    """(blocks clear, the same with MIS counted, name) now and after each step."""
+    """(blocks clear, name) now and after each step."""
     patterns = collections.Counter(sets)
     done = set(handled)
 
     def row(name):
-        both = [sum(n for s, n in patterns.items() if remaining(s - drop, done) == frozenset()) for drop in ({MIS}, set())]
-        return (*both, name)
+        return sum(n for s, n in patterns.items() if not remaining(s, done)), name
 
     rows = [row("now (the handled set)")]
     for name, ks in STEPS:
-        done |= ks if ks is not None else {k for s in patterns for k in s if k != MIS}
+        done |= ks if ks is not None else {k for s in patterns for k in s}
         rows.append(row(name))
     return rows
+
+
+def open_blockers(sets, handled):
+    """(key, blocks that carry it, blocks where it is the only one left), most blocks first."""
+    carry, alone = collections.Counter(), collections.Counter()
+    for s in sets:
+        left = remaining(s, handled)
+        carry.update(left)
+        alone.update(left if len(left) == 1 else ())
+    return [(k, n, alone[k]) for k, n in by_count(carry)]
 
 
 def by_count(counter):
@@ -212,13 +291,12 @@ def by_count(counter):
 
 
 def run_count(args):
-    meta = ms.load_meta(args.meta) if args.meta else None
-    rules = ms.Scan()
+    rule = rs.ValueRule(ms.load_meta(args.meta))
     heights, sets, carry = [], [], collections.Counter()
     other_legs, other_blocks = collections.Counter(), collections.Counter()
-    interned, masked, unknown, unknown_clear = {}, 0, 0, 0
+    interned, gtc_clear, unknown, unknown_clear = {}, 0, 0, 0
     for b in ms.blocks(args.files[0], args.limit):
-        s = scan_block(b, meta, rules)
+        s = scan_block(b, rule)
         keys = frozenset(s.keys)
         keys = interned.setdefault(keys, keys)
         heights.append(b.get("height"))
@@ -226,32 +304,31 @@ def run_count(args):
         carry.update(keys)
         other_legs.update(s.other)
         other_blocks.update(s.other.keys())
-        masked += s.minvalue_masked
+        gtc_clear += s.gtc_refused and not remaining(keys, args.handled)
         unknown += s.unknown_asset
         unknown_clear += s.unknown_asset and not remaining(keys, args.handled)
     rows = cumulative(sets, args.handled)
+    known = sum(not remaining(s, args.handled | {BUILDER}) for s in sets)
     print(f"blocks read: {len(sets)}")
-    print(f"blocks with no known blocker at this commit: {rows[0][1]}")
+    print(f"blocks with no known blocker at this commit: {rows[0][0]}")
+    print(f"WHAT IF all builder approvals were known (they are not): {known}")
     print(NOT_MEASURED)
     print(f"handled set: {', '.join(sorted(args.handled)) or 'none'}")
     print("\nblocks that carry each blocker:")
     for k, n in by_count(carry):
-        if k != MIS:
-            print(f"  {n:6d}  {k}{' (handled)' if k in args.handled else ''}")
-    print("\nthe minimum-value rule (scripts/margin_scan.py) against native:")
-    if meta is None:
-        print(f"  {MIS}: not measured (no --meta)")
-    else:
-        t = rules.tallies["minvalue"]
-        print(f"  {carry[MIS]:6d}  {MIS}: blocks with a leg the rule gets wrong"
-              f" ({'counted' if MIS_OF in args.handled else 'not counted: ' + MIS_OF + ' is not handled'})")
-        print(f"          legs refused by the rule, accepted by native: {t.wrong_refuse}; the reverse: {t.wrong_accept}"
-              " (legs the rule cannot judge are not in these two)")
-        print(f"  {masked:6d}  blocks with a leg the rule refuses and native refused for another reason (not counted: order of checks)")
-        print(f"  {unknown:6d}  blocks with an order leg on an asset id not in --meta; {unknown_clear} of them are in the headline")
-    print("\nblocks with no blocker left, step by step (second number: wrong minimum-value predictions counted):")
-    for plain, strict, name in rows:
-        print(f"  {plain:6d}  {strict if meta is not None else '-':>6}  {name}")
+        print(f"  {n:6d}  {k}{' (handled)' if k in args.handled else ''}")
+    blockers = open_blockers(sets, args.handled)
+    for name, top in (("the ten open blockers on the most blocks", blockers),
+                      ("the ten that alone hold back the most blocks", sorted(blockers, key=lambda x: -x[2]))):
+        print(f"\n{name} (blocks, blocks where it is the only one left):")
+        for k, n, alone in top[:10]:
+            print(f"  {n:6d}  {alone:6d}  {k}")
+    print("\nblocks in the count above that these files cannot settle:")
+    print(f"  {gtc_clear:6d}  a Gtc refused for its value is taken as resting; had it crossed, the engine would leave it undecided")
+    print(f"  {unknown_clear:6d}  an order leg on an asset id not in --meta ({unknown} blocks in all)")
+    print("\nblocks with no blocker left, step by step:")
+    for n, name in rows:
+        print(f"  {n:6d}  {name}")
     print("\nref:other by text, top 25 (legs, blocks):")
     for text, n in by_count(other_legs)[:25]:
         print(f"  {n:6d}  {other_blocks[text]:6d}  {text}")
@@ -475,7 +552,7 @@ def main(argv):
         c.add_argument("--limit", type=int)
         if name != "firings":
             c.add_argument("--handled", type=handled_arg, default=HANDLED)
-    sub.choices["count"].add_argument("--meta")
+    sub.choices["count"].add_argument("--meta", required=True)
     sub.choices["count"].add_argument("--json")
     args = p.parse_args(argv[1:])
     args.run(args)

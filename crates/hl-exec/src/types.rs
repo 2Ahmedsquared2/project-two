@@ -150,6 +150,11 @@ pub enum UserAction<'a> {
         /// Legs.
         modifies: &'a [ModifyReq],
     },
+    /// New reference prices, for the minimum value of orders that fill at
+    /// once: per asset the smallest size worth enough, `None` without a price.
+    /// Applied at the action's place in the block and answered unsupported:
+    /// the action does more than this.
+    ReferencePrices(&'a [(Asset, Option<Sz>)]),
     /// `noop`: changes nothing in the modelled state.
     Noop,
     /// Any action the engine does not model (its `type` string).
@@ -180,6 +185,9 @@ pub enum RejectReason {
     },
     /// IOC that found nothing to match.
     IocNoMatch,
+    /// A resting order worth less than native's minimum ([`MinValue`]):
+    /// "Order must have minimum value of $10." It has taken its oid.
+    MinValue,
     /// Cancel of an order that is not resting (or not this user's): native's
     /// "Order was never placed, already canceled, or filled."
     UnknownOrder,
@@ -225,6 +233,56 @@ pub enum OrderStatus {
     /// or trigger order has cancelled the old order: native accepts nearly all
     /// of those.
     Unsupported,
+    /// Like `Unsupported`, for an order near native's minimum value that
+    /// the recorded answers do not decide. It took its oid.
+    Undecided(Undecided),
+}
+
+/// Native's minimum order value on one asset, in the asset's ticks times
+/// lots, so the engine needs no decimals. Set with
+/// [`crate::Engine::set_min_value`]; without it the engine checks no value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MinValue {
+    /// An order that rests with `px * sz` under this is refused.
+    pub limit: u128,
+    /// An order that fills at once with no reference price and `px * sz`
+    /// under this is left undecided.
+    pub limit_no_ref: u128,
+    /// The answer for such a buy instead, where native's is not known.
+    pub undecided_buy: Option<Undecided>,
+    /// The same for a sell.
+    pub undecided_sell: Option<Undecided>,
+}
+
+/// Why the minimum value rule has no answer for a leg.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Undecided {
+    /// Resting spot sell under the limit: native was seen to accept and refuse.
+    SpotSell,
+    /// Resting order under the limit on a pair not quoted in USDC.
+    SpotQuote,
+    /// Fills at once, worth too little at the reference price. Native takes
+    /// and refuses such orders by a rule the records do not show.
+    TakerAtRef,
+    /// Fills at once, worth enough at the reference price but not at its own
+    /// limit price, and may rest in part (GTC).
+    TakerLimit,
+    /// Fills at once, worth little at its limit price; no reference price.
+    TakerNoRef,
+}
+
+impl Undecided {
+    /// The name reports count it under.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SpotSell => "minvalue-spot-sell",
+            Self::SpotQuote => "minvalue-spot-quote",
+            Self::TakerAtRef => "minvalue-taker",
+            Self::TakerLimit => "minvalue-taker-limit",
+            Self::TakerNoRef => "minvalue-taker-no-ref",
+        }
+    }
 }
 
 /// Per-action response: a range into [`BlockOutcome::statuses`].

@@ -4,12 +4,24 @@
 //! outcome back into native's response JSON and raw book diff schema.
 //!
 //! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
-//! or `{"p": N}`, no builder), `modify`, `batchModify`, `cancel`,
+//! or `{"p": N}`, with or without a builder fee), `modify`, `batchModify`, `cancel`,
 //! `cancelByCloid`, `noop`. Everything else, and any action with a leg the
 //! engine rejected for a reason whose native text is not recorded, is
 //! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
 //! block never counts as reproduced. Texts and shapes come from recorded
 //! blocks 1256340001.. (counts are in the tests and the PR).
+//!
+//! Refused with native's text: prices and sizes off the grid, size 0, and
+//! orders that would rest under the $10 minimum value. A small order that
+//! fills at once is never refused: native's line for those is not known, so
+//! it is Unsupported and counted by name ([`HlExecEngine::undecided_legs`]).
+//!
+//! Builder fees: native refuses an order whose user did not approve the
+//! builder's fee ("Builder fee has not been approved.", 61 and 62 legs in the
+//! two recorded files of 10,000 blocks). Such an order runs only when a seeded
+//! approval ([`HlExecEngine::approve_builder`]) covers its fee; otherwise it is
+//! Unsupported and counted as `builder-approval-unknown`. Approval actions are
+//! not decoded: one only makes its user's approvals unknown again.
 //!
 //! Blocks run in native's in-block order: [`Engine::execute_block_bundled`]
 //! gets the bundle lengths and the engine runs three passes per bundle (ALO
@@ -26,7 +38,7 @@
 //! cancel of a vault order is just another user's cancel: "never placed", as
 //! recorded for other users.
 //!
-//! Known gaps (each makes blocks Unsupported or divergent, never falsely
+//! Other gaps (each makes blocks Unsupported or divergent, never falsely
 //! reproduced): without `from_snapshot` no seed book (callers resync from native diffs), no signer
 //! recovery (native's `user` is used), and translation allocates per block
 //! (timing here is not a speed claim).
@@ -42,12 +54,13 @@
 //! Closing them needs the block's order statuses or responses in the contract.
 
 use hl_exec::{
-    Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, ModifyReq, Oid, OrderRef,
-    OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, User,
+    Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, MinValue, ModifyReq, Oid,
+    OrderRef, OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, Undecided,
+    User,
 };
 use hl_node_convert::node::{BookDiff, DiffKind, NodeSide};
 use hl_node_convert::snapshot::{L4Snapshot, SnapshotOrder};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use serde_json::{json, Value};
@@ -66,6 +79,52 @@ pub struct AssetGrid {
     pub px_decimals: u32,
     /// Size decimals.
     pub sz_decimals: u32,
+    /// A spot pair quoted in USDC. Missing in grid files written before this
+    /// field: the minimum value of spot orders is then left undecided.
+    #[serde(default)]
+    pub usdc_quote: bool,
+}
+
+impl AssetGrid {
+    fn is_spot(&self) -> bool {
+        (10_000..100_000).contains(&self.asset)
+    }
+
+    /// `dollars` in this asset's ticks times lots. Saturating is exact enough:
+    /// what does not fit is above every price times size.
+    fn dollars(&self, dollars: u128) -> u128 {
+        10u128
+            .saturating_pow(self.px_decimals.saturating_add(self.sz_decimals))
+            .saturating_mul(dollars)
+    }
+
+    /// The smallest size worth $10.01 at the reference price `px`. Native's
+    /// answers are clear from there up. `None`: no usable price.
+    fn clear_size(&self, px: &str) -> Option<Sz> {
+        let scale = px.split_once('.').map_or(0, |(_, f)| f.len());
+        let scale = u32::try_from(scale).ok()?;
+        let px = parse_fixed(px, scale).filter(|&p| p > 0)?;
+        let cents = 10u128
+            .checked_pow(self.sz_decimals.checked_add(scale)?)?
+            .checked_mul(1001)?;
+        let lots = cents.div_ceil(u128::from(px) * 100);
+        Some(Sz(u64::try_from(lots).unwrap_or(u64::MAX)))
+    }
+
+    /// Native's $10 minimum, as far as recorded blocks 1256340000..=1256359999
+    /// decide it (`scripts/refusal_scan.py`).
+    fn min_value(&self) -> MinValue {
+        let spot = self.is_spot();
+        let quote = (spot && !self.usdc_quote).then_some(Undecided::SpotQuote);
+        MinValue {
+            limit: self.dollars(10),
+            // Native refused legs of up to 11.97 here (the limit of a market
+            // order is far from its value); 20 leaves room.
+            limit_no_ref: self.dollars(20),
+            undecided_buy: quote,
+            undecided_sell: quote.or(spot.then_some(Undecided::SpotSell)),
+        }
+    }
 }
 
 /// `hl-exec` as a replay engine.
@@ -80,13 +139,25 @@ pub struct HlExecEngine {
     /// A resync added orders without their cloids: a refused `cancelByCloid`
     /// may only mean "cloid unknown", so its text is not produced.
     cloids_lossy: bool,
+    /// Legs left undecided, by [`Undecided::name`] or [`BUILDER_UNKNOWN`].
+    undecided: BTreeMap<&'static str, u64>,
+    /// Highest approved fee by (user, builder), in the unit of an order's `f`.
+    /// A pair that is missing is unknown, not refused.
+    approvals: HashMap<(User, User), u64>,
 }
+
+/// Legs of orders whose builder fee no known approval covers.
+const BUILDER_UNKNOWN: &str = "builder-approval-unknown";
 
 enum Plan {
     Order(User, Vec<OrderReq>),
     Cancel(User, Vec<CancelReq>, &'static str),
     /// `modify` (`false`) or `batchModify` (`true`).
     Modify(User, Vec<ModifyReq>, bool),
+    /// `SetGlobalAction`: only its reference prices are used.
+    References(Vec<(Asset, Option<Sz>)>),
+    /// An `order` of this many legs, its builder's approval not known.
+    BuilderUnknown(u64),
     Noop,
     Unsupported,
 }
@@ -96,12 +167,16 @@ impl HlExecEngine {
     #[must_use]
     pub fn new(grids: &[AssetGrid]) -> Self {
         let assets: Vec<Asset> = grids.iter().map(|g| g.asset).collect();
-        Self {
+        let mut e = Self {
             inner: hl_exec::Engine::new(&assets, Capacity::default(), EngineConfig::default()),
             grids: grids.to_vec(),
             resync_errors: 0,
             cloids_lossy: false,
-        }
+            undecided: BTreeMap::new(),
+            approvals: HashMap::new(),
+        };
+        e.set_rules();
+        e
     }
 
     /// Like [`Self::new`], but rejects grids `fmt_fixed` cannot print
@@ -113,6 +188,51 @@ impl HlExecEngine {
     pub fn try_new(grids: &[AssetGrid]) -> Result<Self, String> {
         validate_grids(grids)?;
         Ok(Self::new(grids))
+    }
+
+    /// Legs left Unsupported by the minimum value rule or for an unknown
+    /// builder approval so far: name, count.
+    pub fn undecided_legs(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.undecided.iter().map(|(&k, &n)| (k, n))
+    }
+
+    /// Seeds one approval: `user` lets `builder` take up to `max_fee`, in the
+    /// unit of an order's `builder.f`. It replaces the pair's earlier one.
+    /// `false`, and no change, when an address does not parse.
+    #[must_use]
+    pub fn approve_builder(&mut self, user: &str, builder: &str, max_fee: u64) -> bool {
+        let pair = parse_user(user).zip(parse_user(builder));
+        pair.map(|p| self.approvals.insert(p, max_fee)).is_some()
+    }
+
+    /// What an approval action changed is not decoded, so its user's approvals
+    /// are unknown from its block on; everyone's, when the user is not clear.
+    fn forget_approvals(&mut self, a: &UserAction<'_>) {
+        let user = match a.action_type {
+            "approveBuilderFee" => Self::owner(a),
+            "multiSig" => match a.action.pointer("/payload/action/type") {
+                Some(Value::String(t)) if t != "approveBuilderFee" => return,
+                _ => None,
+            },
+            _ => return,
+        };
+        match user {
+            Some(u) => self.approvals.retain(|(owner, _), _| *owner != u),
+            None => self.approvals.clear(),
+        }
+    }
+
+    /// Whether `user` is known to have approved the order's builder fee. A
+    /// vault never is: whose approval counts there was not looked up.
+    fn builder_approved(&self, a: &UserAction<'_>, user: User, fee: &BuilderFee) -> bool {
+        let max = self.approvals.get(&(user, fee.builder));
+        a.vault_address.is_none() && max.is_some_and(|&m| fee.fee <= m)
+    }
+
+    fn set_rules(&mut self) {
+        for g in &self.grids {
+            self.inner.set_min_value(g.asset, Some(g.min_value()));
+        }
     }
 
     fn grid(&self, a: Asset) -> Option<&AssetGrid> {
@@ -137,7 +257,27 @@ impl HlExecEngine {
         }
     }
 
+    /// The reference prices of a `SetGlobalAction`: the second of each pair in
+    /// `pxs`, by perp asset. The list replaces the one before; an empty or
+    /// missing one changes nothing.
+    fn references(&self, v: &Value) -> Plan {
+        let pxs = v.get("pxs").and_then(Value::as_array);
+        let Some(pxs) = pxs.filter(|l| !l.is_empty()) else {
+            return Plan::Unsupported;
+        };
+        let perps = self.grids.iter().filter(|g| g.asset < 10_000);
+        let clear = |g: &AssetGrid| {
+            let pair = pxs.get(usize::try_from(g.asset).ok()?)?;
+            g.clear_size(pair.get(1)?.as_str()?)
+        };
+        Plan::References(perps.map(|g| (g.asset, clear(g))).collect())
+    }
+
     fn plan(&self, a: &UserAction<'_>) -> Plan {
+        // Sent by the chain itself, so there is no user.
+        if a.action_type == "SetGlobalAction" {
+            return self.references(a.action);
+        }
         let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
         };
@@ -145,10 +285,13 @@ impl HlExecEngine {
         match a.action_type {
             "noop" => Plan::Noop,
             "order" => {
-                // A builder fee is not modelled (only fees; not confirmed).
-                if v.get("builder").is_some() {
-                    return Plan::Unsupported;
-                }
+                let fee = match v.get("builder") {
+                    None | Some(Value::Null) => None,
+                    Some(b) => match builder_fee(b) {
+                        Some(f) => Some(f),
+                        None => return Plan::Unsupported,
+                    },
+                };
                 let Some(priority) = priority_of(v.get("grouping")) else {
                     return Plan::Unsupported;
                 };
@@ -157,14 +300,17 @@ impl HlExecEngine {
                 };
                 let mut out = Vec::with_capacity(legs.len());
                 for o in legs {
-                    match self.leg(o, priority) {
+                    match self.leg(o, priority, Ctx::Order) {
                         Some(l) => out.push(l),
                         None => return Plan::Unsupported,
                     }
                 }
+                if fee.is_some_and(|f| !self.builder_approved(a, user, &f)) {
+                    return Plan::BuilderUnknown(u64::try_from(out.len()).unwrap_or(u64::MAX));
+                }
                 Plan::Order(user, out)
             }
-            "modify" => match self.modify_leg(v) {
+            "modify" => match self.modify_leg(v, Ctx::Modify) {
                 Some(m) => Plan::Modify(user, vec![m], false),
                 None => Plan::Unsupported,
             },
@@ -174,7 +320,7 @@ impl HlExecEngine {
                 };
                 let mut out = Vec::with_capacity(ms.len());
                 for m in ms {
-                    match self.modify_leg(m) {
+                    match self.modify_leg(m, Ctx::BatchModify) {
                         Some(l) => out.push(l),
                         None => return Plan::Unsupported,
                     }
@@ -216,7 +362,7 @@ impl HlExecEngine {
 
     /// `{"oid": <number or cloid string>, "order": <leg>}`; a modify carries
     /// no grouping, so no priority fee.
-    fn modify_leg(&self, m: &Value) -> Option<ModifyReq> {
+    fn modify_leg(&self, m: &Value, ctx: Ctx) -> Option<ModifyReq> {
         let target = match m.get("oid")? {
             Value::Number(n) => OrderRef::Oid(Oid(n.as_u64()?)),
             Value::String(c) => OrderRef::Cloid(parse_cloid(c)?),
@@ -224,11 +370,13 @@ impl HlExecEngine {
         };
         Some(ModifyReq {
             target,
-            order: self.leg(m.get("order")?, 0)?,
+            order: self.leg(m.get("order")?, 0, ctx)?,
         })
     }
 
-    fn leg(&self, o: &Value, priority: u64) -> Option<OrderReq> {
+    /// `None` where native's answer is not modelled or not recorded: the
+    /// whole action is then Unsupported.
+    fn leg(&self, o: &Value, priority: u64, ctx: Ctx) -> Option<OrderReq> {
         let asset = u32::try_from(o.get("a")?.as_u64()?).ok()?;
         let g = self.grid(asset)?;
         if o.get("r")?.as_bool()? {
@@ -240,11 +388,20 @@ impl HlExecEngine {
             "Ioc" => Tif::Ioc,
             _ => return None,
         };
-        let px = parse_fixed(o.get("p")?.as_str()?, g.px_decimals)?;
-        let sz = parse_fixed(o.get("s")?.as_str()?, g.sz_decimals)?;
-        if px == 0 || sz == 0 {
-            return None;
-        }
+        let on_grid = |s: &str, dec| match fixed(s, dec) {
+            Err(BadNumber::Malformed) => None,
+            read => Some(read.ok()),
+        };
+        let px = on_grid(o.get("p")?.as_str()?, g.px_decimals)?;
+        let sz = on_grid(o.get("s")?.as_str()?, g.sz_decimals)?;
+        let pre_reject = match (grid_fault(g, px, sz), ctx) {
+            (Fault::None, _) => None,
+            (Fault::Refused(r), Ctx::Order)
+            | (Fault::Refused(r @ RejectReason::ZeroSize), Ctx::BatchModify) => Some(r),
+            // Never recorded.
+            _ => return None,
+        };
+        let (px, sz) = (px.unwrap_or(0), sz.unwrap_or(0));
         let cloid = match o.get("c") {
             None | Some(Value::Null) => None,
             Some(c) => Some(parse_cloid(c.as_str()?)?),
@@ -262,7 +419,7 @@ impl HlExecEngine {
             tif,
             cloid,
             priority,
-            pre_reject: None,
+            pre_reject,
             oid_hint: None,
         })
     }
@@ -324,9 +481,27 @@ impl HlExecEngine {
             }
             (Ctx::Order, OrderStatus::Rejected(RejectReason::IocNoMatch)) => Some(json!({"error":
                 format!("Order could not immediately match against any resting orders. asset={asset}")})),
+            (Ctx::Order, OrderStatus::Rejected(RejectReason::MinValue)) => {
+                let min = if g.is_spot() { "10 USDC" } else { "$10" };
+                Some(
+                    json!({"error": format!("Order must have minimum value of {min}. asset={asset}")}),
+                )
+            }
+            // Never recorded on a spot pair.
+            (Ctx::BatchModify, OrderStatus::Rejected(RejectReason::MinValue)) => (!g.is_spot())
+                .then(|| {
+                    json!({"error":
+                    "Error placing new order during modify: Order must have minimum value of $10."})
+                }),
+            (Ctx::Order, OrderStatus::Rejected(r)) => {
+                static_refusal(r, asset).map(|e| json!({"error": e}))
+            }
             (Ctx::Cancel, OrderStatus::Rejected(RejectReason::UnknownOrder)) => {
                 Some(json!({"error":
                 format!("Order was never placed, already canceled, or filled. asset={asset}")}))
+            }
+            (Ctx::BatchModify, OrderStatus::Rejected(RejectReason::ZeroSize)) => {
+                Some(json!({"error": ZERO_SIZE}))
             }
             (Ctx::BatchModify, OrderStatus::Rejected(r)) => {
                 modify_refusal(g, r).map(|e| json!({"error": e}))
@@ -558,12 +733,15 @@ impl HlExecEngine {
             EngineConfig::default(),
         )
         .map_err(|e| format!("seed load: {e:?}"))?;
-        let e = Self {
+        let mut e = Self {
             inner,
             grids: grids.to_vec(),
             resync_errors: 0,
             cloids_lossy: false,
+            undecided: BTreeMap::new(),
+            approvals: HashMap::new(),
         };
+        e.set_rules();
         Ok((e, rep))
     }
 
@@ -738,6 +916,9 @@ impl HlExecEngine {
         actions: &[UserAction<'_>],
         bundle_lens: Option<&[u32]>,
     ) -> BlockOutcome {
+        for a in actions {
+            self.forget_approvals(a);
+        }
         let plans: Vec<Plan> = actions.iter().map(|a| self.plan(a)).collect();
         let typed: Vec<hl_exec::UserAction<'_>> = plans
             .iter()
@@ -754,8 +935,11 @@ impl HlExecEngine {
                     user: *u,
                     modifies: m,
                 },
+                Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
                 Plan::Noop => hl_exec::UserAction::Noop,
-                Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
+                Plan::BuilderUnknown(_) | Plan::Unsupported => {
+                    hl_exec::UserAction::Unsupported("unsupported")
+                }
             })
             .collect();
         let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
@@ -765,10 +949,18 @@ impl HlExecEngine {
             Some(l) => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
         }
         .clone();
+        for s in &out.statuses {
+            if let OrderStatus::Undecided(u) = s {
+                *self.undecided.entry(u.name()).or_default() += 1;
+            }
+        }
         let mut results = Vec::with_capacity(actions.len());
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
             let st = out.statuses_of(i);
+            if let (Plan::BuilderUnknown(legs), false) = (p, r.expired) {
+                *self.undecided.entry(BUILDER_UNKNOWN).or_default() += legs;
+            }
             let legs_n = match p {
                 Plan::Order(_, l) => l.len(),
                 Plan::Cancel(_, l, _) => l.len(),
@@ -780,7 +972,7 @@ impl HlExecEngine {
                 _ if r.unsupported => None,
                 _ if st.len() != legs_n => None,
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
-                Plan::Unsupported => None,
+                Plan::References(_) | Plan::BuilderUnknown(_) | Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
                     .iter()
                     .zip(st)
@@ -886,7 +1078,77 @@ impl HlExecEngine {
 enum Ctx {
     Order,
     Cancel,
+    Modify,
     BatchModify,
+}
+
+/// What the price and size grid say about a leg.
+enum Fault {
+    None,
+    /// Native refuses it for this reason.
+    Refused(RejectReason),
+    /// A combination of faults native was never seen to answer.
+    Unrecorded,
+}
+
+/// Native's checks of price and size, in its order (recorded blocks
+/// 1256340000..=1256359999; `scripts/refusal_scan.py`, section `grid`). `None`
+/// as a price or size: more decimals than the grid has.
+fn grid_fault(g: &AssetGrid, px: Option<u64>, sz: Option<u64>) -> Fault {
+    let Some(px) = px.filter(|&p| p > 0) else {
+        return Fault::Refused(RejectReason::InvalidPrice);
+    };
+    let Some(sz) = sz else {
+        return Fault::Refused(RejectReason::LotSize);
+    };
+    match (on_tick(px, g.px_decimals), sz) {
+        (true, 0) => Fault::Refused(RejectReason::ZeroSize),
+        (true, _) => Fault::None,
+        (false, 0) => Fault::Unrecorded,
+        (false, _) => Fault::Refused(RejectReason::TickSize),
+    }
+}
+
+/// At most 5 significant figures, or a whole number.
+fn on_tick(px: u64, px_decimals: u32) -> bool {
+    let whole = 10u64.checked_pow(px_decimals);
+    if whole.is_some_and(|w| px.is_multiple_of(w)) {
+        return true;
+    }
+    let mut figures = px;
+    while figures >= 100_000 && figures.is_multiple_of(10) {
+        figures /= 10;
+    }
+    figures < 100_000
+}
+
+const ZERO_SIZE: &str = "Order has zero size.";
+
+/// Native's text for an `order` leg refused by the checks of the leg itself.
+fn static_refusal(r: RejectReason, asset: Asset) -> Option<String> {
+    match r {
+        RejectReason::InvalidPrice => Some("Order has invalid price.".into()),
+        RejectReason::LotSize => Some("Order has invalid size.".into()),
+        RejectReason::TickSize => Some(format!(
+            "Price must be divisible by tick size. asset={asset}"
+        )),
+        RejectReason::ZeroSize => Some(ZERO_SIZE.into()),
+        _ => None,
+    }
+}
+
+/// The `builder` of an order. The fee moves balances only, not the book.
+struct BuilderFee {
+    builder: User,
+    fee: u64,
+}
+
+/// `{"b": <address>, "f": <fee>}`; `None` for any other form.
+fn builder_fee(b: &Value) -> Option<BuilderFee> {
+    Some(BuilderFee {
+        builder: parse_user(b.get("b")?.as_str()?)?,
+        fee: b.get("f")?.as_u64()?,
+    })
 }
 
 /// `grouping`: `"na"` is no priority fee, `{"p": N}` is fee rate `N` (38,009
@@ -944,20 +1206,33 @@ pub fn validate_grids(grids: &[AssetGrid]) -> Result<(), String> {
 
 /// `"12.5"` at 2 decimals -> 1250. `None` if off the grid or malformed.
 fn parse_fixed(s: &str, dec: u32) -> Option<u64> {
-    let dec = usize::try_from(dec).ok()?;
+    fixed(s, dec).ok()
+}
+
+/// Why [`fixed`] gives no integer.
+enum BadNumber {
+    /// More decimals than the grid: native has an answer for it.
+    TooFine,
+    /// No plain decimal, or over `u64`: native was never seen to answer it.
+    Malformed,
+}
+
+/// [`parse_fixed`] with the reason for a failure.
+fn fixed(s: &str, dec: u32) -> Result<u64, BadNumber> {
+    let dec = usize::try_from(dec).map_err(|_| BadNumber::Malformed)?;
     let (w, f) = s.split_once('.').unwrap_or((s, ""));
     let f = f.trim_end_matches('0');
-    if w.is_empty() && f.is_empty()
-        || f.len() > dec
-        || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit())
-    {
-        return None;
+    if w.is_empty() && f.is_empty() || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
+        return Err(BadNumber::Malformed);
+    }
+    if f.len() > dec {
+        return Err(BadNumber::TooFine);
     }
     let mut frac = f.to_owned();
     frac.extend(std::iter::repeat_n('0', dec - f.len()));
     format!("{}{frac}", if w.is_empty() { "0" } else { w })
         .parse()
-        .ok()
+        .map_err(|_| BadNumber::Malformed)
 }
 
 /// Inverse of [`parse_fixed`], trailing zeros trimmed; `whole_dot0` prints a
