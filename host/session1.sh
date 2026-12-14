@@ -12,7 +12,8 @@
 # for the `aws` agent. Names are placeholders: <INSTANCE>, <BUCKET>, <PROFILE>.
 #
 # Writes only under $SESSION1_DIR (default $HOME/session1). A stop condition
-# stops native, packs what was captured (step 7) and exits 3.
+# stops native, packs what was captured (step 7; before the tip only the small
+# records) and exits 3. A pack that fails exits 4 and leaves the raw files.
 # Written for hl-node-convert as in PR 111 (strict about gaps by default,
 # --allow-gaps relaxes it). On a build without --allow-gaps (this base) it
 # passes --no-gaps instead, which asks for the same thing.
@@ -39,6 +40,8 @@ TIP_EARLY_S=-2          # and not under this: clocks differ a little, more than 
 LINE_LAG_S=60           # the newest written block may be this old at the tip (native buffers its files)
 CAPTURE_A_MIN=120
 STALL_STOP_MIN=5        # stop condition: capture A without a new, recent block for this long
+STOP_WAIT_S=300         # native gets this long to stop before the pack goes on without it
+MAX_RECORD_BYTES=50000000 # a larger file is not a small record: it stays out of records.tgz
 TEST_B_WINDOW_MIN=10
 TEST_A_RECORD_MIN=30
 
@@ -68,6 +71,7 @@ PREFLIGHT=0
 PF_FAILED=0
 ONLY=""
 WRAPUP=0
+PACK_FAILED=0
 CURRENT_STEP=0
 SCHED_FILE=/run/systemd/shutdown/scheduled
 TIMER_FAILS=0
@@ -228,7 +232,7 @@ halt() { # halt REASON : stop native, pack what exists, exit 3
     say "stopped inside the wrap-up; see $SESSION_DIR/STOPPED.txt"
     exit 3
   fi
-  say "stopping native and packing what was captured (step 7), then exit 3"
+  say "stopping native and packing what is worth keeping (step 7), then exit 3"
   step7
   exit 3
 }
@@ -414,23 +418,25 @@ stop_native() {
     pid="$(cat "$SESSION_DIR/visor.pid")"
     if kill -0 "$pid" 2> /dev/null; then kill -TERM "$pid"; fi
   fi
-  for ((i = 0; i < 36; i++)); do
+  for ((i = 0; i < STOP_WAIT_S / 5; i++)); do
     if [ -z "$(native_pid)" ]; then say "    native stopped"; return 0; fi
     if ((i == 12)); then kill -TERM "$(native_pid)" 2> /dev/null || true; fi
     sleep 5
   done
-  say "    native still running after 180 s: stop it by hand, then run --only 7"
+  say "    native still running after ${STOP_WAIT_S} s"
   return 1
 }
 
-link_new_states() { # keep every periodic_abci_states file seen since the start (hard link: no copy, no loss)
+stop_native_or_halt() { if ! stop_native; then halt "native does not stop"; fi; }
+
+link_new_states() { # keep every periodic_abci_states file written since capture A started, none of the catch-up (hard link: no copy, no loss)
   local f
   mkdir -p "$SESSION_DIR/abci"
   while IFS= read -r f; do
     if [ -n "$f" ] && [ ! -e "$SESSION_DIR/abci/$(basename "$f")" ]; then
       ln "$f" "$SESSION_DIR/abci/$(basename "$f")" 2> /dev/null || cp "$f" "$SESSION_DIR/abci/$(basename "$f")"
     fi
-  done < <(files_since "$HL_HOME/data/periodic_abci_states" "$SESSION_DIR/start_marker")
+  done < <(files_since "$HL_HOME/data/periodic_abci_states" "$SESSION_DIR/capture-A.start")
 }
 
 have_flag() { # have_flag BINARY FLAG : does the built tool's usage text mention the flag
@@ -789,7 +795,7 @@ list_expected() {
     echo "== $(date -u +%FT%TZ)"
     for d in replica_cmds node_raw_book_diffs node_order_statuses node_fills misc_events node_fast_block_times periodic_abci_states; do
       echo "-- $d: $(files_since "$HL_HOME/data/$d" "$SESSION_DIR/capture-A.start" | wc -l) files changed in the window"
-      files_since "$HL_HOME/data/$d" "$SESSION_DIR/start_marker" | xargs -r ls -l
+      files_since "$HL_HOME/data/$d" "$SESSION_DIR/synced.marker" | xargs -r ls -l
     done
     echo "-- linked states"; ls -l "$SESSION_DIR/abci" 2>&1
   } >> "$SESSION_DIR/capture-A-files.txt"
@@ -807,7 +813,7 @@ step5() {
   note "(c) the restart makes native catch up; its catch-up apply_duration is kept for the fifth row"
   note "(b) over one ${TEST_B_WINDOW_MIN} min stretch: sum of apply_duration against the process CPU time and against wall time"
   cmd touch "$SESSION_DIR/test-restart.marker"
-  check "stop native (visor then child), at most 180 s" stop_native
+  check "stop native (visor then child), at most ${STOP_WAIT_S} s" stop_native_or_halt
   cmd_bg visor-B "$VISOR" run-non-validator "${FLAGS_B[@]}"
   put flags-B.txt "${FLAGS_B[*]}"
   check "record hash and version after the restart (visor may upgrade the binary)" restart_hash
@@ -864,7 +870,7 @@ test_a_rest() {
 
 step6() {
   step_begin 6 "Native stopped: census, convert with seed and check, book-check, one replay" "$B6"
-  check "stop native" stop_native
+  check "stop native" stop_native_or_halt
   local l4="$SESSION_DIR/l4" input="$SESSION_DIR/input"
   note "first and last linked state files are the seed height H0 and the end height H1; their names are the heights"
   cmd mkdir -p "$l4" "$input"
@@ -902,8 +908,8 @@ build_input() {
   local h0 f0 skip
   h0="$(head -n1 "$SESSION_DIR/abci/HEIGHTS")"
   files_since "$HL_HOME/data/replica_cmds" "$SESSION_DIR/capture-A.start" > "$SESSION_DIR/input/blocks.list" || true
-  files_since "$HL_HOME/data/node_raw_book_diffs" "$SESSION_DIR/start_marker" > "$SESSION_DIR/input/diffs.list" || true
-  files_since "$HL_HOME/data/node_order_statuses" "$SESSION_DIR/start_marker" > "$SESSION_DIR/input/statuses.list" || true
+  files_since "$HL_HOME/data/node_raw_book_diffs" "$SESSION_DIR/synced.marker" > "$SESSION_DIR/input/diffs.list" || true
+  files_since "$HL_HOME/data/node_order_statuses" "$SESSION_DIR/synced.marker" > "$SESSION_DIR/input/statuses.list" || true
   f0="$(head -n1 "$SESSION_DIR/input/blocks.list" | xargs -r basename)"
   skip=$((h0 + 1 - f0))
   if ((skip < 0)); then skip=0; fi
@@ -952,17 +958,24 @@ run_step6_tools() {
 step7() {
   WRAPUP=1
   step_begin 7 "Stop native, host record, checksums, pack; then the aws agent copies and stops" "$B7"
-  check "stop native" stop_native || true
+  if ! check "stop native, at most ${STOP_WAIT_S} s" stop_native; then
+    put pack.txt "native did not stop within ${STOP_WAIT_S} s: files may have changed while they were packed"
+  fi
   cmd_soft "$here/capture-host.sh" "$SESSION_DIR/host-after"
   cmd_soft sudo "$here/tune.sh" --undo
   check "record the final hash and version (from the stored path; start hash compared)" final_hash
-  check "pack: window files, states, snapshots, records into session1-<utc>.tar.zst (gzip if no zstd) with SHA256SUMS" pack_session
+  check "pack: data written since synced.marker, states and snapshots into session1-<utc>.tar.zst (gzip if no zstd); the small records into records.tgz; each read back (zstd -t, file count), SHA256SUMS" pack_session
+  note "left out: catch-up output, input/, replay-out/ and node.jsonl (they can be rebuilt). Without synced.marker only records.tgz is made"
   manual "copy $SESSION_DIR/out/* to s3://<BUCKET>/<PREFIX>/ in <REGION> with profile <PROFILE>; read the checksums back and compare with SHA256SUMS"
-  manual "copy the small records (not the raw data) to the Mac with 10 GB free: steps.log, binary-hash.txt, binary-version.txt, flags-*.txt, test-*.txt, accept.txt, memory-start.txt, census.json, step6.log, host-before, host-after, STOPPED.txt if any"
+  manual "copy records.tgz, and nothing else, from the bucket to the Mac"
   manual "close inbound 4001 and 4002 in <SG>; stop the machine <INSTANCE>; confirm it is stopped"
   manual "write hours run (this session's elapsed time is in steps.log) and the bill estimate in the spend record and the ledger"
   put steps.log "step 7 end $(date -u +%FT%TZ); session over"
   say ""
+  if ((PACK_FAILED == 1)); then
+    say "PACK FAILED: see the lines above. The raw files are still on this disk ($HL_HOME/data, $SESSION_DIR). Never delete the disk; run --only 7 again after the cause is fixed. The machine is on and billed."
+    exit 4
+  fi
   say "SESSION OVER. Hand to the aws agent: the MANUAL lines above. Nothing else runs."
 }
 
@@ -982,24 +995,78 @@ final_hash() {
   fi
 }
 
-pack_session() {
-  local out="$SESSION_DIR/out" stamp list d
-  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-  mkdir -p "$out"
-  list="$SESSION_DIR/bundle.list"
-  : > "$list"
-  for d in replica_cmds node_raw_book_diffs node_order_statuses node_fills misc_events node_fast_block_times; do
-    files_since "$HL_HOME/data/$d" "$SESSION_DIR/start_marker" >> "$list"
-  done
-  ls -d "$SESSION_DIR"/* 2> /dev/null | grep -v -e "/out$" >> "$list" || true
-  if command -v zstd > /dev/null; then
-    tar -cf - -T "$list" 2> /dev/null | zstd -T4 -3 -o "$out/session1-$stamp.tar.zst" || true
+pack_failed() { PACK_FAILED=1; put pack.txt "FAILED: $*"; }
+
+make_archive() { # make_archive OUT BASE LIST : tar the files of LIST (paths under BASE), then read it back; 1 when anything is off
+  local z=(gzip -1) want got
+  case "$1" in *.zst) z=(zstd -q -3 -T4) ;; esac
+  want=$(($(wc -l < "$3")))
+  if ! tar -C "$2" -cf - -T "$3" | "${z[@]}" -c > "$1.part"; then
+    pack_failed "$(basename "$1"): tar or zstd failed (the error is above)"
+  elif ! "${z[0]}" -q -t "$1.part"; then
+    pack_failed "$(basename "$1"): does not read back"
+  elif ! got="$("${z[0]}" -q -dc "$1.part" | tar -tf - | wc -l)"; then
+    pack_failed "$(basename "$1"): its file list does not read back"
+  elif ((got != want)); then
+    pack_failed "$(basename "$1"): holds $((got)) files of $want"
   else
-    tar -cf - -T "$list" 2> /dev/null | gzip -1 > "$out/session1-$stamp.tar.gz" || true
+    mv "$1.part" "$1"
+    put pack.txt "$(basename "$1"): $want files, $(($(wc -c < "$1"))) bytes, read back"
+    return 0
   fi
-  sha256sum "$out"/session1-"$stamp".tar.* > "$out/SHA256SUMS" || true
-  find "$SESSION_DIR" -maxdepth 1 -type f -exec sha256sum {} + >> "$out/SHA256SUMS" || true
+  rm -f "$1.part" # the files it was made from stay; a bad archive must not be copied as if it were good
+  return 1
+}
+
+pack_session() { # never stops half way: what fails sets PACK_FAILED, the rest is still packed
+  local out="$SESSION_DIR/out" recs="$SESSION_DIR/records.d" raw="$SESSION_DIR/raw.list" synced=0 ext=tar.gz d f name
+  mkdir -p "$out"
+  rm -rf "$recs" "$out"/*.part # what a pack that was cut off left
+  mkdir "$recs"
+  : > "$raw"
+  if [ -e "$SESSION_DIR/synced.marker" ]; then synced=1; fi
+  if ((synced == 1)); then
+    for d in replica_cmds node_raw_book_diffs node_order_statuses node_fills misc_events node_fast_block_times; do
+      files_since "$HL_HOME/data/$d" "$SESSION_DIR/synced.marker" >> "$raw"
+    done
+    for d in abci l4; do
+      if [ -d "$SESSION_DIR/$d" ]; then find "$SESSION_DIR/$d" -type f >> "$raw"; fi
+    done
+  fi
+  while IFS= read -r f; do # a size first, so that nothing large is copied
+    if (($(wc -c < "$f") > MAX_RECORD_BYTES)); then
+      put pack.txt "$f is over $((MAX_RECORD_BYTES / 1000000)) MB: not in records.tgz, $( ((synced == 1)) && echo "in the raw archive" || echo "it stays on this disk")"
+      if ((synced == 1)); then echo "$f" >> "$raw"; fi
+    fi
+  done < <(record_files)
+  if ((synced == 1)); then
+    if command -v zstd > /dev/null; then ext=tar.zst; fi
+    sed 's|^/||' "$raw" > "$raw.rel"
+    make_archive "$out/session1-$(date -u +%Y%m%dT%H%M%SZ).$ext" / "$raw.rel" || true
+    rm -f "$raw.rel"
+  else
+    put pack.txt "the node never reached the tip: only the small records are packed, the rest stays on this disk"
+  fi
+  # A copy, because steps.log and the run log still grow while tar reads.
+  while IFS= read -r f; do
+    if (($(wc -c < "$f") > MAX_RECORD_BYTES)); then continue; fi
+    name="${f#"$SESSION_DIR"/}"
+    if ! { mkdir -p "$recs/$(dirname "$name")" && cp -p "$f" "$recs/$name"; }; then pack_failed "$f: cannot be copied"; fi
+  done < <(record_files)
+  (cd "$recs" && find . -type f) > "$out/records.list"
+  make_archive "$out/records.tgz" "$recs" "$out/records.list" || true
+  rm -rf "$recs" "$out/records.list"
+  # Every archive here was read back when it was made, so one of an earlier pack counts too.
+  if ! (cd "$out" && find . -type f ! -name SHA256SUMS -exec sha256sum {} + > SHA256SUMS && sha256sum -c SHA256SUMS); then
+    pack_failed "sha256 of the archives cannot be written or does not hold"
+  fi
   ls -l "$out"
+}
+record_files() { # the small records: files at the top of the session directory and the two host records
+  find "$SESSION_DIR" -maxdepth 1 -type f ! -name node.jsonl ! -name 'raw.list.rel'
+  for d in host-before host-after; do
+    if [ -d "$SESSION_DIR/$d" ]; then find "$SESSION_DIR/$d" -type f; fi
+  done
 }
 
 # ================= driver =================

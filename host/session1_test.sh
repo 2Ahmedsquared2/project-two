@@ -250,7 +250,8 @@ p="$work/tip"
 node_home tip
 mkdir "$p/session1"
 # From here a sleep moves the test clock; on_sleep lets a test change the world.
-polls='on_sleep() { :; }; sleep() { echo $(($(uptime_s) + $1)) > "$HOME/up"; on_sleep; }; step7() { echo STEP7; }; at_min 10; sched 400; '
+clock='on_sleep() { :; }; sleep() { echo $(($(uptime_s) + $1)) > "$HOME/up"; on_sleep; }; at_min 10; sched 400; '
+polls="$clock"'step7() { echo STEP7; }; '
 tip() { # tip LAG|none : wait 5 min for the tip at this constant lag
   rm -f "$p/lag" "$p/l1" "$p/answer"
   [ "$1" = none ] || echo "$1" > "$p/lag"
@@ -386,5 +387,81 @@ expect "a second step 4 captures only the rest of the 120 min" 0 "$rc" "DONE at 
 grep -q "gap may exist" "$c/capture-A.txt" && ok "the record says that a gap may exist" || bad "the record says that a gap may exist"
 out="$(cap 70 999 'at_min 180; step4')"
 expect "a second step 4 after the 120 min still sees a dead node" 3 $? "STOP CONDITION.*no new block" "$out"
+
+# ---- item 6: the pack. Only data since the tip, read back, and no error hidden. ----
+stub zstd 'for a; do l="$a"; done
+[ "$T_ZSTD" = fail ] && { cat > /dev/null; exit 1; }
+case " $* " in *" -t "*) [ "$T_ZSTD" = corrupt ] && exit 1; exec gzip -t < "$l" ;; *" -dc "*) exec gzip -dc < "$l" ;; *) exec gzip -1 -c ;; esac'
+stub sha256sum 'exec shasum -a 256 "$@"'
+# tar as the script calls it to write: -C BASE -cf - -T LIST
+stub tar 'case "$T_TAR:$*" in
+  fail:*-cf*) echo "tar: read error" >&2; exit 2 ;;
+  short:*-cf*) sed "\$d" "$6" > "$HOME/short"; exec /usr/bin/tar -C "$2" -cf - -T "$HOME/short" ;;
+esac
+exec /usr/bin/tar "$@"'
+export COPYFILE_DISABLE=1
+k="$work/pack"; c="$k/session1"
+packed() { # a finished session: one raw file from the catch-up, two from after the tip
+  rm -rf "$k"; node_home pack
+  mkdir -p "$c/abci" "$c/l4" "$c/input" "$c/replay-out" "$c/host-before" "$k/hl/data/replica_cmds/s/d" "$k/hl/data/node_fills/hourly/d"
+  echo old > "$k/hl/data/replica_cmds/s/d/100"; echo new > "$k/hl/data/replica_cmds/s/d/200"; echo fill > "$k/hl/data/node_fills/hourly/d/3"
+  touch -t 202612010000 "$c/start_marker"
+  touch -t 202612010100 "$k/hl/data/replica_cmds/s/d/100" "$k/hl/data/node_fast_block_times/hourly/20261201/5"
+  touch -t 202612010200 "$c/synced.marker" "$c/capture-A.start"
+  echo s > "$c/abci/10000.rmp"; echo l > "$c/l4/seed-H0.json"; echo i > "$c/input/blocks.jsonl"; echo r > "$c/replay-out/x"
+  echo n > "$c/node.jsonl"; echo log > "$c/steps.log"; echo cpu > "$c/host-before/cpu.txt"
+}
+wrap='cmd_soft() { :; }; final_hash() { :; }; kill() { :; }; native_pid() { :; }; '
+names() { /usr/bin/tar -tzf "$1" 2>&1; } # the zstd stub writes gzip
+packed
+out="$(fn "$k" "$wrap$clock step7")"; rc=$?
+expect "step 7 packs and ends well" 0 "$rc" "SESSION OVER" "$out"
+raw="$(names "$c"/out/session1-*.tar.zst)"
+expect "the raw archive has the data since the tip" 0 0 "replica_cmds/s/d/200" "$raw"
+expect "and the linked states" 0 0 "abci/10000.rmp" "$raw"
+expect "and the snapshots" 0 0 "l4/seed-H0.json" "$raw"
+refute "no catch-up output" "replica_cmds/s/d/100\|20261201/5" "$raw"
+refute "nothing that can be rebuilt" "session1/input\|replay-out\|node.jsonl" "$raw"
+rec="$(names "$c/out/records.tgz")"
+expect "records.tgz has the log" 0 0 "steps.log" "$rec"
+expect "and the host record" 0 0 "host-before/cpu.txt" "$rec"
+refute "and no raw data" "replica_cmds\|\.rmp\|node.jsonl" "$rec"
+expect "its size is printed" 0 0 "records.tgz.*[0-9] bytes" "$out"
+(cd "$c/out" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1) && [ "$(wc -l < "$c/out/SHA256SUMS")" -eq 2 ] && ok "SHA256SUMS holds for both archives" || bad "SHA256SUMS holds for both archives"
+pack_fails() { # pack_fails NAME TEXT RC OUTPUT
+  expect "$1 makes the exit non-zero" 4 "$3" "PACK FAILED" "$4"
+  expect "$1 is named" 4 "$3" "$2" "$4"
+  refute "$1 is not reported as a good end" "SESSION OVER\. " "$4"
+  [ -z "$(ls "$c"/out/session1-* 2> /dev/null)" ] && ok "$1: no bad archive is left to copy" || bad "$1: no bad archive is left to copy"
+  [ -s "$k/hl/data/replica_cmds/s/d/200" ] && [ -s "$c/abci/10000.rmp" ] && ok "$1: the raw files stay" || bad "$1: the raw files stay"
+}
+seven="$wrap$clock"
+packed; out="$(T_TAR=short fn "$k" "$seven step7")"; pack_fails "a short archive" "3 files of 4" $? "$out"
+packed; out="$(T_TAR=fail fn "$k" "$seven step7")"; pack_fails "a failing tar" "tar or zstd failed" $? "$out"
+packed; out="$(T_ZSTD=fail fn "$k" "$seven step7")"; pack_fails "a failing zstd" "tar or zstd failed" $? "$out"
+packed; out="$(T_ZSTD=corrupt fn "$k" "$seven step7")"; pack_fails "an archive that does not read back" "does not read back" $? "$out"
+packed; out="$(T_TAR=fail fn "$k" "$seven halt test")"; expect "a stop with a failed pack says so too" 4 $? "PACK FAILED" "$out"
+packed; dd if=/dev/zero of="$c/visor-A.log" bs=1 seek=50000000 count=1 2> /dev/null
+out="$(fn "$k" "$seven step7")"; rc=$?
+expect "a record over 50 MB is refused and named" 0 "$rc" "visor-A.log.*not in records.tgz" "$out"
+refute "it is not in records.tgz" visor-A.log "$(names "$c/out/records.tgz")"
+expect "it is in the raw archive" 0 0 visor-A.log "$(names "$c"/out/session1-*.tar.zst)"
+packed; dd if=/dev/zero of="$c/visor-A.log" bs=1 seek=49999999 count=1 2> /dev/null
+fn "$k" "$seven step7" > /dev/null; expect "a record of 50 MB exactly is taken" 0 0 visor-A.log "$(names "$c/out/records.tgz")"
+packed; mkdir "$c/out"; echo half > "$c/out/session1-x.tar.zst.part"
+fn "$k" "$seven step7" > /dev/null
+[ -z "$(ls "$c"/out/*.part 2> /dev/null)" ] && ! grep -q part "$c/out/SHA256SUMS" && ok "an archive cut off earlier is not kept as good" || bad "an archive cut off earlier is not kept as good"
+packed; rm "$c/synced.marker"
+out="$(fn "$k" "$seven halt early")"; rc=$?
+expect "a stop before the tip keeps the small records" 3 "$rc" "only the small records" "$out"
+[ "$(LC_ALL=C ls "$c/out")" = "$(printf 'SHA256SUMS\nrecords.tgz')" ] && ok "and nothing else" || bad "and nothing else: $(ls "$c/out")"
+packed; out="$(fn "$k" "$seven"'native_pid() { echo 123; }; step7')"; rc=$?
+expect "native that does not stop: packed all the same, and said" 0 "$rc" "still running after 300 s" "$out"
+expect "the records say it too" 0 0 "did not stop" "$(/usr/bin/tar -xzOf "$c/out/records.tgz" ./pack.txt 2>&1)"
+packed; out="$(fn "$k" "$seven"'native_pid() { if (($(uptime_s) < 890)); then echo 123; fi; }; step7')"
+refute "native that needs 290 s is waited for" "still running" "$out"
+packed; mkdir -p "$k/hl/data/periodic_abci_states/d"; echo a > "$k/hl/data/periodic_abci_states/d/1.rmp"; touch -t 202612010130 "$k/hl/data/periodic_abci_states/d/1.rmp"; echo b > "$k/hl/data/periodic_abci_states/d/2.rmp"
+fn "$k" link_new_states > /dev/null
+[ ! -e "$c/abci/1.rmp" ] && [ -e "$c/abci/2.rmp" ] && ok "states of the catch-up are not linked" || bad "states of the catch-up are not linked"
 
 exit "$fail"
