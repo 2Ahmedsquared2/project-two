@@ -434,6 +434,12 @@ fresh
 out="$(cap 20 999 'step4')"; rc=$?
 expect "a real stall of 5 min still stops capture A after the change" 3 "$rc" "STOP CONDITION.*no new block for 5 min" "$out"
 
+# Round 2, N5: the state files of the last minutes are linked after the last poll of capture A.
+fresh
+out="$(cap 999 999 'link_new_states() { echo "LINK $(uptime_s)"; }; step4; echo "END $(uptime_s)"')"
+last="$(grep '^LINK' <<<"$out" | tail -n1 | cut -d' ' -f2)"; end="$(grep '^END' <<<"$out" | cut -d' ' -f2)"
+[ -n "$last" ] && [ "$last" = "$end" ] && ok "the state files of the last minutes are linked at the end of capture A" || bad "the state files of the last minutes are linked at the end of capture A (last link at $last, end at $end)"
+
 # ---- item 6: the pack. Only data since the tip, read back, and no error hidden. ----
 stub zstd 'for a; do l="$a"; done
 [ "$T_ZSTD" = fail ] && { cat > /dev/null; exit 1; }
@@ -840,13 +846,13 @@ rec7="$clock"'REPLAY_BLOCKS=6; cmd_soft() { :; }; kill() { :; }; native_pid() { 
 recording; out="$(fn "$r" "$rec7")"; rc=$?
 expect "a whole recording ends well" 0 "$rc" "^RECORDING COMPLETE: missing 0 must-have and 0 should-have" "$out"
 expect "the upload comes next" 0 "$rc" "SESSION OVER.*Next comes the upload" "$out"
+expect "RECORDING.txt says which binary belongs to the state files" 0 0 "hl-node.bin" "$(cat "$S/RECORDING.txt")"
 expect "the list is in records.tgz" 0 0 "RECORDING.txt" "$(names "$S/out/records.tgz")"
 mkdir "$work/got"; cp "$S"/out/* "$work/got/"
 lacks() { # lacks NAME RC TEXT CODE : the recording after CODE
   recording; (cd "$S" && eval "$4"); out="$(fn "$r" "$rec7")"; expect "$1" "$2" $? "$3" "$out"
 }
 D="$r/hl/data"
-expect "RECORDING.txt says which binary belongs to the state files" 0 0 "hl-node.bin" "$(cat "$S/RECORDING.txt")"
 lacks "no node_fills" 5 "MISSING must *node_fills" 'rm -r "$D/node_fills"'
 expect "it is in the list at the end, and the session is over" 0 0 "SESSION OVER" "$(sed -n '/RECORDING INCOMPLETE/,$p' <<<"$out")"
 lacks "no order statuses" 5 "MISSING must *node_order_statuses" 'rm -r "$D/node_order_statuses"'
@@ -1016,18 +1022,18 @@ for i in 2 4 5; do
   refute "step $i is not gone on with" "NOT-HERE" "$out"
   expect "STATUS.txt names step $i" 0 0 "ATTENTION.*exit 1.*step $i" "$(cat "$x/session1/STATUS.txt" 2> /dev/null)"
 done
-out="$(dies 'step5() { step_begin 5 x 1; (exit 5); }')"; expect "a command's own exit 5 is not taken for the script's" 1 $? "^STEP7" "$out"
-out="$(dies 'step5() { step_begin 5 x 1; false; }; step7() { STEP7_DONE=1; exit 4; }')"; expect "a pack that fails after it exits 4" 4 $? "exit 1.*step 5" "$out"
-out="$(dies 'step7() { WRAPUP=1; step_begin 7 x 1; if [ ! -e "$HOME/session1/once" ]; then : > "$HOME/session1/once"; false; fi; echo PACKED; STEP7_DONE=1; }')"
-expect "a step 7 that dies half way is run once more" 1 $? "^PACKED" "$out"
-out="$(dies 'step4() { step_begin 4 x 1; halt why; }')"; expect "a stop condition packs once and exits 3" 3 $? "^STEP7" "$out"
-[ "$(grep -c '^STEP7' <<<"$out")" = 1 ] && ok "once" || bad "once"
 out="$(dies 'step1() { step_begin 1 x 1; false; echo NOT-HERE; }')"; rc=$?
 expect "step 1 dies: exit 1" 1 "$rc" "ended with exit 1 during step 1" "$out"
 refute "step 1 is not gone on with" "NOT-HERE" "$out"
 expect "STATUS.txt names step 1" 0 0 "ATTENTION.*exit 1.*step 1" "$(cat "$x/session1/STATUS.txt" 2> /dev/null)"
 expect "the script says that the machine is to be stopped now" 1 "$rc" "[Ss]top the machine now" "$out"
 refute "and does not advise a step 7 for a native that never started" "only 7" "$out"
+out="$(dies 'step5() { step_begin 5 x 1; (exit 5); }')"; expect "a command's own exit 5 is not taken for the script's" 1 $? "^STEP7" "$out"
+out="$(dies 'step5() { step_begin 5 x 1; false; }; step7() { STEP7_DONE=1; exit 4; }')"; expect "a pack that fails after it exits 4" 4 $? "exit 1.*step 5" "$out"
+out="$(dies 'step7() { WRAPUP=1; step_begin 7 x 1; if [ ! -e "$HOME/session1/once" ]; then : > "$HOME/session1/once"; false; fi; echo PACKED; STEP7_DONE=1; }')"
+expect "a step 7 that dies half way is run once more" 1 $? "^PACKED" "$out"
+out="$(dies 'step4() { step_begin 4 x 1; halt why; }')"; expect "a stop condition packs once and exits 3" 3 $? "^STEP7" "$out"
+[ "$(grep -c '^STEP7' <<<"$out")" = 1 ] && ok "once" || bad "once"
 refute "and --only 7 is not advised after a step 7 that ran" "only 7" "$out"
 # Native restarts, or is gone, inside test b.
 mkdir -p "$x/session1" "$x/proc/11" "$x/proc/12"
@@ -1067,6 +1073,12 @@ raw="$(PATH="$stubs:$PATH"; for a in "$S"/out/session1-*.tar.zst; do zstd -q -dc
 expect "and it is in the raw archive" 0 0 "node_raw_book_diffs/hourly/d/5" "$raw"
 refute "the catch-up before it is not" "node_raw_book_diffs/hourly/d/3" "$raw"
 lacks "a window the replay would refuse is a must-have" 5 "MISSING must *window not over" 'echo "14 30000" > l4/PAIR'
+# Round 2, N5: three places where the code was right and no test held it there.
+closed_before='cd "$D/node_raw_book_diffs/hourly/d"; grep ":1[0-4]\.123" "$w/d" > 4; grep -v ":1[0-4]\.123" "$w/d" > 5; echo old > 3; rm 0
+  touch -t 202612010005 3; touch -t 202612010010 4; touch -t 202612010030 5; touch -t 202612010020 "$S/abci/10.rmp"'
+lacks "the hourly file closed before the state is the one that holds its first heights" 0 "^ok *must *diffs from the state file.*4 of 4 heights" "$closed_before"
+lacks "statuses that stop halfway through the window are not ok" 5 "MISSING must *node_order_statuses.*only heights" 'echo "14 2020" > l4/PAIR'
+lacks "fills that stop halfway through the window are not ok" 5 "MISSING must *node_fills.*only heights" 'echo "14 2020" > l4/PAIR'
 recording; out="$(fn "$r" "$clock"'timeout() { case "$*" in *" check --session"*) echo "ok      must   one"; return 124 ;; esac; while [ "$1" = -k ]; do shift 2; done; shift; "$@"; }; cmd_soft() { :; }; kill() { :; }; native_pid() { :; }; step7')"
 expect "an incomplete recording is in STATUS.txt" 5 $? "ATTENTION.*RECORDING INCOMPLETE" "$out"
 python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import session1_input as si; from pathlib import Path
@@ -1074,7 +1086,6 @@ try: si.check(Path("/nowhere"), Path("/nowhere"), 1, 2, lambda row: (print(row),
 except TypeError as e: print("ALL AT THE END", e)' "$here" > "$work/rows" 2>&1
 expect "each item is printed when it is known, so a check cut off says how far it came" 0 0 "^MISSING must" "$(cat "$work/rows")"
 
-exit "$fail"
 # Round 2, N3: native's binary is saved with its hash when capture A starts, and again at the end when the hash changed.
 mkbin() { # mkbin HOME : a home whose native process 77 runs the build in run-bin
   node_home "${1##*/}"; mkdir -p "$1/proc/77" "$1/session1"
@@ -1098,3 +1109,4 @@ fn "$b4" 'final_hash' > /dev/null
 [ ! -e "$b4/session1/hl-node.end.bin" ] && ok "a native that stayed has no second copy" || bad "a native that stayed has no second copy"
 expect "and its note says that it is the same" 0 0 "same" "$(cat "$b4/session1/binary-note.txt" 2> /dev/null)"
 
+exit "$fail"
