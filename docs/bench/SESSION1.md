@@ -8,6 +8,13 @@ AWS command: what only the `aws` agent may do is printed as `MANUAL (aws agent)`
 with placeholders (`<INSTANCE>`, `<BUCKET>`, `<PROFILE>`, `<REGION>`, `<SG>`).
 Nothing in this repo names an account, instance, address or bucket.
 
+Start it with `host/session1.sh --i-have-ahmeds-yes --detach`: the script then
+runs as the systemd unit `session1`, and native in its own unit (`visor-A`, from
+step 5 on `visor-B`), so a dropped connection stops neither. Follow it with
+`systemctl is-active session1` and `tail -n 50 ~/session1/run.log`. If the
+script itself dies, native goes on until the power-off timer; run
+`--only N` again for the step it was in.
+
 **Native README facts** (github.com/hyperliquid-dex/node, public text only) are
 marked as such. Everything else about native is UNCONFIRMED, with how to check
 it in the first minutes. The script prints each UNCONFIRMED line when it runs.
@@ -16,14 +23,14 @@ it in the first minutes. The script prints each UNCONFIRMED line when it runs.
 
 | Step | What | Budget | Stop |
 |---|---|---|---|
-| 1 | start, disk and memory, build our tools, host record, tune | 20 min | |
-| 2 | start native (flag set A), hash and version, wait for the tip | 90 min | not at the tip at 120 min |
+| 1 | start, preflight, disk and memory, host record, tune | 20 min | preflight fails: exit 2, nothing started |
+| 2 | start native (flag set A), hash and version, build our tools next to the sync, wait for the tip | 90 min | not at the tip at 120 min, or an early stop (below) |
 | 3 | acceptance: tip, files growing, meta, memory | 10 min | |
-| 4 | capture A at the tip | 120 min | |
+| 4 | capture A at the tip | 120 min | no new block for 5 min |
 | 5 | three tests of `apply_duration`, with native restarted on flag set B | 45 min | |
 | 6 | native stopped: census, convert, book-check, one replay | 30 min | |
 | 7 | stop native, host record, pack, checksums, copy, stop machine | 20 min | |
-| | total of budgets 335 min; hard stop 360 min | | total over 360 min |
+| | total of budgets 335 min; hard stop 360 min after boot | | total over 360 min since boot |
 
 ## Flag sets
 
@@ -65,7 +72,7 @@ Under `~/hl/data/` (all from the README unless marked). An hourly directory is
 | fills | `node_fills/hourly/{date}/{hour}` | `--write-fills` | README |
 | misc events | `misc_events/hourly/{date}/{hour}` | `--write-misc-events` | README |
 | per-block timing | `node_fast_block_times/hourly/{date}/{hour}` | none known | UNCONFIRMED. Not in the README. The node that produced the first 2000 blocks (`REPORT.md`) ran with the `NODE_SETUP.md` flags and wrote it. Check in the first 10 minutes with `ls ~/hl/data`. If absent under set A the session stops: there is no native time to compare with. Next try: add `--stream-with-block-info`, and record that the sets then differ from METHOD.md |
-| state snapshots | `periodic_abci_states/{date}/{height}.rmp`, every 10,000 blocks | none | README. Whether old ones are pruned: UNCONFIRMED; the script hard-links each into `~/session1/abci` as it appears |
+| state snapshots | `periodic_abci_states/{date}/{height}.rmp`, every 10,000 blocks | none | README. Whether old ones are pruned: UNCONFIRMED; the script hard-links each one written since capture A started into `~/session1/abci` as it appears |
 | state as JSON | `hl-node --chain Mainnet translate-abci-state <rmp> <out.json>` | | README. Done for the first and last state only (the plan asks for the translation of each; the rest stay `.rmp`) |
 | L4 snapshot at first and last height | `hl-node --chain Mainnet compute-l4-snapshots <rmp> <out>` | | README gives the command, not the output format. UNCONFIRMED that `hl-node-convert --seed` reads it; step 6 shows it |
 | local info (meta, spotMeta) | `POST http://localhost:3001/info` | `--serve-info` | README: subset of requests. UNCONFIRMED that `meta` and `spotMeta` are in the subset; `docs/dataset-format.md` says so. The script falls back to the public API and records which it used |
@@ -90,7 +97,7 @@ describe upgrades), which is why step 5 re-reads it.
 
 - Disk: at least 100 GB free on the data volume, checked every minute.
 - Memory: `MemAvailable` at least 4 GiB, checked every minute; native's major
-  faults must not rise by over 1,000 per check three checks running. Both
+  faults must not rise by over 1,000 per 60 s, three such stretches running. Both
   numbers are set in the script, not taken from data; they are the "memory
   pressure" stop. `memory-start.txt` holds the figures from step 3.
 - The machine has 61 GB; the README asks for 128 GB. If step 3 shows pressure,
@@ -114,28 +121,58 @@ describe upgrades), which is why step 5 re-reads it.
    `test-c-catchup.txt`; the catch-up `apply_duration` values are the fifth
    row and never go into an at-tip row.
 
-What the tip means in code: the newest `node_fast_block_times` line has
-`begin_block_wall_time - block_time` under 10 seconds on 3 polls in a row.
-Whether that difference is the right lag is UNCONFIRMED (the field meanings are
-not documented); check once by hand against the public API's latest block
-height, which the plan asks for. Which public request gives it is also
-UNCONFIRMED; try the explorer request in `docs/LATENCY_PROBE.md`.
+What the tip means in code: the wall clock minus the L1 time that the local
+node gives for `exchangeStatus` is between -2 and 10 seconds on 3 polls in a
+row. While native catches up (step 2 and the restart in step 5) the newest
+block written since the start must also be under 60 seconds old, because
+whether the `exchangeStatus` time is L1 time or the server's own clock is
+UNCONFIRMED. Check once by hand against the public API's latest block height,
+which the plan asks for. Which public request gives it is also UNCONFIRMED; try
+the explorer request in `docs/LATENCY_PROBE.md`.
 
 ## Stop conditions
 
-Checked by the script every minute, and at each step start: sync over 120
-minutes; binary hash changed (start, restart, end); disk under 100 GB free;
-memory pressure (above); total time over 6 hours. A stop writes
-`STOPPED.txt`, stops native, packs what exists (step 7) and exits 3. The
-`$15` cap is the `aws` agent's to watch: the script has no price.
+Checked by the script at least every minute: sync over 120 minutes; binary hash
+changed (start, restart, end); disk under 100 GB free; memory pressure (above);
+total time over 6 hours since boot. A stop writes `STOPPED.txt`, stops native,
+packs (step 7) and exits 3. Before the tip only the small records are packed.
+
+- **Early sync stop.** From the first block applied after the start, the script
+  measures the speed every 10 minutes (seconds of block time per second, from
+  `node_fast_block_times`) and projects the minutes left, in `sync-time.txt`. It
+  stops at a speed of 1 or less, at a projection over 120 minutes in all, or
+  when no block was applied in 15 minutes. UNCONFIRMED: that native writes
+  `node_fast_block_times` while it catches up. If it does not, this stop ends
+  the session at 15 minutes.
+- **Stall in capture A.** Every minute the newest written block must be a new
+  one and under 60 seconds old. After 5 minutes without one the capture ends,
+  the time goes to `capture-A.txt`, and what was captured is packed. Step 4 run
+  again keeps the first start marker, captures what is left of the 120 minutes
+  and records that a gap may exist.
+- **Power-off timer.** The script sets the machine to power off 400 minutes
+  after boot before it does anything else, reads it back at every check, and
+  refuses to start without it.
+
+The `$15` cap is the `aws` agent's to watch: the script has no price.
 
 ## What to copy back
 
-Small records to the Mac (needs 10 GB free): `steps.log`, `binary-hash.txt`,
-`binary-version.txt`, `flags-*.txt`, `accept.txt`, `memory-start.txt`,
-`test-*.txt`, `capture-A*.txt`, `census.json`, `step6.log`, `host-before`,
-`host-after`, `STOPPED.txt` if any. The raw data stays in the bucket as
-`session1-<utc>.tar.zst` (or `.tar.gz` without zstd) with `SHA256SUMS`.
+Step 7 makes two archives and `SHA256SUMS` in `~/session1/out`, all for the
+bucket:
+
+- `session1-<utc>.tar.zst` (`.tar.gz` without zstd): the data files changed
+  since `synced.marker`, which is set when the tip is first reached, plus
+  `abci/` and `l4/`. Catch-up output, `input/`, `replay-out/` and `node.jsonl`
+  are left out. An hourly file that was open at that moment is in it whole.
+- `records.tgz`: the files at the top of `~/session1`, `host-before` and
+  `host-after`. It is the only thing that goes to the Mac. A file over 50 MB is
+  named, left out of it and put in the raw archive.
+
+Each archive is read back (`zstd -t`, number of files against the list,
+sha256); the results are in `pack.txt`. An error prints `PACK FAILED`, exits 4,
+removes the bad archive and leaves the raw files on the disk: fix the cause and
+run `--only 7` again. Native gets 5 minutes to stop before the pack; if it does
+not, `pack.txt` says so.
 
 Step 6 tool lines, written for `hl-node-convert` as in PR 111: strict about gaps
 by default, no flag; `--allow-gaps` relaxes it. On a base without that flag the
@@ -150,8 +187,8 @@ failures there are recorded in `step6.log`, not fixed on the host.
 
 ## Teardown (MANUAL, the `aws` agent)
 
-After step 7 prints `SESSION OVER`: copy the bundle to the bucket in the same
-region and compare checksums; copy the small records to the Mac; close inbound
+After step 7 prints `SESSION OVER`: copy `out/` to the bucket in the same
+region and compare checksums; copy `records.tgz` to the Mac; close inbound
 4001 and 4002; stop the machine and confirm it stopped; write hours and the
 bill estimate in the spend record and the ledger. If a run ends with an error,
 `host/session1.sh --i-have-ahmeds-yes --only 7` stops native and packs.
@@ -167,4 +204,6 @@ start. The 1,000 GB disk is paid whether or not this runs.
 
 `bash host/session1_test.sh` (no host, no AWS): the dry run prints seven steps
 with budgets, exits 0 and creates no file; no flag, both flags, an unknown
-argument and a real run off Linux are refused.
+argument and a real run off Linux are refused. The preflight, timer, tip, sync
+stop, stall, pack and detached start are run with stubs and a clock the test
+moves. Nothing in it shows how the real node or systemd behaves.
