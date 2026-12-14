@@ -25,7 +25,7 @@ Source keys (all docs are `https://hyperliquid.gitbook.io/hyperliquid-docs/<path
 ## 1. Block structure and the three action groups
 
 1.1 **VERIFIED** [OB] A block contains one or more *consensus batches* ("usually 1-2"). Within each batch, actions are sorted into three groups, executed in this order:
-   1. actions that do **not** send a GTC or IOC order to any book (ALO-only order actions, cancels are not here, leverage changes, transfers, noops, EVM txs, …);
+   1. actions that do **not** send a GTC or IOC order to any book (ALO-only order actions, cancels are not here, leverage changes, transfers, noops, EVM txs, …). **OBSERVED** (our node, 2,000 blocks, see 1.2) an action with a trigger leg is not here: it runs in group 3;
    2. **cancels**;
    3. actions that send **at least one GTC or IOC** order.
 
@@ -33,7 +33,8 @@ Source keys (all docs are `https://hyperliquid.gitbook.io/hyperliquid-docs/<path
    [LAT] states the same in short: "within a bundle, ALO and cancels execute before other txs".
 
 1.2 **OBSERVED** (1,242 blocks, 2.41 M txs) The explorer `blockDetails.txs` list decomposes into 1-8 consecutive non-decreasing runs of the pattern 1→2→3 (204 blocks had 1 run, 409 had 2, 379 had 3, 250 had 4-8). Consistent with "concatenation of sorted batches". Batch boundaries are **not** exposed.
-   **INFERENCE** The explorer order is the execution order; replay `txs` in file order. **UNVERIFIED** against `replica_cmds` (needs a node).
+   **INFERENCE** The explorer order is the execution order; replay `txs` in file order. **UNVERIFIED**: no block has been compared between the explorer and `replica_cmds`.
+   **OBSERVED** (our node, heights 1232430001 to 1232432000) `replica_cmds` is different: it lists actions bundle by bundle, not yet sorted. Sorting each bundle into the three groups of 1.1, file order kept inside a group, agrees with native's book diff order on 2,000 of 2,000 blocks (`execute_block_bundled` in `crates/hl-exec/src/engine.rs`).
 
 1.3 **VERIFIED** [PRIO] Mempool/proposal order is by `effective_time = arrival_time + f(action, priority_fee)`, `f` strictly decreasing in priority fee and **zero for cancels**. "Even with order priority, all cancels are prioritized before all immediately executable orders." IOC with priority ≥ 8 bps: within each 70 ms unix-time bucket ("usually 1 block") sorted by decreasing fee. Block boundaries do not matter for relative order of a given action type.
    For the reference book this is **not** something to compute: the recorded order already embeds it. Keep it in mind only to explain why blocks look the way they do.
