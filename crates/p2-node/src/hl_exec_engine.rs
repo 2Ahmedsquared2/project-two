@@ -86,6 +86,19 @@ impl AssetGrid {
             .saturating_mul(dollars)
     }
 
+    /// The smallest size worth $10.01 at the reference price `px`. Native's
+    /// answers are clear from there up. `None`: no usable price.
+    fn clear_size(&self, px: &str) -> Option<Sz> {
+        let scale = px.split_once('.').map_or(0, |(_, f)| f.len());
+        let scale = u32::try_from(scale).ok()?;
+        let px = parse_fixed(px, scale).filter(|&p| p > 0)?;
+        let cents = 10u128
+            .checked_pow(self.sz_decimals.checked_add(scale)?)?
+            .checked_mul(1001)?;
+        let lots = cents.div_ceil(u128::from(px) * 100);
+        Some(Sz(u64::try_from(lots).unwrap_or(u64::MAX)))
+    }
+
     /// Native's $10 minimum, as far as recorded blocks 1256340000..=1256359999
     /// decide it (`scripts/refusal_scan.py`).
     fn min_value(&self) -> MinValue {
@@ -93,6 +106,9 @@ impl AssetGrid {
         let quote = (spot && !self.usdc_quote).then_some(Undecided::SpotQuote);
         MinValue {
             limit: self.dollars(10),
+            // Native refused legs of up to 11.97 here (the limit of a market
+            // order is far from its value); 20 leaves room.
+            limit_no_ref: self.dollars(20),
             undecided_buy: quote,
             undecided_sell: quote.or(spot.then_some(Undecided::SpotSell)),
         }
@@ -120,6 +136,8 @@ enum Plan {
     Cancel(User, Vec<CancelReq>, &'static str),
     /// `modify` (`false`) or `batchModify` (`true`).
     Modify(User, Vec<ModifyReq>, bool),
+    /// `SetGlobalAction`: only its reference prices are used.
+    References(Vec<(Asset, Option<Sz>)>),
     Noop,
     Unsupported,
 }
@@ -184,7 +202,27 @@ impl HlExecEngine {
         }
     }
 
+    /// The reference prices of a `SetGlobalAction`: the second of each pair in
+    /// `pxs`, by perp asset. The list replaces the one before; an empty or
+    /// missing one changes nothing.
+    fn references(&self, v: &Value) -> Plan {
+        let pxs = v.get("pxs").and_then(Value::as_array);
+        let Some(pxs) = pxs.filter(|l| !l.is_empty()) else {
+            return Plan::Unsupported;
+        };
+        let perps = self.grids.iter().filter(|g| g.asset < 10_000);
+        let clear = |g: &AssetGrid| {
+            let pair = pxs.get(usize::try_from(g.asset).ok()?)?;
+            g.clear_size(pair.get(1)?.as_str()?)
+        };
+        Plan::References(perps.map(|g| (g.asset, clear(g))).collect())
+    }
+
     fn plan(&self, a: &UserAction<'_>) -> Plan {
+        // Sent by the chain itself, so there is no user.
+        if a.action_type == "SetGlobalAction" {
+            return self.references(a.action);
+        }
         let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
         };
@@ -841,6 +879,7 @@ impl HlExecEngine {
                     user: *u,
                     modifies: m,
                 },
+                Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
                 Plan::Noop => hl_exec::UserAction::Noop,
                 Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
             })
@@ -872,7 +911,7 @@ impl HlExecEngine {
                 _ if r.unsupported => None,
                 _ if st.len() != legs_n => None,
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
-                Plan::Unsupported => None,
+                Plan::References(_) | Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
                     .iter()
                     .zip(st)
