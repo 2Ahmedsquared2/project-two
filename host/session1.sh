@@ -6,6 +6,7 @@
 #        host/session1.sh --preflight             on the host: the checks that need no synced node; only reads
 #        host/session1.sh --i-have-ahmeds-yes     the real run, on the Tokyo host, after Ahmed said yes
 #        add --only N to run one step again (1..7) after a stop or a crash
+#        add --detach to the real run: it goes on as the systemd unit session1 when the connection drops
 #
 # This script runs no AWS command. Starting and stopping the machine, the
 # security group ports and the copy to the bucket are printed as MANUAL steps
@@ -68,6 +69,7 @@ INFO_URL="http://localhost:3001/info"
 DRY=0
 REAL=0
 PREFLIGHT=0
+DETACH=0
 PF_FAILED=0
 ONLY=""
 WRAPUP=0
@@ -83,11 +85,13 @@ usage() {
   cat <<'EOF'
 usage: host/session1.sh --dry-run
        host/session1.sh --preflight
-       host/session1.sh --i-have-ahmeds-yes [--only N]
+       host/session1.sh --i-have-ahmeds-yes [--detach] [--only N]
 --dry-run prints every step, its commands and budget and changes nothing.
 --preflight checks on the host what can be checked before native runs; it only
 reads, and exits 2 when something is missing.
 The real run starts native and needs Ahmed's yes for the paid session.
+--detach starts it as the systemd unit session1 and returns: a dropped
+connection does not stop it. Its output goes to run.log in the session directory.
 EOF
 }
 
@@ -97,6 +101,7 @@ parse_args() {
       --dry-run) DRY=1; shift ;;
       --preflight) PREFLIGHT=1; shift ;;
       --i-have-ahmeds-yes) REAL=1; shift ;;
+      --detach) DETACH=1; shift ;;
       --only)
         if (($# < 2)); then usage >&2; exit 2; fi
         ONLY="$2"; shift 2 ;;
@@ -104,6 +109,9 @@ parse_args() {
       *) echo "session1.sh: unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
   done
+  if ((DETACH == 1 && REAL == 0)); then
+    echo "session1.sh: refused. --detach is for the real run only and needs --i-have-ahmeds-yes." >&2; exit 2
+  fi
   if ((DRY + REAL + PREFLIGHT > 1)); then
     echo "session1.sh: take one of --dry-run, --preflight and --i-have-ahmeds-yes" >&2; exit 2
   fi
@@ -124,13 +132,34 @@ cmd() { # print a command; run it unless dry
   printf '    $ %s\n' "$*"
   if ((DRY == 0)); then "$@"; fi
 }
-cmd_bg() { # cmd_bg LOGNAME CMD... : start in the background, pid in $SESSION_DIR/visor.pid
-  local log="$SESSION_DIR/$1.log"; shift
-  printf '    $ nohup %s > %s 2>&1 &\n' "$*" "$log"
-  if ((DRY == 0)); then
-    nohup "$@" > "$log" 2>&1 &
-    echo $! > "$SESSION_DIR/visor.pid"
+run_unit() { # run_unit NAME CMD... : run CMD as this user in its own systemd unit, output to $SESSION_DIR/NAME.log
+  # Its own unit, so that neither a dropped connection nor the end of this script stops it.
+  # TimeoutStopSec is over STOP_WAIT_S: systemd must not kill a node that is still writing.
+  local log="$SESSION_DIR/${LOG_NAME:-$1}.log"
+  local c=(sudo -n systemd-run "--unit=$1" --collect "--uid=$(id -u)" "--gid=$(id -g)" "--setenv=HOME=$HOME" "--setenv=PATH=$PATH"
+    -p "WorkingDirectory=$HOME" -p "StandardOutput=append:$log" -p "StandardError=append:$log" -p "TimeoutStopSec=$((STOP_WAIT_S * 2))")
+  shift
+  if ((DRY == 0)); then : >> "$log"; fi # else systemd makes it, owned by root
+  cmd "${c[@]}" "$@"
+}
+cmd_bg() { # cmd_bg UNIT CMD... : start native
+  if ! run_unit "$@"; then halt "the unit $1 did not start"; fi
+  if ((DRY == 0)); then echo "$1" > "$SESSION_DIR/native.unit"; fi
+}
+detach() { # detach ARGS... : this script again, with ARGS, as the unit session1
+  local v e=("SESSION1_DIR=$SESSION_DIR")
+  for v in SESSION1_HL_HOME SESSION1_VISOR SESSION1_HL_NODE SESSION1_GRIDS; do
+    if [ -n "${!v:-}" ]; then e+=("$v=${!v}"); fi
+  done
+  mkdir -p "$SESSION_DIR"
+  if ! LOG_NAME=run run_unit session1 env "${e[@]}" bash "$here/session1.sh" "$@"; then
+    say "NOT STARTED: systemd-run failed (is a unit session1 still running?). The machine is on and billed until its timer or the aws agent stops it."
+    exit 2
   fi
+  say "started as the unit session1. A refusal or a failed preflight shows in the log within minutes:"
+  say "    systemctl is-active session1"
+  say "    tail -n 50 $SESSION_DIR/run.log"
+  say "    systemctl is-active visor-A visor-B      (native; B from step 5 on)"
 }
 plan() { printf '    $ %s\n' "$*"; } # display only: run by a later function
 cmd_soft() { # like cmd, but a failure is printed and the step goes on
@@ -413,14 +442,13 @@ record_hash() { # record_hash LABEL
 }
 
 stop_native() {
-  local pid i
-  if [ -s "$SESSION_DIR/visor.pid" ]; then
-    pid="$(cat "$SESSION_DIR/visor.pid")"
-    if kill -0 "$pid" 2> /dev/null; then kill -TERM "$pid"; fi
+  local i
+  if [ -s "$SESSION_DIR/native.unit" ]; then # ends the visor and the node; a unit that is gone already is no error
+    sudo -n systemctl stop --no-block "$(cat "$SESSION_DIR/native.unit")" || true
   fi
   for ((i = 0; i < STOP_WAIT_S / 5; i++)); do
     if [ -z "$(native_pid)" ]; then say "    native stopped"; return 0; fi
-    if ((i == 12)); then kill -TERM "$(native_pid)" 2> /dev/null || true; fi
+    if ((i == 12)); then pkill -TERM -x hl-visor || true; kill -TERM "$(native_pid)" 2> /dev/null || true; fi
     sleep 5
   done
   say "    native still running after ${STOP_WAIT_S} s"
@@ -455,6 +483,7 @@ pf_skip() { say "    PREFLIGHT not checked: $*"; }
 
 other_homes() { echo "/home/* /root"; } # left as patterns: the caller expands them
 have_cargo() { command -v cargo > /dev/null; }
+have_units() { command -v systemd-run > /dev/null; }
 node_bin() { # the node binary the visor left, or empty
   local f
   for f in "${SESSION1_HL_NODE:-}" "$HOME/hl-node" "$(dirname "$VISOR")/hl-node"; do
@@ -494,6 +523,7 @@ pf_files() {
 
 pf_cargo() {
   if have_cargo; then pf_ok "cargo is on PATH"; else pf_fail "cargo is not on PATH and not in $HOME/.cargo/bin"; fi
+  if have_units; then pf_ok "systemd-run is there"; else pf_fail "systemd-run is missing: native runs in its own unit"; fi
 }
 
 pf_disk() {
@@ -565,7 +595,7 @@ pf_native_times() {
   local f
   f="$(newest_file "$HL_HOME/data/node_fast_block_times")"
   if [ -z "$f" ]; then pf_skip "native-times (no old node_fast_block_times file): step 3 checks the first new line"
-  elif [ ! -x "$BIN/p2-node" ]; then pf_skip "native-times (p2-node is not built yet): step 1 checks it right after the build"
+  elif [ ! -x "$BIN/p2-node" ]; then pf_skip "native-times (p2-node is not built yet): step 3 checks it after the build"
   elif native_times_reads "$f"; then pf_ok "native-times reads a line of $f"
   else pf_fail "p2-node native-times does not read the newest line of $f"; fi
 }
@@ -590,7 +620,7 @@ pf_states() { # the newest state may be cut off by the last stop, so the one bef
 # ================= the seven steps =================
 
 step1() {
-  step_begin 1 "Start, disk and memory, tools, host record" "$B1"
+  step_begin 1 "Start, disk and memory, host record" "$B1"
   check "preflight (also alone: --preflight): node files and their home, cargo, ${START_FREE_GB} GB free, clock within ${MAX_CLOCK_OFF_S} s, hl-node --version and flags, an old timing line, an old state; a failure exits 2 before anything starts" step1_preflight
   manual "start the machine <INSTANCE> with profile <PROFILE> in <REGION>; re-read the list price first (the plan quotes it from 2026-11-19)"
   manual "open inbound 4001 and 4002 in the security group <SG> for the session only; nothing else, 3001 never"
@@ -609,8 +639,6 @@ step1() {
   cmd free -m
   cmd df -h "$HL_HOME"
   cmd nproc
-  cmd cargo build --release -j 4 --manifest-path "$REPO_DIR/Cargo.toml" -p hl-block -p hl-node-convert -p book-check -p p2-node
-  check "the built p2-node reads an old node_fast_block_times line, if there is one; else exit 2" native_times_after_build
   cmd "$here/capture-host.sh" "$SESSION_DIR/host-before"
   cmd sudo "$here/tune.sh" --hugepages 0
   note "--hugepages 0: our side runs nothing timed in this session, so no memory is taken from native (risk 5)"
@@ -619,10 +647,24 @@ step1() {
 
 step1_preflight() { if ! (preflight); then refuse_session; fi; }
 
-native_times_after_build() {
-  PF_FAILED=0
-  pf_native_times
-  if ((PF_FAILED == 1)); then refuse_session; fi
+BUILD=(nice -n 19 cargo build --release -j 2 --manifest-path "$REPO_DIR/Cargo.toml" -p hl-block -p hl-node-convert -p book-check -p p2-node)
+start_build() { # next to the sync, which is the long part; a failed build is recorded and stops nothing
+  echo running > "$SESSION_DIR/build.status"
+  (
+    rc=0
+    "${BUILD[@]}" > "$SESSION_DIR/build.log" 2>&1 || rc=$?
+    echo "$rc" > "$SESSION_DIR/build.status"
+  ) &
+}
+build_state() {
+  local st
+  st="$(cat "$SESSION_DIR/build.status" 2> /dev/null || true)"
+  case "$st" in
+    "") echo "release build: not started" ;;
+    running) echo "release build: not finished" ;;
+    0) echo "release build: ok" ;;
+    *) echo "release build: FAILED (exit $st), see build.log" ;;
+  esac
 }
 
 step2() {
@@ -630,6 +672,8 @@ step2() {
   cmd touch "$SESSION_DIR/sync.marker"
   cmd_bg visor-A "$VISOR" run-non-validator "${FLAGS_A[@]}"
   put flags-A.txt "${FLAGS_A[*]}"
+  plan "${BUILD[*]} > $SESSION_DIR/build.log 2>&1 &"
+  if ((DRY == 0)); then start_build; fi
   if ((DRY == 0)); then
     say "    waiting up to 60 s for the hl-node child"
     local i
@@ -643,8 +687,11 @@ step2() {
   unconfirmed "hl-node --version prints a version; check: read binary-version.txt. If empty, record the output of 'hl-node --help' by hand"
   check "wait for the tip: lag under ${TIP_LAG_S} s on 3 polls in a row; warn at ${SYNC_WARN_MIN} min, STOP at ${SYNC_STOP_MIN} min" wait_sync
   note "early stop: no block applied in ${SYNC_FIRST_BLOCK_MIN} min; or, every ${SYNC_WINDOW_MIN} min from the first one, a speed of 1 or less or a projection over ${SYNC_STOP_MIN} min"
+  check "the release build: its state is recorded; a failed one stops neither the sync nor the capture" record_build
   put steps.log "step 2 end"
 }
+
+record_build() { put steps.log "$(build_state)"; }
 
 wait_sync() {
   local t0 t1 mins
@@ -692,7 +739,8 @@ accept_height() {
 
 accept_native_times() {
   local r="native-times reads a new line: yes"
-  if ! native_times_reads "$(newest_file "$HL_HOME/data/node_fast_block_times")"; then r="native-times reads a new line: NO"; fi
+  if [ ! -x "$BIN/p2-node" ]; then r="native-times not checked, no p2-node: $(build_state)"
+  elif ! native_times_reads "$(newest_file "$HL_HOME/data/node_fast_block_times")"; then r="native-times reads a new line: NO"; fi
   put accept.txt "$r" > /dev/null
   say "    $r"
 }
@@ -923,6 +971,7 @@ run_step6_tools() {
   last="$(tail -n1 "$SESSION_DIR/abci/HEIGHTS")"
   h0="$first"
   hlnode="$(cat "$SESSION_DIR/hl-node.path")"
+  put step6.log "$(build_state)"
   if [ ! -x "$hlnode" ]; then put step6.log "hl-node path $hlnode not executable" > /dev/null; return 0; fi
   gaps=--no-gaps
   if have_flag "$BIN/hl-node-convert" --allow-gaps; then gaps=""; fi
@@ -1084,6 +1133,10 @@ main() {
   parse_args "$@"
   if ! have_cargo && [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi # not a login shell
   if ((PREFLIGHT == 1)); then preflight; exit 0; fi
+  if ((DETACH == 1)); then
+    if [ -n "$ONLY" ]; then detach --i-have-ahmeds-yes --only "$ONLY"; else detach --i-have-ahmeds-yes; fi
+    exit 0
+  fi
   trap on_exit EXIT
   if ((DRY == 1)); then
     say "session1.sh DRY RUN: nothing is started, written or run. Repo $REPO_DIR, session directory $SESSION_DIR."

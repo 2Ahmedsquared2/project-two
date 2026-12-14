@@ -64,6 +64,10 @@ stub timedatectl '[ "$1" = show ] && echo "${T_SYNCED:-yes}"; exit 0'
 stub chronyc 'echo "System time     : ${T_OFFSET:-0.000012} seconds slow of NTP time"'
 stub uname 'if [ -n "$T_LINUX" ]; then echo Linux; else exec /usr/bin/uname "$@"; fi'
 stub pgrep 'exit 1'
+stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ ! -e "$HOME/unit-broken" ]'
+stub systemctl 'echo "systemctl $*" >> "$HOME/calls"'
+stub nice 'echo "nice $*" >> "$HOME/calls"; shift 2; exec "$@"'
+for n in free nproc pkill; do stub "$n" 'exit 0'; done
 
 replaced='
 source "$S1"
@@ -463,5 +467,56 @@ refute "native that needs 290 s is waited for" "still running" "$out"
 packed; mkdir -p "$k/hl/data/periodic_abci_states/d"; echo a > "$k/hl/data/periodic_abci_states/d/1.rmp"; touch -t 202612010130 "$k/hl/data/periodic_abci_states/d/1.rmp"; echo b > "$k/hl/data/periodic_abci_states/d/2.rmp"
 fn "$k" link_new_states > /dev/null
 [ ! -e "$c/abci/1.rmp" ] && [ -e "$c/abci/2.rmp" ] && ok "states of the catch-up are not linked" || bad "states of the catch-up are not linked"
+
+# ---- item 7: detached, native in its own unit, the build next to the sync ----
+d="$work/det"
+node_home det
+for a in "--detach" "--detach --dry-run" "--detach --preflight"; do
+  out="$(T_LINUX=1 fn "$d" "main $a")"; rc=$?
+  expect "$a without the yes flag is refused" 2 "$rc" "refused" "$out"
+done
+[ ! -e "$d/calls" ] && [ ! -e "$d/session1" ] && ok "and nothing was started or created" || bad "and nothing was started or created"
+det() { T_LINUX=1 SESSION1_GRIDS=/g.json fn "$d" "$real main --detach --i-have-ahmeds-yes $1"; }
+out="$(det "")"; rc=$?
+expect "--detach starts a unit and returns" 0 "$rc" "systemctl is-active session1" "$out"
+expect "it prints how to read the log" 0 "$rc" "tail -n 50 $d/session1/run.log" "$out"
+refute "it runs no step itself" "STEP" "$out"
+call="$(cat "$d/calls" 2> /dev/null)"
+[ "$(grep -c systemd-run <<<"$call")" = 1 ] && ok "one unit" || bad "one unit: $call"
+expect "the unit is session1" 0 0 "--unit=session1 " "$call"
+expect "it runs as this user" 0 0 "--uid=$(id -u) " "$call"
+expect "its log is in the session directory" 0 0 "StandardOutput=append:$d/session1/run.log" "$call"
+expect "it gets the session directory and the settings" 0 0 "SESSION1_DIR=$d/session1 .*SESSION1_GRIDS=/g.json" "$call"
+expect "it runs this script with the yes flag" 0 0 "host/session1.sh --i-have-ahmeds-yes\$" "$call"
+rm "$d/calls"; det "--only 4" > /dev/null
+expect "--only is passed on" 0 0 "--i-have-ahmeds-yes --only 4\$" "$(cat "$d/calls" 2> /dev/null)"
+: > "$d/unit-broken"
+out="$(det "")"; expect "a unit that does not start is reported" 2 $? "NOT STARTED" "$out"
+out="$(fn "$d" "$polls"'cmd_bg visor-A "$VISOR" run-non-validator --x')"
+expect "native that does not start stops the session" 3 $? "STOP CONDITION.*visor-A" "$out"
+rm "$d/unit-broken" "$d/calls"
+
+two="$wrap$polls"'record_hash() { :; }; wait_sync() { echo WAITED; }; native_pid() { echo 1; }; step2; wait; build_state; '
+out="$(fn "$d" "$two")"; rc=$?
+expect "step 2 starts the build and waits for the tip" 0 "$rc" "WAITED" "$out"
+call="$(cat "$d/calls" 2> /dev/null)"
+expect "native runs in its own unit" 0 0 "--unit=visor-A .*append:$d/session1/visor-A.log.* $d/hl-visor run-non-validator --write-order-statuses" "$call"
+expect "the build runs under nice, after native started" 0 0 "^nice -n 19 cargo build --release" "$(tail -n 1 <<<"$call")"
+expect "a good build is recorded" 0 "$rc" "release build: ok" "$out"
+stub cargo 'echo "error: no such crate"; exit 101'
+out="$(fn "$d" "$two")"; rc=$?
+expect "a failed build does not stop step 2" 0 "$rc" "WAITED" "$out"
+expect "it is recorded" 0 "$rc" "release build: FAILED (exit 101)" "$out"
+grep -q "no such crate" "$d/session1/build.log" && ok "its output is in build.log" || bad "its output is in build.log"
+rm "$d/bin/p2-node"
+out="$(fn "$d" "$polls"'accept_native_times')"; expect "acceptance names the missing tool and goes on" 0 $? "not checked.*FAILED" "$out"
+stub cargo 'echo "cargo $*" >> "$HOME/calls"'
+mkdir -p "$d/host"; for n in capture-host.sh tune.sh; do printf '#!/bin/sh\n' > "$d/host/$n"; chmod +x "$d/host/$n"; done
+rm "$d/calls"
+out="$(fn "$d" "$polls"'here="$HOME/host"; step1')"; expect "step 1 runs" 0 $? "STEP 1" "$out"
+refute "step 1 builds nothing: native starts first" "cargo build" "$(cat "$d/calls" 2> /dev/null)"
+out="$(fn "$d" "$wrap$polls"'stop_native')"
+expect "native is stopped through its unit" 0 $? "systemctl stop --no-block visor-A" "$(cat "$d/calls" 2> /dev/null)"
+out="$(fn "$d" 'have_units() { false; }; preflight')"; pf_refuses "no systemd-run" "systemd-run" "$out" $?
 
 exit "$fail"
