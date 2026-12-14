@@ -5,7 +5,9 @@
 //!
 //! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
 //! or `{"p": N}`, with or without a builder fee), `modify`, `batchModify`, `cancel`,
-//! `cancelByCloid`, `noop`. Everything else, and any action with a leg the
+//! `cancelByCloid`, `noop`, and the two price updates (`SetGlobalAction`,
+//! `validatorL1UpdateReferenceOracle`; whether the sender may send one is not
+//! checked, since none was ever refused). Everything else, and any action with a leg the
 //! engine rejected for a reason whose native text is not recorded, is
 //! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
 //! block never counts as reproduced. Texts and shapes come from recorded
@@ -144,6 +146,9 @@ pub struct HlExecEngine {
     /// Highest approved fee by (user, builder), in the unit of an order's `f`.
     /// A pair that is missing is unknown, not refused.
     approvals: HashMap<(User, User), u64>,
+    /// Each validator's last oracle prices, as (coin, price) text. Not used
+    /// yet: margin needs them, and how native combines them is not known.
+    oracle: HashMap<User, Vec<(String, String)>>,
 }
 
 /// Legs of orders whose builder fee no known approval covers.
@@ -154,12 +159,40 @@ enum Plan {
     Cancel(User, Vec<CancelReq>, &'static str),
     /// `modify` (`false`) or `batchModify` (`true`).
     Modify(User, Vec<ModifyReq>, bool),
-    /// `SetGlobalAction`: only its reference prices are used.
-    References(Vec<(Asset, Option<Sz>)>),
+    /// `SetGlobalAction`: its reference prices, and whether the action has the
+    /// recorded shape, so that native's answer is known.
+    References(Vec<(Asset, Option<Sz>)>, bool),
+    /// `validatorL1UpdateReferenceOracle`: the sender and its oracle prices.
+    Oracle(User, Vec<(String, String)>),
     /// An `order` of this many legs, its builder's approval not known.
     BuilderUnknown(u64),
     Noop,
     Unsupported,
+}
+
+impl Plan {
+    /// What the execution core is asked to do for it.
+    fn typed(&self) -> hl_exec::UserAction<'_> {
+        match self {
+            Plan::Order(u, l) => hl_exec::UserAction::Order {
+                user: *u,
+                orders: l,
+            },
+            Plan::Cancel(u, c, _) => hl_exec::UserAction::Cancel {
+                user: *u,
+                cancels: c,
+            },
+            Plan::Modify(u, m, _) => hl_exec::UserAction::Modify {
+                user: *u,
+                modifies: m,
+            },
+            Plan::References(l, _) => hl_exec::UserAction::ReferencePrices(l),
+            Plan::Noop | Plan::Oracle(..) => hl_exec::UserAction::Noop,
+            Plan::BuilderUnknown(_) | Plan::Unsupported => {
+                hl_exec::UserAction::Unsupported("unsupported")
+            }
+        }
+    }
 }
 
 impl HlExecEngine {
@@ -174,6 +207,7 @@ impl HlExecEngine {
             cloids_lossy: false,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            oracle: HashMap::new(),
         };
         e.set_rules();
         e
@@ -203,6 +237,13 @@ impl HlExecEngine {
     pub fn approve_builder(&mut self, user: &str, builder: &str, max_fee: u64) -> bool {
         let pair = parse_user(user).zip(parse_user(builder));
         pair.map(|p| self.approvals.insert(p, max_fee)).is_some()
+    }
+
+    /// The (coin, price) list of `validator`'s last accepted
+    /// `validatorL1UpdateReferenceOracle`.
+    #[must_use]
+    pub fn oracle_prices(&self, validator: &str) -> Option<&[(String, String)]> {
+        Some(self.oracle.get(&parse_user(validator)?)?.as_slice())
     }
 
     /// What an approval action changed is not decoded, so its user's approvals
@@ -260,7 +301,8 @@ impl HlExecEngine {
     /// The reference prices of a `SetGlobalAction`: the second of each pair in
     /// `pxs`, by perp asset. The list replaces the one before; an empty or
     /// missing one changes nothing.
-    fn references(&self, v: &Value) -> Plan {
+    fn references(&self, a: &UserAction<'_>) -> Plan {
+        let v = a.action;
         let pxs = v.get("pxs").and_then(Value::as_array);
         let Some(pxs) = pxs.filter(|l| !l.is_empty()) else {
             return Plan::Unsupported;
@@ -270,13 +312,24 @@ impl HlExecEngine {
             let pair = pxs.get(usize::try_from(g.asset).ok()?)?;
             g.clear_size(pair.get(1)?.as_str()?)
         };
-        Plan::References(perps.map(|g| (g.asset, clear(g))).collect())
+        let recorded = has_keys(
+            v,
+            &["type", "pxs", "externalPerpPxs", "usdtUsdcPx", "nativePx"],
+        ) && pxs.iter().all(|p| match p.as_array().map(Vec::as_slice) {
+            Some([Value::Null, Value::Null]) => true,
+            Some([x, y]) => is_price(x) && is_price(y),
+            _ => false,
+        }) && price_list(v.get("externalPerpPxs")).is_some()
+            && ["usdtUsdcPx", "nativePx"].iter().all(|k| is_price(&v[k]))
+            && a.user.is_some()
+            && a.vault_address.is_none();
+        Plan::References(perps.map(|g| (g.asset, clear(g))).collect(), recorded)
     }
 
     fn plan(&self, a: &UserAction<'_>) -> Plan {
-        // Sent by the chain itself, so there is no user.
+        // The prices count whoever sent them.
         if a.action_type == "SetGlobalAction" {
-            return self.references(a.action);
+            return self.references(a);
         }
         let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
@@ -284,6 +337,10 @@ impl HlExecEngine {
         let v = a.action;
         match a.action_type {
             "noop" => Plan::Noop,
+            "validatorL1UpdateReferenceOracle" => match oracle_update(v) {
+                Some(l) if a.vault_address.is_none() => Plan::Oracle(user, l),
+                _ => Plan::Unsupported,
+            },
             "order" => {
                 let fee = match v.get("builder") {
                     None | Some(Value::Null) => None,
@@ -740,6 +797,7 @@ impl HlExecEngine {
             cloids_lossy: false,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            oracle: HashMap::new(),
         };
         e.set_rules();
         Ok((e, rep))
@@ -920,28 +978,7 @@ impl HlExecEngine {
             self.forget_approvals(a);
         }
         let plans: Vec<Plan> = actions.iter().map(|a| self.plan(a)).collect();
-        let typed: Vec<hl_exec::UserAction<'_>> = plans
-            .iter()
-            .map(|p| match p {
-                Plan::Order(u, l) => hl_exec::UserAction::Order {
-                    user: *u,
-                    orders: l,
-                },
-                Plan::Cancel(u, c, _) => hl_exec::UserAction::Cancel {
-                    user: *u,
-                    cancels: c,
-                },
-                Plan::Modify(u, m, _) => hl_exec::UserAction::Modify {
-                    user: *u,
-                    modifies: m,
-                },
-                Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
-                Plan::Noop => hl_exec::UserAction::Noop,
-                Plan::BuilderUnknown(_) | Plan::Unsupported => {
-                    hl_exec::UserAction::Unsupported("unsupported")
-                }
-            })
-            .collect();
+        let typed: Vec<hl_exec::UserAction<'_>> = plans.iter().map(Plan::typed).collect();
         let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
         let ms = block_time_ns / 1_000_000;
         let out = match bundle_lens {
@@ -972,7 +1009,12 @@ impl HlExecEngine {
                 _ if r.unsupported => None,
                 _ if st.len() != legs_n => None,
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
-                Plan::References(_) | Plan::BuilderUnknown(_) | Plan::Unsupported => None,
+                Plan::Oracle(validator, list) => {
+                    self.oracle.insert(*validator, list.clone());
+                    Some(set_global_answer())
+                }
+                Plan::References(_, recorded) => recorded.then(set_global_answer),
+                Plan::BuilderUnknown(_) | Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
                     .iter()
                     .zip(st)
@@ -1149,6 +1191,51 @@ fn builder_fee(b: &Value) -> Option<BuilderFee> {
         builder: parse_user(b.get("b")?.as_str()?)?,
         fee: b.get("f")?.as_u64()?,
     })
+}
+
+/// Native's answer to every recorded `SetGlobalAction` and
+/// `validatorL1UpdateReferenceOracle` (9,055 in blocks
+/// 1256340000..=1256359999, none refused).
+fn set_global_answer() -> Value {
+    json!({"status": "ok", "response": {"type": "setGlobal", "data": []}})
+}
+
+/// Exactly these keys.
+fn has_keys(v: &Value, keys: &[&str]) -> bool {
+    v.as_object()
+        .is_some_and(|m| m.len() == keys.len() && keys.iter().all(|k| m.contains_key(*k)))
+}
+
+/// A plain decimal, as text.
+fn is_price(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        let (w, f) = s.split_once('.').unwrap_or((s, "0"));
+        [w, f]
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// `[[coin, price], ..]`; `None` for any other form.
+fn price_list(v: Option<&Value>) -> Option<Vec<(String, String)>> {
+    let pair = |p: &Value| match p.as_array()?.as_slice() {
+        [c, x] if is_price(x) => Some((c.as_str()?.to_owned(), x.as_str()?.to_owned())),
+        _ => None,
+    };
+    v?.as_array()?.iter().map(pair).collect()
+}
+
+/// The oracle prices of a `validatorL1UpdateReferenceOracle` of the recorded
+/// shape.
+fn oracle_update(v: &Value) -> Option<Vec<(String, String)>> {
+    let scalars = v.get("scalarUpdates")?;
+    price_list(v.get("externalPerpPxs"))?;
+    (has_keys(
+        v,
+        &["type", "oraclePxs", "externalPerpPxs", "scalarUpdates"],
+    ) && has_keys(scalars, &["usdtUsdcPx", "nativePx"])
+        && scalars.as_object()?.values().all(is_price))
+    .then(|| price_list(v.get("oraclePxs")))?
 }
 
 /// `grouping`: `"na"` is no priority fee, `{"p": N}` is fee rate `N` (38,009

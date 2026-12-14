@@ -537,8 +537,6 @@ impl Engine {
                             self.clear_sz[ix(b)] = clear;
                         }
                     }
-                    unsupported = true;
-                    self.out.has_unsupported = true;
                 }
                 UserAction::Unsupported(_) => {
                     unsupported = true;
