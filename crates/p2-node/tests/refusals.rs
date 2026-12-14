@@ -8,6 +8,7 @@ use p2_node::engine::{ActionResult, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine};
 use serde_json::{json, Value};
 
+const B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /// (asset, szDecimals): perps, spot pairs, builder perps.
@@ -310,4 +311,117 @@ fn the_usdc_quote_comes_from_spot_meta() {
     let grids = p2_node::grids::build(perps, spot, "[null]", &[]).unwrap();
     let flags: Vec<_> = grids.iter().map(|g| (g.asset, g.usdc_quote)).collect();
     assert_eq!(flags, [(0, false), (10_001, true), (10_002, false)]);
+}
+
+/// Native's list of (oracle, reference) prices, by perp asset.
+fn prices(pxs: &Value) -> Value {
+    json!({"type": "SetGlobalAction", "pxs": pxs})
+}
+
+/// What A's leg does against a large order of B at `at`: the size it filled,
+/// or the name it was left undecided under.
+fn take(e: &mut HlExecEngine, at: &str, taker: &Value) -> Result<String, &'static str> {
+    let buy = taker["b"].as_bool().unwrap();
+    let asset = u32::try_from(taker["a"].as_u64().unwrap()).unwrap();
+    let before: Vec<_> = e.undecided_legs().collect();
+    run(e, Some(B), &order(&[leg(asset, !buy, at, "1000", "Alo")]));
+    let (r, d) = run(e, Some(A), &order(std::slice::from_ref(taker)));
+    match r {
+        ActionResult::Response(v) => {
+            let filled = v.pointer("/response/data/statuses/0/filled/totalSz");
+            Ok(filled.unwrap().as_str().unwrap().to_owned())
+        }
+        ActionResult::Unsupported => {
+            assert_eq!(d, [], "an undecided leg changes nothing");
+            let new = e.undecided_legs().find(|x| !before.contains(x));
+            Err(new.unwrap().0)
+        }
+    }
+}
+
+const NO_REF: &str = "minvalue-taker-no-ref";
+const AT_REF: &str = "minvalue-taker";
+
+/// Builder perps, spot, and main perps before the first price list. Native
+/// refused orders of up to 11.97 by limit price here, so 20 is the line.
+#[test]
+fn taking_without_a_reference_price_is_undecided_under_twenty() {
+    for (a, px, sz, want) in [
+        (200_014, "153.31", "0.078", Err(NO_REF)),
+        (0, "48260", "0.00002", Err(NO_REF)),
+        (0, "50000", "0.00039", Err(NO_REF)),
+        (0, "50000", "0.0004", Ok("0.0004".to_owned())),
+        (10_142, "50000", "0.00039", Err(NO_REF)),
+        (10_142, "50000", "0.0004", Ok("0.0004".to_owned())),
+    ] {
+        for tif in ["Ioc", "Gtc"] {
+            let got = take(&mut engine(), px, &leg(a, true, px, sz, tif));
+            assert_eq!(got, want, "{a} {px} {sz} {tif}");
+        }
+    }
+}
+
+/// The reference value decides, not the limit: undecided under 10.01.
+#[test]
+fn taking_at_a_reference_price_is_undecided_under_ten_and_a_cent() {
+    let pxs = json!([["1", "50000"], ["1", "1001.0"]]);
+    for (a, at, px, sz, want) in [
+        (0, "50000", "50000", "0.0002", Err(AT_REF)),
+        (0, "50000", "50000", "0.00021", Ok("0.00021".to_owned())),
+        // 10.01 to the cent, and one lot less.
+        (1, "1001", "1001", "0.01", Ok("0.01".to_owned())),
+        (1, "1001", "1001", "0.0099", Err(AT_REF)),
+        // Worth 12 by its limit, 10 by the reference.
+        (0, "50000", "60000", "0.0002", Err(AT_REF)),
+    ] {
+        let mut e = engine();
+        assert_eq!(
+            run(&mut e, Some(A), &prices(&pxs)).0,
+            ActionResult::Unsupported
+        );
+        let got = take(&mut e, at, &leg(a, true, px, sz, "Ioc"));
+        assert_eq!(got, want, "{a} {px} {sz}");
+    }
+}
+
+/// A GTC may rest what it does not fill, so its limit value counts as well.
+#[test]
+fn a_crossing_gtc_under_ten_by_its_limit_is_undecided() {
+    for (tif, want) in [
+        ("Gtc", Err("minvalue-taker-limit")),
+        ("Ioc", Ok("0.00021".to_owned())),
+    ] {
+        let mut e = engine();
+        run(&mut e, None, &prices(&json!([["1", "50000"]])));
+        let got = take(&mut e, "50000", &leg(0, false, "40000", "0.00021", tif));
+        assert_eq!(got, want, "{tif}");
+    }
+}
+
+/// The last non-empty list holds, also across a resync; an asset it leaves out
+/// or gives no usable price has none.
+#[test]
+fn the_last_price_list_is_the_reference() {
+    let small = leg(0, true, "50000", "0.0003", "Ioc"); // 15 dollars
+    let mut e = engine();
+    assert_eq!(take(&mut e, "50000", &small), Err(NO_REF));
+    run(&mut e, None, &prices(&json!([["1", "50000"]])));
+    for no_change in [json!([]), Value::Null] {
+        run(&mut e, None, &prices(&no_change));
+    }
+    e.resync(1, &[]);
+    assert_eq!(take(&mut e, "50000", &small).as_deref(), Ok("0.0003"));
+    run(&mut e, None, &prices(&json!([["1", "30000"]])));
+    assert_eq!(take(&mut e, "50000", &small), Err(AT_REF));
+    for none in [
+        json!(["1", null]),
+        json!(["1", "0"]),
+        json!(["1", "x"]),
+        json!("1"),
+    ] {
+        let mut e = engine();
+        run(&mut e, None, &prices(&json!([["1", "50000"]])));
+        run(&mut e, None, &prices(&json!([none])));
+        assert_eq!(take(&mut e, "50000", &small), Err(NO_REF));
+    }
 }

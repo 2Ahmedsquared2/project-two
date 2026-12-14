@@ -150,6 +150,11 @@ pub enum UserAction<'a> {
         /// Legs.
         modifies: &'a [ModifyReq],
     },
+    /// New reference prices, for the minimum value of orders that fill at
+    /// once: per asset the smallest size worth enough, `None` without a price.
+    /// Applied at the action's place in the block and answered unsupported:
+    /// the action does more than this.
+    ReferencePrices(&'a [(Asset, Option<Sz>)]),
     /// `noop`: changes nothing in the modelled state.
     Noop,
     /// Any action the engine does not model (its `type` string).
@@ -240,6 +245,9 @@ pub enum OrderStatus {
 pub struct MinValue {
     /// An order that rests with `px * sz` under this is refused.
     pub limit: u128,
+    /// An order that fills at once with no reference price and `px * sz`
+    /// under this is left undecided.
+    pub limit_no_ref: u128,
     /// The answer for such a buy instead, where native's is not known.
     pub undecided_buy: Option<Undecided>,
     /// The same for a sell.
@@ -253,6 +261,14 @@ pub enum Undecided {
     SpotSell,
     /// Resting order under the limit on a pair not quoted in USDC.
     SpotQuote,
+    /// Fills at once, worth too little at the reference price. Native takes
+    /// and refuses such orders by a rule the records do not show.
+    TakerAtRef,
+    /// Fills at once, worth enough at the reference price but not at its own
+    /// limit price, and may rest in part (GTC).
+    TakerLimit,
+    /// Fills at once, worth little at its limit price; no reference price.
+    TakerNoRef,
 }
 
 impl Undecided {
@@ -262,6 +278,9 @@ impl Undecided {
         match self {
             Self::SpotSell => "minvalue-spot-sell",
             Self::SpotQuote => "minvalue-spot-quote",
+            Self::TakerAtRef => "minvalue-taker",
+            Self::TakerLimit => "minvalue-taker-limit",
+            Self::TakerNoRef => "minvalue-taker-no-ref",
         }
     }
 }
