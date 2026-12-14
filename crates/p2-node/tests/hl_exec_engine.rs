@@ -369,3 +369,216 @@ fn expiry_still_applies_in_bundles() {
         ActionResult::Response(json!({"status":"err","response":"Action already expired"}))
     );
 }
+
+fn ok_default() -> ActionResult {
+    ActionResult::Response(json!({"status":"ok","response":{"type":"default"}}))
+}
+
+fn statuses(statuses: &Value) -> ActionResult {
+    ActionResult::Response(
+        json!({"status":"ok","response":{"type":"order","data":{"statuses":statuses}}}),
+    )
+}
+
+fn modify(oid: Value, px: &str, sz: &str, tif: &str) -> Value {
+    json!({"type":"modify","oid":oid,"order":{"a":0,"b":true,"p":px,"s":sz,"r":false,"t":{"limit":{"tif":tif}}}})
+}
+
+/// `grouping: {"p": N}` is an order with a priority fee: same response shape
+/// as `"na"` (38,009 of 74,586 order actions in 400 recorded blocks).
+#[test]
+fn priority_fee_grouping_is_modelled_and_other_groupings_are_not() {
+    let mut e = engine();
+    let mut o = order(true, "100", "0.01", "Gtc");
+    o["grouping"] = json!({"p": 68});
+    let (r, _) = run(&mut e, A, &o);
+    assert_eq!(r, statuses(&json!([{"resting":{"oid":0}}])));
+    for g in [json!({"p": 1, "x": 2}), json!({"p": "1"}), json!("normalTpsl")] {
+        o["grouping"] = g;
+        assert_eq!(run(&mut e, A, &o).0, ActionResult::Unsupported);
+    }
+    // a builder fee is not modelled.
+    let mut o = order(true, "100", "0.01", "Gtc");
+    o["builder"] = json!({"b": B, "f": 10});
+    assert_eq!(run(&mut e, A, &o).0, ActionResult::Unsupported);
+}
+
+#[test]
+fn modify_replaces_the_order_and_answers_default() {
+    let mut e = engine();
+    run(&mut e, A, &order(true, "100", "0.01", "Gtc"));
+    let (r, d) = run(&mut e, A, &modify(json!(0), "99", "0.02", "Alo"));
+    assert_eq!(r, ok_default());
+    assert_eq!(d.len(), 2);
+    assert_eq!(d[0].raw_book_diff, DiffKind::Remove);
+    assert_eq!((d[1].oid, d[1].px.as_str()), (1, "99.0"));
+}
+
+#[test]
+fn modify_by_cloid_string() {
+    let mut e = engine();
+    let c = "0x0000000000000000000000000000abcd";
+    let mut o = order(true, "100", "0.01", "Gtc");
+    o["orders"][0]["c"] = json!(c);
+    run(&mut e, A, &o);
+    let (r, d) = run(&mut e, A, &modify(json!(c), "99", "0.02", "Alo"));
+    assert_eq!(r, ok_default());
+    assert_eq!(d[0].raw_book_diff, DiffKind::Remove);
+}
+
+/// 10 refused modifies in 400 recorded blocks answer this action-level error.
+#[test]
+fn modify_of_a_missing_order_is_native_s_text() {
+    let mut e = engine();
+    let (r, d) = run(&mut e, A, &modify(json!(77), "99", "0.02", "Alo"));
+    assert_eq!(
+        r,
+        ActionResult::Response(
+            json!({"status":"err","response":"Cannot modify canceled or filled order"})
+        )
+    );
+    assert!(d.is_empty());
+}
+
+/// 9 modifies refused when placing, with the bbo and no asset suffix.
+#[test]
+fn modify_into_a_crossing_alo_is_native_s_text() {
+    let mut e = engine();
+    run(&mut e, B, &order(false, "101", "0.01", "Gtc"));
+    run(&mut e, B, &order(true, "99", "0.01", "Gtc"));
+    run(&mut e, A, &order(true, "98", "0.01", "Gtc")); // oid 2
+    let (r, _) = run(&mut e, A, &modify(json!(2), "101", "0.01", "Alo"));
+    assert_eq!(
+        r,
+        ActionResult::Response(json!({"status":"err","response":
+            "Error placing new order during modify: Post only order would have immediately matched, bbo was 99@101."}))
+    );
+}
+
+#[test]
+fn batch_modify_answers_one_status_per_leg() {
+    let mut e = engine();
+    let c = "0x0000000000000000000000000000abcd";
+    let mut o = order(true, "100", "0.01", "Gtc");
+    o["orders"][0]["c"] = json!(c);
+    run(&mut e, A, &o);
+    let leg = |oid: Value, px: &str, c: Option<&str>| {
+        let mut m = modify(oid, px, "0.01", "Alo");
+        if let Some(c) = c {
+            m["order"]["c"] = json!(c);
+        }
+        json!({"oid": m["oid"], "order": m["order"]})
+    };
+    let new_c = "0x0000000000000000000000000000beef";
+    let b = json!({"type":"batchModify","modifies":[
+        leg(json!(0), "99", Some(new_c)), leg(json!(55), "98", None)]});
+    let (r, _) = run(&mut e, A, &b);
+    assert_eq!(
+        r,
+        statuses(&json!([
+            {"resting":{"oid":1,"cloid":new_c}},
+            {"error":"Cannot modify canceled or filled order"}
+        ]))
+    );
+    // a crossing ALO leg: native's text in the leg.
+    run(&mut e, B, &order(false, "101", "0.01", "Gtc"));
+    let b = json!({"type":"batchModify","modifies":[leg(json!(1), "101", None)]});
+    let (r, _) = run(&mut e, A, &b);
+    assert_eq!(
+        r,
+        statuses(&json!([{"error":
+            "Error placing new order during modify: Post only order would have immediately matched, bbo was 99@101."}]))
+    );
+}
+
+/// A batchModify leg that fills was never seen in the recorded blocks: no guess.
+#[test]
+fn batch_modify_leg_that_fills_is_unsupported() {
+    let mut e = engine();
+    run(&mut e, B, &order(false, "100", "0.01", "Gtc")); // oid 0
+    run(&mut e, A, &order(true, "90", "0.01", "Gtc")); // oid 1
+    let b = json!({"type":"batchModify","modifies":[{"oid":1,"order":
+        {"a":0,"b":true,"p":"100","s":"0.01","r":false,"t":{"limit":{"tif":"Gtc"}}}}]});
+    assert_eq!(run(&mut e, A, &b).0, ActionResult::Unsupported);
+}
+
+/// What the engine does not model stays Unsupported inside a modify.
+#[test]
+fn modify_reduce_only_or_trigger_is_unsupported() {
+    let mut e = engine();
+    run(&mut e, A, &order(true, "100", "0.01", "Gtc"));
+    let mut m = modify(json!(0), "99", "0.01", "Alo");
+    m["order"]["r"] = json!(true);
+    assert_eq!(run(&mut e, A, &m).0, ActionResult::Unsupported);
+    let mut m = modify(json!(0), "99", "0.01", "Alo");
+    m["order"]["t"] = json!({"trigger":{"isMarket":true,"triggerPx":"1","tpsl":"tp"}});
+    assert_eq!(run(&mut e, A, &m).0, ActionResult::Unsupported);
+}
+
+/// 70,264 post-only refusals in 400 recorded blocks, all with the asset suffix.
+#[test]
+fn refused_alo_ioc_and_cancel_have_native_s_texts() {
+    let mut e = engine();
+    run(&mut e, B, &order(false, "101", "0.01", "Gtc"));
+    run(&mut e, B, &order(true, "99", "0.01", "Gtc"));
+    let (r, _) = run(&mut e, A, &order(true, "101", "0.01", "Alo"));
+    assert_eq!(
+        r,
+        statuses(&json!([{"error":
+            "Post only order would have immediately matched, bbo was 99@101. asset=0"}]))
+    );
+    let (r, _) = run(&mut e, A, &order(true, "100", "0.01", "Ioc"));
+    assert_eq!(
+        r,
+        statuses(&json!([{"error":
+            "Order could not immediately match against any resting orders. asset=0"}]))
+    );
+    let (r, _) = run(
+        &mut e,
+        A,
+        &json!({"type":"cancel","cancels":[{"a":0,"o":999}]}),
+    );
+    assert_eq!(
+        r,
+        ActionResult::Response(json!({"status":"ok","response":{"type":"cancel","data":{"statuses":
+            [{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}}))
+    );
+    let c = "0x0000000000000000000000000000abcd";
+    let (r, _) = run(
+        &mut e,
+        A,
+        &json!({"type":"cancelByCloid","cancels":[{"asset":0,"cloid":c}]}),
+    );
+    assert_eq!(
+        r,
+        ActionResult::Response(json!({"status":"ok","response":{"type":"cancel","data":{"statuses":
+            [{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}}))
+    );
+}
+
+/// A one-sided book has no bbo text we can print.
+#[test]
+fn alo_refusal_without_both_sides_is_unsupported() {
+    let mut e = engine();
+    run(&mut e, B, &order(false, "101", "0.01", "Gtc"));
+    assert_eq!(
+        run(&mut e, A, &order(true, "101", "0.01", "Alo")).0,
+        ActionResult::Unsupported
+    );
+}
+
+/// 10 of 10 partly filled GTCs in 400 recorded blocks answer `filled` with the
+/// filled part; 2 later cancels of those orders succeeded, so the rest rests.
+#[test]
+fn gtc_partial_fill_then_rest_answers_filled_with_the_filled_part() {
+    let mut e = engine();
+    run(&mut e, B, &order(false, "100", "0.004", "Gtc"));
+    let (r, d) = run(&mut e, A, &order(true, "100", "0.01", "Gtc"));
+    assert_eq!(
+        r,
+        statuses(&json!([{"filled":{"totalSz":"0.004","avgPx":"100.0","oid":1}}]))
+    );
+    assert!(d
+        .iter()
+        .any(|x| matches!(x.raw_book_diff, DiffKind::New { .. }) && x.oid == 1));
+}
