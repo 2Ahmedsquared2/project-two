@@ -91,9 +91,9 @@ pub fn by_height(text: &str) -> Result<HashMap<u64, NativeTime>, String> {
 /// # Errors
 /// A height whose block time in native's file is another: the two files do not
 /// number the same blocks.
-pub fn join(
+pub fn join<S: std::hash::BuildHasher>(
     blocks: &[(u64, u64)],
-    native: &HashMap<u64, NativeTime>,
+    native: &HashMap<u64, NativeTime, S>,
 ) -> Result<Vec<Option<u64>>, String> {
     let one = |&(height, time_ns): &(u64, u64)| {
         let Some(t) = native.get(&height) else {
