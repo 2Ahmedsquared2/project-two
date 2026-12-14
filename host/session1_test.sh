@@ -1022,6 +1022,12 @@ out="$(dies 'step7() { WRAPUP=1; step_begin 7 x 1; if [ ! -e "$HOME/session1/onc
 expect "a step 7 that dies half way is run once more" 1 $? "^PACKED" "$out"
 out="$(dies 'step4() { step_begin 4 x 1; halt why; }')"; expect "a stop condition packs once and exits 3" 3 $? "^STEP7" "$out"
 [ "$(grep -c '^STEP7' <<<"$out")" = 1 ] && ok "once" || bad "once"
+out="$(dies 'step1() { step_begin 1 x 1; false; echo NOT-HERE; }')"; rc=$?
+expect "step 1 dies: exit 1" 1 "$rc" "ended with exit 1 during step 1" "$out"
+refute "step 1 is not gone on with" "NOT-HERE" "$out"
+expect "STATUS.txt names step 1" 0 0 "ATTENTION.*exit 1.*step 1" "$(cat "$x/session1/STATUS.txt" 2> /dev/null)"
+expect "the script says that the machine is to be stopped now" 1 "$rc" "[Ss]top the machine now" "$out"
+refute "and does not advise a step 7 for a native that never started" "only 7" "$out"
 refute "and --only 7 is not advised after a step 7 that ran" "only 7" "$out"
 # Native restarts, or is gone, inside test b.
 mkdir -p "$x/session1" "$x/proc/11" "$x/proc/12"

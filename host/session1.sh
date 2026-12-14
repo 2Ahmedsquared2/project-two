@@ -1510,9 +1510,16 @@ on_exit() {
   elif ((STEP7_DONE == 1)); then
     status "ended with exit $rc; step 7 ran"
   fi
+  if ((STEP7_DONE == 0 && step == 1 && rc != 2)); then # nothing was started: no step 7, but the machine is billed until its timer
+    status "ATTENTION: the script died with exit $rc in step 1 (the error is above in run.log). Native was never started: nothing to pack. Stop the machine now"
+  fi
   if ((STEP7_DONE == 0 && rc != 2)); then
-    echo "session1.sh: ended with exit $rc during step $step. Native may still be running and the machine is still billed." >&2
-    echo "session1.sh: run 'host/session1.sh --i-have-ahmeds-yes --only 7' to stop native and pack, then hand the MANUAL lines to the aws agent." >&2
+    echo "session1.sh: ended with exit $rc during step $step. The machine is still billed." >&2
+    if ((step == 1)); then
+      echo "session1.sh: native was never started and there is nothing to pack. Stop the machine now: hand it to the aws agent; the timer would only stop it ${AUTO_STOP_MIN} min after boot." >&2
+    else
+      echo "session1.sh: native may still be running. Run 'host/session1.sh --i-have-ahmeds-yes --only 7' to stop native and pack, then hand the MANUAL lines to the aws agent." >&2
+    fi
   fi
   exit "$rc"
 }
