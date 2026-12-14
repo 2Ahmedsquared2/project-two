@@ -4,12 +4,21 @@
 //! outcome back into native's response JSON and raw book diff schema.
 //!
 //! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
-//! or `{"p": N}`, no builder), `modify`, `batchModify`, `cancel`,
+//! or `{"p": N}`, with or without a builder fee), `modify`, `batchModify`, `cancel`,
 //! `cancelByCloid`, `noop`. Everything else, and any action with a leg the
 //! engine rejected for a reason whose native text is not recorded, is
 //! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
 //! block never counts as reproduced. Texts and shapes come from recorded
 //! blocks 1256340001.. (counts are in the tests and the PR).
+//!
+//! Refused with native's text: prices and sizes off the grid, size 0, and
+//! orders that would rest under the $10 minimum value. A small order that
+//! fills at once is never refused: native's line for those is not known, so
+//! it is Unsupported and counted by name ([`HlExecEngine::undecided_legs`]).
+//!
+//! Known wrong answer: "Builder fee has not been approved." needs the table
+//! of approvals, which the engine does not have, so it accepts such an order
+//! (61 and 62 legs in the two recorded files of 10,000 blocks).
 //!
 //! Blocks run in native's in-block order: [`Engine::execute_block_bundled`]
 //! gets the bundle lengths and the engine runs three passes per bundle (ALO
@@ -26,7 +35,7 @@
 //! cancel of a vault order is just another user's cancel: "never placed", as
 //! recorded for other users.
 //!
-//! Known gaps (each makes blocks Unsupported or divergent, never falsely
+//! Other gaps (each makes blocks Unsupported or divergent, never falsely
 //! reproduced): without `from_snapshot` no seed book (callers resync from native diffs), no signer
 //! recovery (native's `user` is used), and translation allocates per block
 //! (timing here is not a speed claim).
@@ -230,8 +239,7 @@ impl HlExecEngine {
         match a.action_type {
             "noop" => Plan::Noop,
             "order" => {
-                // A builder fee is not modelled (only fees; not confirmed).
-                if v.get("builder").is_some() {
+                if !v.get("builder").is_none_or(is_builder_fee) {
                     return Plan::Unsupported;
                 }
                 let Some(priority) = priority_of(v.get("grouping")) else {
@@ -1065,6 +1073,13 @@ fn static_refusal(r: RejectReason, asset: Asset) -> Option<String> {
         RejectReason::ZeroSize => Some(ZERO_SIZE.into()),
         _ => None,
     }
+}
+
+/// `{"b": <address>, "f": <fee>}`, or null for none. The fee moves balances
+/// only. Whether the user approved the builder is not known here.
+fn is_builder_fee(b: &Value) -> bool {
+    let address = b.get("b").and_then(Value::as_str).and_then(parse_user);
+    b.is_null() || address.is_some() && b.get("f").is_some_and(Value::is_u64)
 }
 
 /// `grouping`: `"na"` is no priority fee, `{"p": N}` is fee rate `N` (38,009
