@@ -929,4 +929,33 @@ refute "no step opens or closes a port" "\(open\|close\) inbound" "$out"
 [ "$(grep -c 'MANUAL.*leave.*<SG>.*as it is' <<<"$out")" = 1 ] && ok "and left as it is at the end" || bad "and left as it is at the end"
 refute "no gap text is left" "SESSION1_GRIDS\|MISSING STEP\|DEPENDS ON" "$(cat "$script")"
 
+# ---- the numbers of the replay pair: its length, where the second snapshot is taken, what is said when short ----
+# R is worked out here from the script's two constants, not copied from it: counted blocks after the warm-up blocks.
+cnt="$(fn "$work/home" 'echo "$REPLAY_COUNTED_BLOCKS"')"; warm="$(fn "$work/home" 'echo "$REPLAY_WARM_BLOCKS"')"
+want="$(fn "$work/home" 'echo "$REPLAY_BLOCKS"')"; R=$((cnt + warm))
+[ "$want" = "$R" ] && ok "the pair is $R blocks: $cnt counted after $warm of warm-up" || bad "the pair is $R blocks, the script has $want"
+due() { # due HEIGHT : the minute loop sees this last height with the first snapshot at 1000; says whether the pair was written
+  local h="$work/due$1"; rm -rf "$h"; mkdir -p "$h/session1/l4"
+  fn "$h" 'first_height() { echo 1000; }; last_height() { echo '"$1"'; }; take_snapshot() { SNAP_H='"$1"'; }; SNAP_LATER=1; SNAP_END=1
+    snapshot_due 0 99999; cat "$SESSION_DIR/l4/PAIR" 2> /dev/null || echo NOPAIR'
+}
+expect "one block before the wanted height the second snapshot is not taken" 0 0 "^NOPAIR\$" "$(due $((1000 + R - 1)))"
+expect "at the wanted height (first + $R) it is taken" 0 0 "^1000 $((1000 + R))\$" "$(due $((1000 + R)))"
+expect "one block after it the pair was already taken at the wanted height" 0 0 "^1000 $((1000 + R + 1))\$" "$(due $((1000 + R + 1)))"
+short() { # short HEIGHT-OF-SECOND : what snapshots.txt says of a pair taken at that height
+  local h="$work/short$1"; rm -rf "$h"; mkdir -p "$h/session1/l4"
+  fn "$h" 'first_height() { echo 1000; }; take_snapshot() { SNAP_H='"$1"'; }; take_second why; cat "$SESSION_DIR/snapshots.txt"'
+}
+expect "a pair one block short says so at the pair" 0 0 "pair: $((R - 1)) blocks, fewer than the $R wanted: why" "$(short $((1000 + R - 1)))"
+refute "a pair of exactly $R blocks does not" "fewer" "$(short $((1000 + R)))"
+expect "and says its length" 0 0 "pair: $R blocks, why" "$(short $((1000 + R)))"
+# The replay: a window one block short is said, one of exactly R blocks is not; the warm-up goes to the tool as it is.
+for r in 7 6; do
+  out="$(six "REPLAY_BLOCKS=$r")"
+  if [ "$r" = 7 ]; then expect "a window one block short (6 of 7) is said at the replay" 0 0 "window: 6 blocks, fewer than the 7 wanted" "$(cat "$g/session1/replay.log")"
+  else expect "a window of exactly the wanted blocks (6 of 6) is not short" 0 0 "window: 6 blocks (6 wanted)" "$(cat "$g/session1/replay.log")"; refute "and is not called short" "fewer than" "$(cat "$g/session1/replay.log")"; fi
+done
+out="$(six "")"
+expect "the replay is told all $warm warm-up blocks, no more and no fewer" 0 0 " --window-blocks $warm --paced sleep" "$(cat "$g/calls")"
+
 exit "$fail"
