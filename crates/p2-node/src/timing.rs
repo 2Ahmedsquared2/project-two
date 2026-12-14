@@ -28,6 +28,7 @@ use hl_warm::{GateConfig, Phase, WarmGate};
 
 use crate::engine::{Engine, UserAction};
 use crate::replay::{validate, Replay, ReplayBlock, ReplayError};
+use crate::source::{Slices, Source, SourceError};
 use crate::stats::{not_measured, Stats};
 
 /// Pass settings.
@@ -90,6 +91,9 @@ pub enum TimingError {
     /// A paced pass over block times that go back.
     #[error("height {0}: block time is before the previous block's, so there is no gap to keep")]
     TimeOrder(u64),
+    /// A streamed source could not give a block.
+    #[error(transparent)]
+    Source(#[from] SourceError),
     /// A line failed to decode during a timed pass.
     #[error("line {0} failed to decode in a timed pass: {1}")]
     Decode(usize, String),
@@ -160,14 +164,27 @@ pub fn run_passes<E: Engine>(
     if cfg.passes < 5 {
         return Err(TimingError::TooFewPasses(cfg.passes));
     }
-    prewarm(new_engine, lines, blocks, snapshot, cfg)?;
+    check(lines, blocks, snapshot)?;
+    run_passes_from(new_engine, &Slices::new(lines, blocks), snapshot, cfg)
+}
+
+/// [`run_passes`] over any [`Source`] the caller has already checked.
+pub fn run_passes_from<E: Engine>(
+    new_engine: &mut impl FnMut() -> E,
+    src: &dyn Source,
+    snapshot: u64,
+    cfg: &TimingConfig,
+) -> Result<Timed, TimingError> {
+    if cfg.passes < 5 {
+        return Err(TimingError::TooFewPasses(cfg.passes));
+    }
+    prewarm_from(new_engine, src, snapshot, cfg)?;
     let mut passes = Vec::new();
     for _ in 0..cfg.passes {
         let mut engine = new_engine();
         passes.push(one_pass(
             &mut engine,
-            lines,
-            blocks,
+            src,
             snapshot,
             cfg.window_blocks,
             None,
@@ -176,7 +193,7 @@ pub fn run_passes<E: Engine>(
     let min = passes.iter().map(|p| p.reproduced).min().unwrap_or(0);
     Ok(Timed {
         passes,
-        outputs_matched: (min, u64::try_from(blocks.len()).unwrap_or(u64::MAX)),
+        outputs_matched: (min, u64::try_from(src.len()).unwrap_or(u64::MAX)),
     })
 }
 
@@ -190,16 +207,19 @@ pub fn prewarm<E: Engine>(
     cfg: &TimingConfig,
 ) -> Result<(), TimingError> {
     check(lines, blocks, snapshot)?;
+    prewarm_from(new_engine, &Slices::new(lines, blocks), snapshot, cfg)
+}
+
+/// [`prewarm`] over any [`Source`] the caller has already checked.
+pub fn prewarm_from<E: Engine>(
+    new_engine: &mut impl FnMut() -> E,
+    src: &dyn Source,
+    snapshot: u64,
+    cfg: &TimingConfig,
+) -> Result<(), TimingError> {
     for _ in 0..cfg.prewarm_passes {
         let mut engine = new_engine();
-        one_pass(
-            &mut engine,
-            lines,
-            blocks,
-            snapshot,
-            cfg.window_blocks,
-            None,
-        )?;
+        one_pass(&mut engine, src, snapshot, cfg.window_blocks, None)?;
     }
     Ok(())
 }
@@ -226,19 +246,27 @@ pub fn paced_pass<E: Engine>(
     wait: Wait,
 ) -> Result<Pass, TimingError> {
     check(lines, blocks, snapshot)?;
-    if warmup == 0 || usize::try_from(warmup).map_or(true, |w| w >= blocks.len()) {
+    paced_pass_from(engine, &Slices::new(lines, blocks), snapshot, warmup, wait)
+}
+
+/// [`paced_pass`] over any [`Source`] the caller has already checked.
+pub fn paced_pass_from<E: Engine>(
+    engine: &mut E,
+    src: &dyn Source,
+    snapshot: u64,
+    warmup: u64,
+    wait: Wait,
+) -> Result<Pass, TimingError> {
+    if warmup == 0 || usize::try_from(warmup).map_or(true, |w| w >= src.len()) {
         return Err(TimingError::Warmup {
             warmup,
-            blocks: blocks.len(),
+            blocks: src.len(),
         });
     }
-    if let Some(w) = blocks
-        .windows(2)
-        .find(|w| w[1].block().time_ns < w[0].block().time_ns)
-    {
-        return Err(TimingError::TimeOrder(w[1].height()));
+    if let Some(h) = src.first_time_regression() {
+        return Err(TimingError::TimeOrder(h));
     }
-    one_pass(engine, lines, blocks, snapshot, warmup, Some(wait))
+    one_pass(engine, src, snapshot, warmup, Some(wait))
 }
 
 /// Returns once `release` has passed, with how long ago that was.
@@ -256,10 +284,11 @@ fn wait_until(release: Instant, wait: Wait) -> u64 {
     }
 }
 
+/// One pass over `src`. The next block is read and prepared right after the
+/// current one's timers stop (a read-ahead of one), never inside a span.
 fn one_pass<E: Engine>(
     engine: &mut E,
-    lines: &[String],
-    blocks: &[ReplayBlock],
+    src: &dyn Source,
     snapshot: u64,
     window: u64,
     pace: Option<Wait>,
@@ -272,19 +301,23 @@ fn one_pass<E: Engine>(
     let _ = gate.pass("fresh-engine", 0);
     let mut pass = Pass {
         replay: Replay::starting_at(snapshot),
-        rows: Vec::with_capacity(blocks.len()),
+        rows: Vec::with_capacity(src.len()),
         ..Pass::default()
     };
-    let first_ns = blocks.first().map_or(0, |b| b.block().time_ns);
+    let mut items = src.open()?;
+    let mut cur = items.next().transpose()?;
+    let first_ns = cur.as_ref().map_or(0, |it| it.rb.block().time_ns);
     let start = Instant::now();
-    for (i, (line, rb)) in lines.iter().zip(blocks).enumerate() {
+    let mut i = 0usize;
+    while let Some(item) = cur.take() {
+        let (line, rb) = (&item.line, &item.rb);
         let lag_ns = pace.map_or(0, |wait| {
             let offset = rb.block().time_ns.saturating_sub(first_ns);
             wait_until(start + Duration::from_nanos(offset), wait)
         });
         let t_parse = Instant::now();
-        let block =
-            hl_block::decode_block(line).map_err(|e| TimingError::Decode(i + 1, e.to_string()))?;
+        let block = hl_block::decode_block(&line[..])
+            .map_err(|e| TimingError::Decode(i + 1, e.to_string()))?;
         let acts: Vec<UserAction<'_>> = block.actions().map(UserAction::from_signed).collect();
         let lens = crate::engine::bundle_lens(&block);
         let t_exec = Instant::now();
@@ -292,6 +325,10 @@ fn one_pass<E: Engine>(
         let exec_ns = ns(t_exec);
         let parse_exec_ns = ns(t_parse);
         drop(acts);
+        // Read-ahead of one: block i + 1 is read and prepared here, after the
+        // stamps and before its release, so no span holds a read or a decode
+        // that is not the engine's.
+        cur = items.next().transpose()?;
         // F1 / CI/CD #3: the executed line must be the compared block in full
         // (every action, nonce, signer and native response), checked after
         // the timers stop so the check is not in the timed span; a mismatch
@@ -326,6 +363,7 @@ fn one_pass<E: Engine>(
             exec_ns,
             parse_exec_ns,
         });
+        i += 1;
     }
     pass.reproduced = pass.replay.reproduced;
     Ok(pass)
