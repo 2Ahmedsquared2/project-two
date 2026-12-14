@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use hl_node_convert::node::BookDiff;
 use p2_node::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 use p2_node::replay::{load_native_diffs, ReplayBlock};
-use p2_node::timing::{percentile, run_passes, TimingConfig};
+use p2_node::stats::percentile;
+use p2_node::timing::{paced_pass, run_passes, TimingConfig, Wait};
 use serde_json::Value;
 
 const BLOCKS: &str = include_str!("data/three_blocks.jsonl");
@@ -119,8 +120,8 @@ fn passes_time_only_reproduced_blocks_and_exclude_warmup() {
     assert_eq!(r.outputs_matched, (2, 3));
     let s = r.summary();
     assert_eq!(s.samples, 5);
-    assert!(s.exec.p50 >= 200_000);
-    assert!(s.exec.worst_min <= s.exec.worst_max);
+    // One block run five times is one block: no percentile from it.
+    assert_eq!((s.blocks, s.exec, s.parse_exec), (1, None, None));
 }
 
 #[test]
@@ -183,8 +184,9 @@ fn state_identical_reports_worst_pass() {
     // CI/CD #4 / planner A: no end-state evidence here, so never "state identical".
     assert!(t.contains("per-block outputs matched 3/3"), "{t}");
     assert!(!t.contains("state identical"), "{t}");
-    assert!(t.contains("median"), "{t}");
-    assert!(t.contains("worst"), "{t}");
+    // 3 blocks x 5 passes: under the floor.
+    assert!(t.contains("not measured"), "{t}");
+    assert!(!t.contains("median") && !t.contains("worst"), "{t}");
 }
 
 #[test]
@@ -277,4 +279,120 @@ fn timed_line_with_changed_action_is_refused() {
     )
     .unwrap_err();
     assert!(e.to_string().contains("not the block compared"), "{e}");
+}
+
+/// `n` generated blocks of one order each, heights from 1, 70 ms apart.
+fn generated(n: u64) -> (Vec<String>, Vec<ReplayBlock>) {
+    let (b, d) = p2_node::gen::generate(n, 1, 5);
+    let diffs = load_native_diffs(d.as_bytes()).unwrap();
+    let lines: Vec<String> = b.lines().map(str::to_owned).collect();
+    let blocks = (1..)
+        .zip(&lines)
+        .map(|(h, l)| {
+            let b = hl_block::decode_block(l).unwrap();
+            ReplayBlock::new(h, b, diffs.get(&h).cloned()).unwrap()
+        })
+        .collect();
+    (lines, blocks)
+}
+
+#[test]
+fn pooled_percentiles_need_200_different_blocks() {
+    let cfg = TimingConfig {
+        passes: 5,
+        prewarm_passes: 0,
+        window_blocks: 1,
+    };
+    let text = |n| {
+        let (lines, blocks) = generated(n);
+        let mut f = factory(&blocks, Duration::ZERO, None);
+        let r = run_passes(&mut f, &lines, &blocks, 0, &cfg).unwrap();
+        r.summary().to_text()
+    };
+    let t = text(201);
+    assert!(t.contains("median") && t.contains("worst"), "{t}");
+    assert!(t.contains("pooled passes"), "{t}");
+    let t = text(200); // one of them is warm-up
+    assert!(t.contains("not measured"), "{t}");
+    assert!(!t.contains("median") && !t.contains("worst"), "{t}");
+}
+
+#[test]
+fn no_sample_after_a_resync() {
+    let (lines, blocks) = input();
+    let cfg = TimingConfig {
+        passes: 5,
+        prewarm_passes: 0,
+        window_blocks: 0,
+    };
+    for (wrong, samples) in [(0, 0), (2, 2)] {
+        let mut f = factory(&blocks, Duration::ZERO, Some(wrong));
+        let r = run_passes(&mut f, &lines, &blocks, 999, &cfg).unwrap();
+        for p in &r.passes {
+            assert_eq!(p.exec_ns.len(), samples, "wrong block {wrong}");
+            let counted = p.rows.iter().filter(|r| r.counted).count();
+            assert_eq!(counted, samples, "wrong block {wrong}");
+        }
+    }
+}
+
+#[test]
+fn the_paced_pass_keeps_the_recorded_gaps_outside_the_timed_span() {
+    let (lines, blocks) = generated(4);
+    for wait in [Wait::Spin, Wait::Sleep] {
+        let mut engine = factory(&blocks, Duration::ZERO, None)();
+        let t = Instant::now();
+        let p = paced_pass(&mut engine, &lines, &blocks, 0, 1, wait).unwrap();
+        // Three gaps of 70 ms lie between four blocks.
+        assert!(t.elapsed() >= Duration::from_millis(210));
+        assert_eq!(engine.i, 4, "each block runs once");
+        assert_eq!(p.rows.len(), 4);
+        // Waiting counted as work would put 210 ms into the spans.
+        let spans: u64 = p.rows.iter().map(|r| r.parse_exec_ns).sum();
+        assert!(spans < 210_000_000, "{wait:?}: {spans}");
+        let counted: Vec<_> = p.rows.iter().map(|r| r.counted).collect();
+        assert_eq!(counted, [false, true, true, true], "block 1 is warm-up");
+    }
+}
+
+#[test]
+fn a_late_block_says_how_late() {
+    // Each block takes 100 ms and the next is due after 70: block i starts
+    // 30 ms x i behind its schedule, and nothing hides it.
+    let (lines, blocks) = generated(4);
+    let mut engine = factory(&blocks, Duration::from_millis(100), None)();
+    let p = paced_pass(&mut engine, &lines, &blocks, 0, 1, Wait::Spin).unwrap();
+    for (i, r) in (0u64..).zip(&p.rows) {
+        assert!(r.lag_ns >= i * 30_000_000, "block {i}: {}", r.lag_ns);
+    }
+}
+
+#[test]
+fn a_paced_pass_that_cannot_be_honest_is_refused() {
+    let (mut lines, mut blocks) = generated(3);
+    let run = |lines: &[String], blocks: &[ReplayBlock], warmup| {
+        let mut engine = factory(blocks, Duration::ZERO, None)();
+        paced_pass(&mut engine, lines, blocks, 0, warmup, Wait::Spin)
+            .map(|_| ())
+            .unwrap_err()
+            .to_string()
+    };
+    for warmup in [0, 3, 4] {
+        let e = run(&lines, &blocks, warmup);
+        assert!(e.contains("warm-up"), "{e}");
+    }
+    // Block times that go back have no gap to keep.
+    let diffs = blocks[0].native_diffs().to_vec();
+    let early = blocks[0].block().clone();
+    let ms = early.time_ns / 1_000_000;
+    lines[1] = lines[0].clone();
+    blocks[1] = ReplayBlock::new(2, early, Some((ms, diffs))).unwrap();
+    blocks.swap(0, 2);
+    blocks.truncate(2);
+    lines.swap(0, 2);
+    lines.truncate(2);
+    let d = (blocks[0].block().time_ns / 1_000_000, vec![]);
+    blocks[0] = ReplayBlock::new(1, blocks[0].block().clone(), Some(d)).unwrap();
+    let e = run(&lines, &blocks, 1);
+    assert!(e.contains("block time"), "{e}");
 }

@@ -319,3 +319,96 @@ fn warm_trial_refuses_a_diff_it_cannot_apply() {
         assert!(o.stderr.contains("height 2"), "{}", o.stderr);
     }
 }
+
+/// Native times for generated heights `from..=to`, block time as `gen` has it.
+fn native_times(from: u64, to: u64) -> String {
+    (from..=to)
+        .map(|h| {
+            format!(
+                "{{\"hardfork_version\":57,\"height\":{h},\"evm_block_num\":1,\
+                 \"block_time\":\"2025-09-08T00:00:{:02}.{:03}000000\",\
+                 \"begin_block_wall_time\":\"x\",\"apply_duration\":0.001}}\n",
+                h * 70 / 1000,
+                h * 70 % 1000
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn twenty_paced_blocks_print_not_measured_in_every_bin() {
+    let d = Dir::new("paced");
+    let (b, df, t, out) = (d.path("b20"), d.path("d20"), d.path("t"), d.path("out"));
+    let o = run(&[
+        "gen",
+        "--blocks",
+        "20",
+        "--actions",
+        "2",
+        "--out-blocks",
+        &b,
+        "--out-diffs",
+        &df,
+    ]);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    d.write("t", &native_times(1, 20));
+    let replay = |more: &[&str]| {
+        let mut v = vec!["replay", "--blocks", &b, "--diffs", &df, "--engine", "echo"];
+        v.extend(["--snapshot-height", "0", "--passes", "5"]);
+        v.extend(more);
+        run(&v)
+    };
+    let paced = ["--paced", "spin", "--window-blocks", "2"];
+    let o = replay(&[&paced[..], &["--native-times", &t, "--out", &out]].concat());
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    for bin in ["idle", "expected", "peak", "burst", "all", "pooled passes"] {
+        let row = o.stdout.lines().find(|l| l.starts_with(bin));
+        let row = row.unwrap_or_else(|| panic!("no {bin} row: {}", o.stdout));
+        assert!(row.contains("not measured"), "{row}");
+    }
+    assert!(!o.stdout.contains("median"), "{}", o.stdout);
+    assert!(o.stdout.contains("wait spin"), "{}", o.stdout);
+    assert!(
+        o.stdout.contains("NOT a like-for-like claim"),
+        "{}",
+        o.stdout
+    );
+    // An unseeded run starts from no confirmed state: no block counts.
+    assert!(
+        o.stdout.contains("all       blocks 18, counted 0"),
+        "{}",
+        o.stdout
+    );
+    let csv = d.read("out/paced.csv");
+    assert_eq!(csv.lines().count(), 1 + 18, "{csv}");
+    assert!(csv.lines().nth(1).unwrap().starts_with("3,"), "{csv}");
+    assert!(csv
+        .lines()
+        .all(|l| l.starts_with("height,") || l.ends_with(",1000000")));
+
+    // Native's file is checked before a block runs.
+    d.write("t", &(native_times(1, 20) + &native_times(7, 7)));
+    let o = replay(&[&paced[..], &["--native-times", &t]].concat());
+    refused(&o, 1, "height 7 twice");
+    d.write(
+        "t",
+        &native_times(2, 21).replace("\"height\":21,", "\"height\":1,"),
+    );
+    let o = replay(&[&paced[..], &["--native-times", &t]].concat());
+    refused(&o, 1, "block time");
+}
+
+#[test]
+fn paced_options_that_would_be_ignored_are_errors() {
+    let d = Dir::new("paced-usage");
+    refused(
+        &d.replay("b", &["--native-times", "x"]),
+        2,
+        "--native-times needs --paced",
+    );
+    refused(&d.replay("b", &["--paced", "spin"]), 2, "--window-blocks");
+    let o = d.replay("b", &["--paced", "nap", "--window-blocks", "1"]);
+    refused(&o, 2, "--paced must be spin or sleep");
+    let o = d.replay("b", &["--paced", "sleep", "--window-blocks", "3"]);
+    refused(&o, 1, "warm-up");
+}

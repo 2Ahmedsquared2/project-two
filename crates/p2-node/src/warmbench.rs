@@ -167,7 +167,11 @@ pub fn summarize(config: &str, trials: &[Vec<u64>], n: usize) -> String {
         v
     };
     let row = |s: &mut String, label: &str, v: &[u64]| {
-        let p = |m| crate::timing::percentile(v, m).unwrap_or(0);
+        let Some(&max) = v.last() else {
+            let _ = writeln!(s, "{config:<16}{label:<14}{:>8}  not measured", 0);
+            return;
+        };
+        let p = |m| crate::stats::percentile(v, m).unwrap_or(max);
         let _ = writeln!(
             s,
             "{config:<16}{label:<14}{:>8}{:>12}{:>12}{:>12}{:>12}",
@@ -175,7 +179,7 @@ pub fn summarize(config: &str, trials: &[Vec<u64>], n: usize) -> String {
             p(500),
             p(900),
             p(990),
-            v.last().copied().unwrap_or(0)
+            max
         );
     };
     row(&mut s, "event 0", &pick(0..1));
