@@ -66,11 +66,12 @@ REPLAY_COUNTED_BLOCKS=20000 # blocks the paced pass counts
 REPLAY_WARM_BLOCKS=100  # the paced pass counts none of these
 REPLAY_BLOCKS=$((REPLAY_COUNTED_BLOCKS + REPLAY_WARM_BLOCKS)) # between the first two snapshots
 # The second snapshot is taken at the next poll after the height is reached (up to 60 s, about
-# 840 blocks) and takes up to SNAP_TIMEOUT_S (about 1,700 blocks). A longer window is refused.
-REPLAY_MAX_BLOCKS=$((REPLAY_BLOCKS + 3000))
+# 860 blocks) and takes up to SNAP_TIMEOUT_S (about 1,720 blocks); both twice when the first try
+# fails, 5,143 blocks in all. A longer window is refused.
+REPLAY_MAX_BLOCKS=$((REPLAY_BLOCKS + 5200))
 TOOL_MEM_MB=24000       # cap of each replay tool; less when less is available
 # Seconds for each replay tool, against a tool that hangs. T_REPLAY: the paced
-# pass of REPLAY_MAX_BLOCKS (1,617 s at 0.07 s a block) and 1,083 s for the 8 other walks. The
+# pass of REPLAY_MAX_BLOCKS (1,771 s at 0.07 s a block) and 929 s for the 8 other walks. The
 # host rates of the tools on 20,000 blocks are NOT measured: these are limits, not estimates.
 T_GRIDS=30 T_CUT=300 T_REPLAY=2700 T_CONVERT=420 T_BOOKS=240 T_CENSUS=300 T_L4=120 KILL_S=10
 TEST_B_WINDOW_MIN=10
@@ -109,6 +110,7 @@ INCOMPLETE=0
 TOOLS_FAILED=0
 PACK_END="" # uptime in s at which step 7 must be done
 WRAPUP=0
+NATIVE_LEFT=0 # 1 = native could not be stopped before the pack
 STEP7_DONE=0 # 1 = step 7 came to its end, good or bad
 PROC=/proc   # the tests put their own there
 PACK_FAILED=0
@@ -297,8 +299,12 @@ native_majflt() { # major faults of the native process, or empty
   local pid
   pid="$(native_pid)"
   if [ -n "$pid" ] && [ -r "/proc/$pid/stat" ]; then
-    sed 's/^.*) //' "/proc/$pid/stat" | awk '{print $10}'
+    { sed 's/^.*) //' "/proc/$pid/stat" 2> /dev/null | awk '{print $10}'; } || true
   fi
+}
+keep_state() { # keep_state FILE : a hard link in abci/ (a copy where that fails, with its time); a failure is said and stops nothing
+  local to="$SESSION_DIR/abci/$(basename "$1")"
+  if ! ln "$1" "$to" 2> /dev/null && ! cp -p "$1" "$to"; then status "ATTENTION: state file $1 was not kept"; fi
 }
 hash_now() {
   local pid
@@ -326,7 +332,7 @@ halt() { # halt REASON : stop native, pack what exists, exit 3
 
 check_stops() {
   if ((WRAPUP == 1)); then return 0; fi
-  local mins free avail mf pid now
+  local mins free avail mf now
   keep_timer
   mins="$(elapsed_min)"
   if ((mins > TOTAL_STOP_MIN)); then halt "total time ${mins} min since boot is over ${TOTAL_STOP_MIN} min"; fi
@@ -335,12 +341,7 @@ check_stops() {
   avail="$(avail_mb)"
   if ((avail < MIN_AVAIL_MB)); then halt "memory pressure: MemAvailable ${avail} MB is under ${MIN_AVAIL_MB} MB"; fi
   if [ -s "$SESSION_DIR/binary-hash.txt" ]; then
-    pid="$(native_pid)"
-    if [ -n "$pid" ]; then
-      if [ "$(hash_now)" != "$(head -n1 "$SESSION_DIR/binary-hash.txt" | cut -d' ' -f1)" ]; then
-        halt "the hl-node binary hash changed since the start (a run on two builds is void)"
-      fi
-    fi
+    if hash_differs; then halt "the hl-node binary hash changed since the start (a run on two builds is void)"; fi
   fi
   mf="$(native_majflt)"
   now="$(uptime_s)"
@@ -386,7 +387,7 @@ recorded_files() { # recorded_files DIR : files changed since the tip and, when 
 last_height() {
   local f
   f="$(newest_file "$HL_HOME/data/node_fast_block_times")"
-  if [ -n "$f" ]; then tail -n1 "$f" | sed -n 's/.*"height":\([0-9]*\).*/\1/p'; fi
+  if [ -n "$f" ]; then last_block_line "$f" | sed -n 's/.*"height":\([0-9]*\).*/\1/p'; fi
 }
 utc_at() { date -u -d "@$1" +%FT%TZ; } # epoch seconds as text
 utc_to_ms() { date -u -d "$1" +%s%3N 2> /dev/null || true; } # empty when it does not parse
@@ -542,7 +543,7 @@ link_new_states() { # keep every periodic_abci_states file written since capture
   mkdir -p "$SESSION_DIR/abci"
   while IFS= read -r f; do
     if [ -n "$f" ] && [ ! -e "$SESSION_DIR/abci/$(basename "$f")" ]; then
-      ln "$f" "$SESSION_DIR/abci/$(basename "$f")" 2> /dev/null || cp "$f" "$SESSION_DIR/abci/$(basename "$f")"
+      keep_state "$f"
     fi
   done < <(files_since "$HL_HOME/data/periodic_abci_states" "$SESSION_DIR/capture-A.start")
 }
@@ -552,7 +553,7 @@ link_state_before() { # the newest state from before capture A: the window start
   f="$({ find "$HL_HOME/data/periodic_abci_states" -type f ! -newer "$SESSION_DIR/capture-A.start" 2> /dev/null || true; } | sort -V | tail -n1)"
   if [ -z "$f" ]; then say "    no state file from before capture A"; return 0; fi
   mkdir -p "$SESSION_DIR/abci"
-  ln "$f" "$SESSION_DIR/abci/$(basename "$f")" 2> /dev/null || cp "$f" "$SESSION_DIR/abci/$(basename "$f")"
+  keep_state "$f"
 }
 
 # ================= preflight =================
@@ -579,6 +580,7 @@ preflight() {
   pf_units
   pf_python
   pf_disk
+  pf_zstd
   pf_clock
   pf_timer
   pf_binary
@@ -691,6 +693,9 @@ native_times_reads() { # native_times_reads FILE : has its newest complete line 
     if ! grep -Eq "$k" <<< "$line"; then return 1; fi
   done
 }
+
+have_zstd() { command -v zstd > /dev/null; }
+pf_zstd() { if ! have_zstd; then say "    PREFLIGHT WARNING: no zstd: the raw archive is made by gzip on one core and may not fit the ${PACK_STOP_MIN} min of step 7. Install zstd first"; fi; }
 
 pf_native_times() {
   local f
@@ -824,15 +829,18 @@ accept_native_times() {
   say "    $r"
 }
 
+bytes_written() { # a file may vanish while this reads: its size is then missing, no more
+  { find "$HL_HOME/data" -type f -newer "$SESSION_DIR/start_marker" -printf '%s\n' 2> /dev/null || true; } | awk '{t+=$1} END {print t+0}'
+}
 accept_growth() {
   local d f s0 s1 missing=0
   for d in node_order_statuses node_raw_book_diffs node_fills misc_events node_fast_block_times; do
     f="$(newest_file "$HL_HOME/data/$d")"
     if [ -z "$f" ]; then put accept.txt "MISSING $d" > /dev/null; say "    MISSING $d"; missing=1; fi
   done
-  s0="$(find "$HL_HOME/data" -type f -newer "$SESSION_DIR/start_marker" -printf '%s\n' | awk '{t+=$1} END {print t+0}')"
+  s0="$(bytes_written)"
   sleep 60
-  s1="$(find "$HL_HOME/data" -type f -newer "$SESSION_DIR/start_marker" -printf '%s\n' | awk '{t+=$1} END {print t+0}')"
+  s1="$(bytes_written)"
   put accept.txt "bytes written since start: $s0 then $s1 after 60 s" > /dev/null
   if ((s1 <= s0)); then halt "no output file grew in 60 s"; fi
   if [ -z "$(newest_file "$HL_HOME/data/node_fast_block_times")" ]; then halt "node_fast_block_times is missing"; fi
@@ -1061,8 +1069,13 @@ list_expected() {
   } >> "$SESSION_DIR/capture-A-files.txt"
 }
 
+hash_differs() { # a native that is just starting again has no hash to read: that is no other hash
+  local h
+  h="$(hash_now 2> /dev/null || true)"
+  [ -n "$h" ] && [ "$h" != "$(head -n1 "$SESSION_DIR/binary-hash.txt" | cut -d' ' -f1)" ]
+}
 hash_unchanged() {
-  if [ "$(hash_now)" != "$(head -n1 "$SESSION_DIR/binary-hash.txt" | cut -d' ' -f1)" ]; then
+  if hash_differs; then
     halt "the hl-node binary hash changed during capture A"
   fi
 }
@@ -1089,7 +1102,7 @@ restart_hash() {
   record_hash restart
   # A changed hash after a restart is a stop condition from here on: the new
   # binary becomes the reference only if the start hash equals it.
-  if [ "$(hash_now)" != "$(head -n1 "$SESSION_DIR/binary-hash.txt" | cut -d' ' -f1)" ]; then
+  if hash_differs; then
     halt "the hl-node binary changed on restart (the visor upgraded it): the run is void"
   fi
 }
@@ -1142,6 +1155,7 @@ step7() {
   if ((DRY == 0)); then PACK_END="${PACK_END:-$(($(uptime_s) + PACK_STOP_MIN * 60))}"; fi # a second go keeps the first one's end
   note "all of it inside ${PACK_STOP_MIN} min, enforced: what runs over is stopped and named as a failed pack"
   if ! check "stop native, at most ${STOP_WAIT_S} s" stop_native; then
+    NATIVE_LEFT=1
     put pack.txt "native did not stop within ${STOP_WAIT_S} s: files may have changed while they were packed"
   fi
   cmd_soft timeout -k "$KILL_S" 60 "$here/capture-host.sh" "$SESSION_DIR/host-after"
@@ -1246,10 +1260,15 @@ final_hash() {
 pack_failed() { PACK_FAILED=1; put pack.txt "FAILED: $*"; }
 
 make_archive() { # make_archive OUT BASE LIST RESERVE_S : tar the files of LIST (paths under BASE), then read it back; 1 when anything is off
-  local z=(gzip -1) want got
+  local z=(gzip -1) rc=(0 0) want got
   case "$1" in *.zst) z=(zstd -q -3 -T4) ;; esac
   want=$(($(wc -l < "$3")))
-  if ! limited "$4" tar -C "$2" -cf - -T "$3" | "${z[@]}" -c > "$1.part"; then
+  limited "$4" tar -C "$2" -cf - -T "$3" | "${z[@]}" -c > "$1.part" || rc=("${PIPESTATUS[@]}")
+  if [ "${rc[*]}" = "1 0" ] && ((NATIVE_LEFT == 1)); then # GNU tar: a file changed while it was read
+    put pack.txt "$(basename "$1"): files changed while they were packed (native could not be stopped); kept when it reads back"
+    rc=(0 0)
+  fi
+  if [ "${rc[*]}" != "0 0" ]; then
     pack_failed "$(basename "$1"): tar or zstd failed or ran out of time (the error is above)"
   elif ! limited "$4" "${z[0]}" -q -t "$1.part"; then
     pack_failed "$(basename "$1"): does not read back"
@@ -1288,7 +1307,7 @@ pack_session() { # never stops half way: what fails sets PACK_FAILED, the rest i
     fi
   done < <(record_files)
   if ((synced == 1)); then
-    if command -v zstd > /dev/null; then ext=tar.zst; fi
+    if have_zstd; then ext=tar.zst; fi
     sed 's|^/||' "$raw" > "$raw.rel"
     make_archive "$out/session1-$(date -u +%Y%m%dT%H%M%SZ).$ext" / "$raw.rel" "$PACK_RESERVE_S" || true
     rm -f "$raw.rel"
