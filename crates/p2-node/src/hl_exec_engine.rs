@@ -416,7 +416,16 @@ impl NextOid {
     /// report says "derived" so nobody reads it as read from the node.
     #[must_use]
     pub fn derive(blocks: &[crate::replay::ReplayBlock]) -> Option<Self> {
-        blocks.iter().find_map(|b| {
+        Self::derive_from(blocks)
+    }
+
+    /// [`NextOid::derive`] over blocks that are read one at a time; stops at
+    /// the first block that has an oid.
+    pub fn derive_from<B: std::borrow::Borrow<crate::replay::ReplayBlock>>(
+        blocks: impl IntoIterator<Item = B>,
+    ) -> Option<Self> {
+        blocks.into_iter().find_map(|b| {
+            let b = b.borrow();
             let mut oids = Vec::new();
             for r in b.native_responses() {
                 let st = r
