@@ -234,5 +234,100 @@ class DetailTest(unittest.TestCase):
         self.assertEqual(d.tags[("Too many open orders asset=<asset>", ("order", "-", "Gtc"))], 1)
 
 
+class ScoreTest(unittest.TestCase):
+    META = {1: (0, False, True), 2: (0, True, False)}  # 2 is a spot pair with another quote token
+
+    def scan(self):
+        val = {"error": "Order must have minimum value of $10. asset=1"}
+        b = block(
+            [
+                (
+                    {"type": "order", "grouping": "na", "orders": [
+                        order(s="0.5"),  # bad size and value 50: native says invalid size
+                        order(p="1"),  # value 1: refused for value, predicted
+                        order(),  # value 100: refused for value, not predicted
+                        order(a=2, p="1"),  # value rule does not cover this quote token
+                        order(a=9, p="1"),  # asset id not in the public lists
+                        order(p="1"),  # value 1 but native accepted
+                        order(s="0"),  # size 0, value 0, native accepted: wrong in two rules, one leg
+                        order(p="1"),  # value 1, native names another reason
+                        order(),  # refused for margin, no rule covers it
+                        order(),  # accepted
+                    ]},
+                    ok_orders([{"error": "Order has invalid size."}, val, val, val, val, {"resting": {"oid": 1}},
+                               {"resting": {"oid": 2}}, {"error": "Insufficient margin to place order. asset=1"},
+                               {"error": "Insufficient margin to place order. asset=1"}, {"resting": {"oid": 3}}]),
+                    None,
+                ),
+                ({"type": "cancel", "cancels": [{"a": 1, "o": 1}]}, {"status": "err", "response": "Action already expired"}, {"expiresAfter": T0_MS - 5}),
+            ]
+        )
+        return ms.rule_scan([b], self.META)
+
+    def test_every_recorded_refusal_is_counted_once(self):
+        s = self.scan().score
+        self.assertEqual((s.legs, s.refused, s.accepted), (11, 8, 3))
+        self.assertEqual(s.family["minvalue"], {"recorded": 4, "correct": 1, "missed": 1, "untested": 2, "wrong_refuse": 2})
+        self.assertEqual(s.family["lot"], {"recorded": 1, "correct": 1, "missed": 0, "untested": 0, "wrong_refuse": 1})
+        self.assertEqual(s.family["expiry"], {"recorded": 1, "correct": 1, "missed": 0, "untested": 0, "wrong_refuse": 0})
+        self.assertEqual(s.correct, 3)
+        self.assertEqual(s.uncovered, 2)
+        self.assertEqual(s.wrong_refuse_legs, 2)  # the size 0 leg counts once
+        self.assertEqual(s.other_reason, 1)
+
+    def test_table_has_all_refusals_row(self):
+        out = io.StringIO()
+        ms.print_score([("A", self.scan().score)], out)
+        self.assertIn("| minimum value | A | 4 | 1 (25.00 %) | 1 | 2 | 2 |", out.getvalue())
+        self.assertIn("| covered kinds together | A | 6 | 3 (50.00 %) | 1 | 2 | 2 |", out.getvalue())
+        self.assertIn("| kinds no rule covers | A | 2 | 0 (0.00 %) | 2 | - | - |", out.getvalue())
+        self.assertIn("| **all recorded refusals** | A | 8 | 3 (37.50 %) | 3 | 2 | 2 |", out.getvalue())
+
+    def test_variants_without_the_fitted_exceptions(self):
+        trig = {"a": 1, "b": True, "p": "1", "s": "0", "r": True, "t": {"trigger": {"isMarket": True, "triggerPx": "1", "tpsl": "tp"}}}
+        b = block([({"type": "order", "orders": [trig], "grouping": "na"}, ok_orders([{"resting": {"oid": 1}}]), None)])
+        t = ms.rule_scan([b], self.META).tallies
+        self.assertEqual((t["minvalue"].wrong_refuse, t["lot"].wrong_refuse), (0, 0))
+        self.assertEqual((t["minvalue, no trigger exception"].wrong_refuse, t["lot, no trigger exception"].wrong_refuse), (1, 1))
+
+    def test_skipped_legs_are_counted(self):
+        b = block([({"type": "order", "orders": [order(), order()], "grouping": "na"}, {"status": "err", "response": "Action already expired"}, None)])
+        self.assertEqual(ms.rule_scan([b], self.META).skipped, 2)
+
+
+class GroupTest(unittest.TestCase):
+    def test_groups(self):
+        for text, want in (
+            ("Post only order would have immediately matched, bbo was 1@2. asset=1", "book"),
+            ("Order could not immediately match against any resting orders. asset=1", "book"),
+            ("Cannot modify canceled or filled order", "book"),
+            ("Order was never placed, already canceled, or filled. asset=1", "book"),
+            ("Error placing new order during modify: Insufficient spot balance", "account"),
+            ("Too many open orders asset=1", "account"),
+            ("Order must have minimum value of $10. asset=1", "order alone"),
+            ("Action already expired", "order alone"),
+            ("Cannot trade fallback token", "other"),
+        ):
+            self.assertEqual(ms.group_of(text), want, text)
+
+    def test_census_prints_groups_and_the_99_percent_line(self):
+        st = [{"resting": {"oid": 1}}] * 96 + [{"error": "Insufficient margin to place order. asset=1"}] * 3 + [{"error": "Cannot trade fallback token"}]
+        b = block([({"type": "order", "orders": [order()] * 100, "grouping": "na"}, ok_orders(st), None)])
+        b["height"] = 7
+        c = ms.census([b])
+        out = io.StringIO()
+        ms.print_census(c, out)
+        self.assertIn("heights\t7 to 7\ttimes\t" + T0, out.getvalue())
+        self.assertIn("group\torder legs\taccount\tn=3\tshare of legs=3.00%\tshare of refusals=75.00%", out.getvalue())
+        self.assertIn("order legs right if every account refusal is missed and all else is right: 97.00%; for 99% at least 2 of the 3 (66.7%) must be predicted", out.getvalue())
+
+
+class LabelTest(unittest.TestCase):
+    def test_counts_and_rejects_a_row_with_two_labels(self):
+        good = "| R1 | a | VERIFIED | x |\n| R2 | b | GUESS | y |\n| R2b | b | GUESS | y |\nVERIFIED in prose\n"
+        self.assertEqual(ms.labels(good), ({"VERIFIED": 1, "GUESS": 2}, []))
+        self.assertEqual(ms.labels("| R3 | a | VERIFIED | but GUESS |\n| R4 | a | b | c |\n")[1], ["R3", "R4"])
+
+
 if __name__ == "__main__":
     unittest.main()
