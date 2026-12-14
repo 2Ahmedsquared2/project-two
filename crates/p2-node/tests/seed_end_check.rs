@@ -279,6 +279,37 @@ fn a_zero_book_end_snapshot_fails() {
     assert!(!c.passed());
 }
 
+/// Native holds a second main perp book that has an order and no grid: it was
+/// not compared, so the whole book was not found equal.
+#[test]
+fn a_native_book_with_orders_and_no_grid_is_a_difference() {
+    let (e, _) = seeded(&seed_book("1.0"));
+    let eth = snap_order(&(9, 30, None), "A", "5.0", "1.0", ("", false)).replace("BTC", "ETH");
+    let btc = seed_book("1.0").replacen(&format!("[{H},["), &format!("[{},[", H + 2), 1);
+    assert!(end(&e, &btc).passed(), "equal without the second book");
+    let with_eth = format!(
+        r#"{},["ETH",[[],[{eth}]]]]]"#,
+        btc.strip_suffix("]]").unwrap()
+    );
+    let c = end(&e, &with_eth);
+    assert!(!c.passed(), "{c:?}");
+    let d = c.difference.unwrap();
+    assert!(d.contains("ETH: 1 native orders"), "{d}");
+    assert!(d.contains("not compared"), "{d}");
+}
+
+/// No grids and an empty snapshot: nothing differs, and nothing was compared.
+#[test]
+fn an_end_check_that_compared_no_book_does_not_pass() {
+    let c = HlExecEngine::new(&[]).end_check(
+        &L4Snapshot::from_json(&format!("[{H},[]]")).unwrap(),
+        Some(H),
+    );
+    assert_eq!((c.books, c.orders, c.difference.as_ref()), (0, 0, None));
+    assert!(!c.passed());
+    assert!(c.to_text().contains("FAILED: no book was compared"));
+}
+
 #[test]
 fn orders_the_engine_cannot_hold_are_counted_and_block_the_label() {
     // A trigger order, a reduce-only order and an order of a coin with no grid.
