@@ -353,4 +353,11 @@ stand-ins for native, systemd and the tools. Files named here are in
 | The raw capture fits the disk, and its upload fits the time left | `pack.txt` for the size; `uptime` against 400 minutes |
 | Today's price per hour | the `aws` agent, before the yes |
 
+## The commit
+
+The commit must hold the final `p2-node` and `book-check`, with the flags step 6
+uses. Check it before the yes: `bash host/session1_test.sh` on that commit exits 0
+and prints no line that starts with `skip flags`. With such a line, step 6 may fail
+on the machine; the capture does not need these tools.
+
 Commit to run: `<HEAD>`

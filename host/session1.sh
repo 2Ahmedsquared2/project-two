@@ -40,6 +40,7 @@ CAPTURE_A_MIN=120
 STALL_STOP_MIN=5        # stop condition: capture A without a new, recent block for this long
 STOP_WAIT_S=300         # native gets this long to stop before the pack goes on without it
 MAX_RECORD_BYTES=50000000 # a larger file is not a small record: it stays out of records.tgz
+MAX_TGZ_BYTES=500000000 # a larger records.tgz is not for the Mac: its disk is small
 SNAP_LATER_BLOCKS=10000 # a third book snapshot this long after the first
 SNAP_END_MIN=5          # and a fourth this long before the end of capture A
 SNAP_TIMEOUT_S=120      # one snapshot request; under STALL_STOP_MIN, so that it never looks like a stall
@@ -1110,7 +1111,7 @@ step7() {
   check "pack: data written since synced.marker, states and snapshots into session1-<utc>.tar.zst (gzip if no zstd); the small records into records.tgz; each read back (zstd -t, file count), SHA256SUMS" pack_session
   note "left out: catch-up output, input/ and replay-out/ (they can be rebuilt). Without synced.marker only records.tgz is made"
   upload_lines
-  manual "copy records.tgz, and nothing else, from the bucket to the Mac"
+  mac_line
   manual "leave the security group <SG> as it is; stop the machine <INSTANCE>; confirm it is stopped"
   manual "write hours run (this session's elapsed time is in steps.log) and the bill estimate in the spend record and the ledger"
   put steps.log "step 7 end $(date -u +%FT%TZ); session over"
@@ -1123,14 +1124,33 @@ step7() {
 }
 
 upload_lines() { # the keys start with session1-, the only ones the upload role may write
-  local id f files="session1-<utc>.tar.zst records.tgz SHA256SUMS"
+  local id f want files="session1-<utc>.tar.zst records.tgz SHA256SUMS"
   id="session1-$( ((DRY == 0)) && date -u +%Y%m%dT%H%M%SZ || echo '<utc>')"
   if ((DRY == 0)); then files="$(ls "$SESSION_DIR/out")"; fi
   for f in $files; do
     manual "aws s3 cp $SESSION_DIR/out/$f s3://<BUCKET>/$id/$f --region <REGION>"
-    manual "aws s3 cp s3://<BUCKET>/$id/$f - --region <REGION> | sha256sum    (must be the line for $f in SHA256SUMS)"
+    want="the line for $f in SHA256SUMS"
+    if [ "$f" = SHA256SUMS ]; then want="what 'sha256sum $SESSION_DIR/out/SHA256SUMS' prints: it has no line for itself"; fi
+    manual "aws s3 cp s3://<BUCKET>/$id/$f - --region <REGION> | sha256sum    (must be $want)"
   done
   note "no upload role, or a refusal: the data stays on this disk, in $SESSION_DIR/out and $HL_HOME/data. Do not delete the disk"
+}
+
+mac_line() { # is records.tgz small enough for the Mac; it stays in out/ either way
+  local f="$SESSION_DIR/out/records.tgz" n limit="$((MAX_TGZ_BYTES / 1000000)) MB"
+  if ((DRY == 1)); then
+    manual "copy records.tgz, and nothing else, from the bucket to the Mac; not when it is over $limit (the real run prints its size and says which)"
+  elif [ ! -s "$f" ]; then
+    manual "there is no records.tgz: copy nothing to the Mac"
+  else
+    n=$(($(wc -c < "$f")))
+    if ((n > MAX_TGZ_BYTES)); then
+      put pack.txt "records.tgz: $n bytes is over the limit for the Mac ($limit)"
+      manual "do NOT copy records.tgz to the Mac: $n bytes is over $limit. It stays on this disk, $f"
+    else
+      manual "copy records.tgz ($n bytes), and nothing else, from the bucket to the Mac"
+    fi
+  fi
 }
 
 final_hash() {
