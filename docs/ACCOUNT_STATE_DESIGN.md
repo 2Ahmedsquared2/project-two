@@ -533,3 +533,134 @@ Guesses inside it, each a value in `AccountRules`:
 | G5.5 `u64` wei fits every traded token | the load-time check over `spotMeta` and `tokenDetails` |
 | G5.6 Unified users: one USDC cell for spot and perp, margin in use lowers it | users with `mode == Unified` in the window: their refusals under both readings |
 | G5.7 Where the check sits against margin and the book | pair counts (12, 13), (12, 14) |
+
+## 5. Task 7: limits
+
+Blocks this removes, lead's count (not rerun): from 2,225 / 2,548 (after triggers) to 3,296 / 3,487.
+Blockers: `ref:openorders`, `ref:abstraction`, `ref:oicap`, `ref:band`, `act:userSetAbstraction`,
+`act:agentSetAbstraction`. Four limits; each can be built and tested alone.
+
+### 5.1 State
+
+Per user (`UserAcct`):
+
+| Field | Type | Unit | Bound |
+|---|---|---|---|
+| `open_orders` | `u32` | resting orders of the user, all assets | the docs' cap is 5,000 (VERIFIED); the book holds at most 2^20 |
+| `open_triggers` | `u32` | resting trigger orders, kept apart because whether they count is a GUESS | same |
+| `cum_vlm` | `u64` | micro-USDC traded since the address began | `2^64` micro = 1.8 x 10^13 USDC; the limit only needs `cum_vlm / 5 x 10^12`, so the field saturates at 4,000 x 5 M USDC = 2 x 10^16 micro with no loss |
+| `abs_ops` | `u32` | abstraction operations today | the limit is 50,000 (VERIFIED R14) |
+| `abs_day` | `u32` | the day number `abs_ops` belongs to | days since 1970 |
+| `mode` | `u8` | shared with 3.1 | |
+
+Per perp asset (`AssetState`):
+
+| Field | Type | Unit | Bound |
+|---|---|---|---|
+| `open_interest` | `u64` | lots; the sum of all long `szi` | each long is below `2^63`; checked add |
+| `oi_cap_ntl` | `u64` | micro-USDC, 0 = none. Builder dexes: `perpDexs` `assetToStreamingOiCap` (VERIFIED field, R33; unit GUESS: USD notional). Main dex: the cap value is in no doc I read | 0.1 |
+| `at_cap` | `bool` | seeded from `perpsAtOpenInterestCap` (VERIFIED request, a list of coins, no user) | |
+| `ref_px` | `u64` | ticks; the band's reference price (R31 GUESS: oracle or mark). One of 3.1's two prices, chosen by `AccountRules.band_ref` | |
+
+### 5.2 Events
+
+| Event | Update | Rounding |
+|---|---|---|
+| Order rests / leaves the book (cancel, full fill, modify, `scheduleCancel` firing, liquidation) | `open_orders` plus or minus 1 (or `open_triggers`) | exact |
+| Fill | `cum_vlm += px*q` for both sides (GUESS that maker volume counts; the docs say "volume"). `open_interest`: recomputed from the two `szi` changes: `+= max(new_long,0) - max(old_long,0)` per side | exact |
+| An action of a unified or portfolio-margin user | `abs_ops += n`. What `n` is: GUESS. Candidates in `AccountRules.abs_count`: 1 per action; 1 per leg; 1 only when the leg moves collateral between spot and perp (the text says "abstraction operations" and "manually manage collateral") | n/a |
+| Day change (block time crosses 00:00 UTC, GUESS) | `abs_ops = 0` | n/a. A and B are 24 minutes of one afternoon: no reset is in them |
+| `userSetAbstraction`, `agentSetAbstraction` | set `mode`. Answer: constant for the first (A 831), mostly refused for the second (`ACTION_TYPES.md`); refusal text and its rule: GUESS, read the texts with `block_count.py types` | n/a |
+| Price update | `ref_px`; `at_cap` if the cap is in notional (`open_interest * mark >= oi_cap_ntl`) | compare multiplied out, no division |
+
+### 5.3 The checks
+
+**Open-order limit (step 9).** `limit = min(1000 + cum_vlm / (5 x 10^12 micro), 5000)` (VERIFIED,
+integer division is the docs' "one additional order for every 5M USDC").
+- `open_orders >= 1000` and the leg is reduce-only or a trigger: refuse (VERIFIED R28).
+- `open_orders >= limit`: refuse any order (GUESS R29b; OBSERVED that ordinary orders get the text,
+  R29: A 4,166 ALO). Text `Too many open orders asset=<asset>`.
+- Whether triggers count in `open_orders`, whether "at least 1000 other" is `>=` or `>`, and whether a
+  leg that would fill at once and never rest is refused too: GUESS, three settings.
+
+**Abstraction limit (step 3, whole action).** `mode` is unified or portfolio margin and
+`abs_ops >= 50,000`: refuse the action with `Too many abstraction operations. Automated users should
+manually manage collateral.` (R14 VERIFIED, R14b OBSERVED, R14c GUESS). DECISION: build the fallback
+first, because it needs no snapshot: **once a user has been refused with this text, refuse every
+later action of that user that would count, until the day ends.** Whether that holds is a count on A
+and B today (5.5); if it holds, the counter itself is only needed for users who cross the limit
+inside the window.
+
+**Open-interest cap (step 11).** With `p` the position and the leg's signed size `d`:
+- the asset is at cap and `|p + d| > |p|` with the same sign: `Cannot increase position when open
+  interest is at cap. asset=<asset>`;
+- at cap and the sign changes: `Cannot flip position when open interest is at cap. asset=<asset>`;
+- a reduction is allowed (R34 GUESS). Whether "at cap" is tested before the leg or with the leg's
+  size added, and whether resting orders count: GUESS.
+The docs' two other texts (price too aggressive at the cap; open interest rising too quickly) are
+in neither file (`M&L` R34): no slot.
+
+**Price band (step 4b, whole payload by R37).** Refuse when `|px - ref_px| * 100 > 95 * ref_px`
+(R30 OBSERVED: 95 in all 333 + 339 legs). `>` or `>=`: GUESS. Only a price below 5 % of the
+reference or above 195 % can fail, so most failures should be buys far below or sells far above.
+Text has no `asset=`.
+
+### 5.4 What the snapshot must hold
+
+| Field | In the node's state file | In a public info answer | If nowhere |
+|---|---|---|---|
+| `open_orders` per user | not needed: counted from the L4 snapshot | | n/a |
+| `open_triggers` per user | L4 snapshot with `includeTriggerOrders: true` (session 1 asks `false`) | `frontendOpenOrders` (`isTrigger`, per user) | the limit is exact only if triggers do not count. Ask session 1 for one more snapshot with triggers; it is one request |
+| `cum_vlm` per user | GUESS yes | `userRateLimit` `cumVlm` (per user; GUESS that it is the same volume the order limit uses) | assume `limit = 1000` for every user, and list users whose `open_orders` in L4 exceeds 1000: for them the limit is at least that count |
+| `abs_ops`, `abs_day` per user | GUESS yes | none found | the fallback of 5.3 |
+| `mode` per user | GUESS yes | `userAbstraction` (per user) | 3.4 |
+| `open_interest` per asset | GUESS yes; also the sum of longs once positions are loaded | `metaAndAssetCtxs` `openInterest` (all assets, no user, not at a height) | sum of long `szi`. If positions are missing too, the OI cap cannot start |
+| `oi_cap_ntl`, `at_cap` | maybe | `perpDexs` (builder dexes), `perpsAtOpenInterestCap` per dex (no user). `perpDexLimits` exists too (not read) | learn `at_cap` from the first refusal per asset; a fallback of the same kind as 5.3 |
+| `ref_px` | with the marks, 3.4 | `metaAndAssetCtxs` `oraclePx`, `markPx` | 3.4 |
+
+### 5.5 Tests from recorded data
+
+- **Today, no snapshot** (each is one small function added to `scripts/margin_scan.py`, with a test on
+  made-up blocks):
+  1. Abstraction stickiness: per user, after the first `Too many abstraction operations`, how many
+     later order and batchModify actions got another answer. Pass line for the fallback: none in A and none in B.
+  2. Band direction: of the 333 + 339 band legs, how many are buys and how many sells; and for each
+     coin, the ratio of the leg's price to the same block's accepted prices. This bounds `ref_px`.
+  3. OI cap set: the coins that get the cap texts in A and B, against `perpsAtOpenInterestCap`
+     fetched now. And: per such coin, is any order that opens accepted between two refusals (if yes,
+     "at cap" moves inside the window).
+  4. Open orders from below: count each user's accepted resting orders minus cancels and fills seen
+     in the window. A user refused with `Too many open orders` at a counted value under 1,000 shows
+     nothing (orders from before the window); a user accepted at a counted value over 5,000 breaks R28.
+- **With the snapshot:** every refusal of each text in the window, and no accepted leg refused, per
+  limit. Recorded per 10,000 blocks (C1): open orders A 4,764, B 3,310; abstraction A 4,217 + 23,
+  B 4,732 + 18; OI cap A 178 + 86, B 360 + 3; band A 333, B 339.
+- `block_count.py count` with the six keys handled: expected 3,296 / 3,487 (lead's number, after triggers).
+- Unit tests:
+
+| State | Leg or action | Expected |
+|---|---|---|
+| `open_orders` 999, `cum_vlm` 0 | ALO that rests | `resting`; count 1,000 |
+| `open_orders` 1,000, `cum_vlm` 0 | ALO, not reduce-only | error `Too many open orders asset=0` (GUESS threshold) |
+| `open_orders` 1,000, `cum_vlm` 5,000,000 USDC (limit 1,001) | ALO, not reduce-only | `resting` |
+| same | reduce-only GTC | the error (VERIFIED) |
+| `cum_vlm` 10^11 USDC | limit | 5,000 (cap) |
+| unified user, `abs_ops` 50,000 | any order action | action error `Too many abstraction operations. Automated users should manually manage collateral.` |
+| standard user, any count | order | not refused for this |
+| asset at cap, position +2 | buy 1 | `Cannot increase position when open interest is at cap. asset=0` |
+| asset at cap, position +2 | sell 3 | `Cannot flip position when open interest is at cap. asset=0` |
+| asset at cap, position +2 | sell 2 | passes this check |
+| `ref_px` 100 | buy at 4.99 | action error `Order price cannot be more than 95% away from the reference price` |
+| `ref_px` 100 | buy at 5.01, sell at 194.99 | pass |
+
+### 5.6 Guesses of this task
+
+| Guess | Turns into OBSERVED by |
+|---|---|
+| G7.1 An ordinary order is refused at `open_orders >= limit` (R29b), and what counts as open | replay with the L4 count: every refusal at `count >= limit`, none below |
+| G7.2 The abstraction text is the 50,000 daily limit (R14c), what counts, when it resets | test 1 of 5.5 today; then `abs_ops` in the state file |
+| G7.3 `userRateLimit.cumVlm` is the volume of the order limit | users with over 1,000 resting orders in L4: is `1000 + cumVlm / 5M` at least their count |
+| G7.4 The band's reference price (R31) | test 2 of 5.5, then the marks and oracles of 3.4: one of them puts all 672 legs outside 95 % and no accepted leg outside |
+| G7.5 OI cap: unit of the cap, when "at cap" is true, reductions allowed (R33b, R34) | test 3 of 5.5; then open interest and caps from the state file |
+| G7.6 Where each limit sits in the order of checks | pair counts on (3, 4), (9, 10), (9, 13), (11, 13) |
+| G7.7 Maker volume counts in `cum_vlm` | `cumVlm` of a user before and after a known maker fill |
