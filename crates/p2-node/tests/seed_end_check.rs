@@ -4,7 +4,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use hl_block::decode_block;
-use hl_node_convert::node::parse_batch;
 use hl_node_convert::snapshot::L4Snapshot;
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
 use p2_node::replay::{load_native_diffs, verdict_label, LabelFacts, Replay, ReplayBlock};
@@ -46,7 +45,10 @@ fn snapshot(height: u64, b100: &[Ord], b995: &[Ord], asks: &[Ord], sz: &str) -> 
     let bids = join(
         b100.iter()
             .map(|o| snap_order(o, "B", "100.0", sz, ("", false)))
-            .chain(b995.iter().map(|o| snap_order(o, "B", "99.5", "0.5", ("", false))))
+            .chain(
+                b995.iter()
+                    .map(|o| snap_order(o, "B", "99.5", "0.5", ("", false))),
+            )
             .collect(),
     );
     let asks = join(
@@ -92,7 +94,11 @@ fn block_line(h: u64, acts: &[(u8, &str, &str)]) -> String {
 
 fn diffs_line(h: u64, events: &[String]) -> String {
     format!(
-        r#"{{"local_time":"2025-09-08T00:00:01.000","block_time":"2025-09-08T00:00:01.000","block_number":{h},"events":[{}]}}"#,
+        r#"{{"local_time":"2025-09-08T00:00:{:02}.{:03}","block_time":"2025-09-08T00:00:{:02}.{:03}","block_number":{h},"events":[{}]}}"#,
+        h % 60,
+        h * 7 % 1000,
+        h % 60,
+        h * 7 % 1000,
         events.join(",")
     )
 }
@@ -104,7 +110,8 @@ fn ev(u: u8, oid: u64, side: &str, px: &str, diff: &str) -> String {
     )
 }
 
-const CANCEL_OK: &str = r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
+const CANCEL_OK: &str =
+    r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#;
 
 /// Block 11: user 4 rests a bid (oid 5), user 2 cancels oid 2. Block 12:
 /// user 1 cancels oid 1 by its cloid.
@@ -118,8 +125,9 @@ fn blocks_and_diffs() -> (String, String) {
     let d11 = diffs_line(
         H + 1,
         &[
-            ev(4, 5, "B", "99.5", r#"{"new":{"sz":"0.5"}}"#),
+            // Native's order inside a bundle: cancels before GTC orders.
             ev(2, 2, "B", "100.0", r#""remove""#),
+            ev(4, 5, "B", "99.5", r#"{"new":{"sz":"0.5"}}"#),
         ],
     );
     let d12 = diffs_line(H + 2, &[ev(1, 1, "B", "100.0", r#""remove""#)]);
@@ -167,10 +175,15 @@ fn seeded_replay_reproduces_every_block_and_passes_the_end_check() {
     assert_eq!(rep.loaded, 4);
     assert_eq!(rep.skipped(), 0);
     assert_eq!(rep.next_oid, 5);
-    assert!(rep.next_oid_source.contains("derived"), "{}", rep.next_oid_source);
+    assert!(
+        rep.next_oid_source.contains("derived"),
+        "{}",
+        rep.next_oid_source
+    );
     assert_eq!(rep.priority_unknown, 4, "snapshots carry no priority");
     let r = Replay::run(&mut e, &blocks(), H).unwrap();
-    assert_eq!((r.reproduced, r.resynced, r.blocks_with_unsupported), (2, 0, 0));
+    assert!(r.resynced == 0, "{}", r.to_text());
+    assert_eq!((r.reproduced, r.blocks_with_unsupported), (2, 0));
     let c = end(&e, &end_book("1.0"));
     assert_eq!(c.difference, None);
     assert_eq!((c.books, c.orders), (1, 3));
@@ -223,8 +236,20 @@ fn queue_order_alone_is_compared() {
         &[],
         "1.0",
     ));
-    let same = snapshot(H + 2, &[(2, 2, None), (3, 3, None), (1, 1, None)], &[], &[], "1.0");
-    let swapped = snapshot(H + 2, &[(3, 3, None), (2, 2, None), (1, 1, None)], &[], &[], "1.0");
+    let same = snapshot(
+        H + 2,
+        &[(2, 2, None), (3, 3, None), (1, 1, None)],
+        &[],
+        &[],
+        "1.0",
+    );
+    let swapped = snapshot(
+        H + 2,
+        &[(3, 3, None), (2, 2, None), (1, 1, None)],
+        &[],
+        &[],
+        "1.0",
+    );
     assert!(end(&e, &same).passed());
     let c = end(&e, &swapped);
     assert!(!c.passed());
@@ -238,7 +263,10 @@ fn a_wrong_height_is_refused() {
     assert!(e.unwrap().contains("height"));
     // End snapshot at the wrong height fails, books compared 0.
     let (e, _) = seeded(&seed_book("1.0"));
-    let c = e.end_check(&L4Snapshot::from_json(&end_book("1.0")).unwrap(), Some(H + 5));
+    let c = e.end_check(
+        &L4Snapshot::from_json(&end_book("1.0")).unwrap(),
+        Some(H + 5),
+    );
     assert!(!c.passed());
     assert!(c.difference.unwrap().contains("height"));
 }
@@ -253,18 +281,19 @@ fn a_zero_book_end_snapshot_fails() {
 
 #[test]
 fn orders_the_engine_cannot_hold_are_counted_and_block_the_label() {
-    let mut text = seed_book("1.0");
     // A trigger order, a reduce-only order and an order of a coin with no grid.
     let trig = snap_order(&(9, 20, None), "A", "110.0", "1.0", ("trigger", false));
     let red = snap_order(&(9, 21, None), "A", "111.0", "1.0", ("", true));
-    text = text.replace(r#"]],[["#, "XX"); // keep the shape untouched below
     let text = format!(
         r#"[{H},[["BTC",[[{}],[{trig},{red}]]],["ETH",[[],[{}]]]]]"#,
         snap_order(&(1, 1, None), "B", "100.0", "1.0", ("", false)),
         snap_order(&(9, 30, None), "A", "5.0", "1.0", ("", false)).replace("BTC", "ETH"),
     );
     let (_, rep) = seeded(&text);
-    assert_eq!((rep.loaded, rep.trigger, rep.reduce_only, rep.unknown_coin), (1, 1, 1, 1));
+    assert_eq!(
+        (rep.loaded, rep.trigger, rep.reduce_only, rep.unknown_coin),
+        (1, 1, 1, 1)
+    );
     assert_eq!(rep.skipped(), 3);
     let facts = LabelFacts {
         seeded: true,
@@ -300,11 +329,35 @@ fn label_names_the_failed_condition() {
     let l = verdict_label(5, 5, &ok);
     assert!(l.starts_with("like-for-like"), "{l}");
     let cases = [
-        (LabelFacts { seeded: false, ..ok }, "not seeded"),
-        (LabelFacts { end_state: None, ..ok }, "end-state check not run"),
-        (LabelFacts { end_state: Some((false, 12)), ..ok }, "DIFFERS"),
+        (
+            LabelFacts {
+                seeded: false,
+                ..ok
+            },
+            "not seeded",
+        ),
+        (
+            LabelFacts {
+                end_state: None,
+                ..ok
+            },
+            "end-state check not run",
+        ),
+        (
+            LabelFacts {
+                end_state: Some((false, 12)),
+                ..ok
+            },
+            "DIFFERS",
+        ),
         (LabelFacts { resynced: 2, ..ok }, "2 blocks resynced"),
-        (LabelFacts { unsupported_blocks: 1, ..ok }, "1 blocks with an unsupported action"),
+        (
+            LabelFacts {
+                unsupported_blocks: 1,
+                ..ok
+            },
+            "1 blocks with an unsupported action",
+        ),
     ];
     for (f, want) in cases {
         let l = verdict_label(5, 5, &f);
@@ -314,10 +367,11 @@ fn label_names_the_failed_condition() {
 }
 
 fn cli(seed: Option<&str>, end_snap: Option<&str>, seed_height: &str) -> std::process::Output {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "p2n-seed-{}-{}",
         std::process::id(),
-        seed.map_or(0, str::len) + end_snap.map_or(0, str::len) + seed_height.len()
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let (b, d) = blocks_and_diffs();
@@ -365,10 +419,20 @@ fn cli(seed: Option<&str>, end_snap: Option<&str>, seed_height: &str) -> std::pr
 fn cli_prints_like_for_like_only_after_seed_and_end_check() {
     let o = cli(Some(&seed_book("1.0")), Some(&end_book("1.0")), "10");
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(o.status.success(), "{out}{}", String::from_utf8_lossy(&o.stderr));
-    assert!(out.contains("like-for-like: per-block outputs matched 2/2"), "{out}");
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        out.contains("like-for-like: per-block outputs matched 2/2"),
+        "{out}"
+    );
     assert!(out.contains("next oid 5 (derived"), "{out}");
-    assert!(out.contains("end check: 1 books, 3 orders compared"), "{out}");
+    assert!(
+        out.contains("end check: 1 books, 3 orders compared"),
+        "{out}"
+    );
     assert!(!out.contains("NOT"), "{out}");
 }
 
@@ -388,9 +452,4 @@ fn cli_exits_nonzero_on_a_difference_and_on_a_wrong_seed_height() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("NOT like-for-like"), "{out}");
     assert!(out.contains("not seeded"), "{out}");
-}
-
-#[test]
-fn parse_batch_is_not_needed() {
-    let _ = parse_batch;
 }
