@@ -13,7 +13,14 @@ Run with `python3 -I scripts/margin_scan.py <command> ...`:
       total legs, refused legs, and every folded refusal text with n and share.
   rules --meta DIR --fit FILE --report FILE [--limit N]
       Test the rules that need only the order itself (tick, lot, minimum value,
-      expiry) against every leg; see `docs/MARGIN_AND_LIMITS.md`.
+      expiry) against every leg, then print one table of recorded refusals
+      against predicted ones; see `docs/MARGIN_AND_LIMITS.md`.
+  detail FILE [--limit N]
+      Refusal texts by leg kind, reduce-only flag and time in force.
+  oids FILE [--limit N]
+      Holes in the order ids of a block, for blocks with and without refusals.
+  labels DOC
+      Count the label of each rule row; fails if a row has none or two.
 
 Tests: `python3 -I scripts/test_margin_scan.py`.
 """
@@ -118,12 +125,15 @@ class Census:
         self.refused = collections.Counter()
         self.texts = collections.Counter()
         self.blocks = 0
+        self.first = self.last = None  # (height, time) of the first and last block
 
 
 def census(block_iter):
     c = Census()
     for b in block_iter:
         c.blocks += 1
+        c.last = (b.get("height"), b["abci_block"]["time"])
+        c.first = c.first or c.last
         for leg in legs(b):
             c.total[leg.kind] += 1
             if leg.err is not None:
@@ -134,6 +144,7 @@ def census(block_iter):
 
 def print_census(c, out=sys.stdout):
     print(f"blocks\t{c.blocks}", file=out)
+    print(f"heights\t{c.first[0]} to {c.last[0]}\ttimes\t{c.first[1]} to {c.last[1]}", file=out)
     for kind in KINDS:
         tot = c.total[kind]
         if not tot:
@@ -143,6 +154,29 @@ def print_census(c, out=sys.stdout):
         rows = sorted(((n, t) for (k, t), n in c.texts.items() if k == kind), reverse=True)
         for n, t in rows:
             print(f"  n={n}\tshare={100 * n / tot:.4f}%\t{t}", file=out)
+    print_groups("order legs", c, ("order",), out)
+    print_groups("all legs", c, KINDS, out)
+    tot = c.total["order"]
+    acc = sum(n for (k, t), n in c.texts.items() if k == "order" and group_of(t) == "account")
+    need = max(0, acc - tot // 100)
+    if acc:
+        print(
+            f"order legs right if every account refusal is missed and all else is right: {100 * (tot - acc) / tot:.2f}%; "
+            f"for 99% at least {need} of the {acc} ({100 * need / acc:.1f}%) must be predicted",
+            file=out,
+        )
+
+
+def print_groups(name, c, kinds, out):
+    tot = sum(c.total[k] for k in kinds)
+    ref = sum(c.refused[k] for k in kinds)
+    g = collections.Counter()
+    for (k, t), n in c.texts.items():
+        if k in kinds:
+            g[group_of(t)] += n
+    print(f"group\t{name}\ttotal\tlegs={tot}\trefused={ref}\tshare of legs={100 * ref / max(tot, 1):.2f}%", file=out)
+    for group, n in g.most_common():
+        print(f"group\t{name}\t{group}\tn={n}\tshare of legs={100 * n / tot:.2f}%\tshare of refusals={100 * n / ref:.2f}%", file=out)
 
 
 # ---- rules that need only the order itself -------------------------------
@@ -235,7 +269,7 @@ class Tally:
             self.diag[("wrong_refuse", tag)] += 1
         elif pred_refuse:
             self.masked += 1  # native refused for another reason; this rule cannot be judged
-            self.diag[("masked_by", fold(err)[:60])] += 1
+            self.diag[("masked_by", fold(err))] += 1
         elif hit:
             self.wrong_accept += 1
             self.diag[("wrong_accept", tag)] += 1
@@ -252,7 +286,32 @@ FAMILIES = {
     "tick": ("divisible by tick size", "invalid price"),
     "lot": ("invalid size", "zero size"),
     "minvalue": ("minimum value of",),
+    "expiry": ("already expired",),
 }
+# what a refusal text depends on besides the rules above; first match wins
+GROUPS = (
+    ("book", ("immediately matched", "immediately match against", "Cannot modify canceled or filled", "never placed, already canceled")),
+    ("account", ("Insufficient margin", "Insufficient spot balance", "Too many open orders", "Too many abstraction operations",
+                 "Reduce only order would increase", "open interest is at cap", "accept new margin tiers", "Builder fee has not")),
+)
+
+
+def family_of(err):
+    """The rule family a refusal text belongs to, or None when no rule covers it."""
+    for k, fam in FAMILIES.items():
+        if any(f in err for f in fam):
+            return k
+    return None
+
+
+def group_of(text):
+    """`order alone` (a rule here covers it), `book`, `account` or `other`."""
+    if family_of(text):
+        return "order alone"
+    for name, parts in GROUPS:
+        if any(p in text for p in parts):
+            return name
+    return "other"
 
 
 def exempt_from_min_value(leg):
@@ -267,40 +326,128 @@ def tag_of(leg):
     return (leg.kind, "r" if o.get("r") else "-", t)
 
 
+class Score:
+    """All recorded refusals of a file against the combined rules, each leg once.
+
+    Correct: the rule of family F says refuse and native refused with a text of F.
+    A refusal native gave for another reason than the rule's is never correct."""
+
+    def __init__(self):
+        self.legs = self.refused = self.accepted = self.correct = self.uncovered = 0
+        self.wrong_refuse_legs = self.other_reason = 0
+        keys = ("recorded", "correct", "missed", "untested", "wrong_refuse")
+        self.family = {k: dict.fromkeys(keys, 0) for k in FAMILIES}
+
+    def add(self, err, preds):
+        """preds: family -> does the rule say refuse; a family that could not be
+        tested on this leg is absent."""
+        self.legs += 1
+        if err is None:
+            self.accepted += 1
+            for k, p in preds.items():
+                self.family[k]["wrong_refuse"] += p
+            self.wrong_refuse_legs += any(preds.values())
+            return
+        self.refused += 1
+        k = family_of(err)
+        if k is None:
+            self.uncovered += 1
+        else:
+            f = self.family[k]
+            f["recorded"] += 1
+            f["untested" if k not in preds else "correct" if preds[k] else "missed"] += 1
+            if preds.get(k):
+                self.correct += 1
+                return
+        self.other_reason += any(preds.values())
+
+
+class Scan:
+    def __init__(self):
+        names = ("tick", "lot", "lot, no trigger exception", "minvalue", "minvalue, no trigger exception", "expiry")
+        self.tallies = {k: Tally() for k in names}
+        self.unknown = collections.Counter()
+        self.skipped = 0
+        self.score = Score()
+
+
 def rule_scan(block_iter, meta):
-    t = {k: Tally() for k in ("tick", "lot", "minvalue", "expiry")}
-    unknown = collections.Counter()
+    scan = Scan()
+    t = scan.tallies
     for b in block_iter:
         for leg in legs(b):
-            # expiry: every leg of every kind
-            t["expiry"].add(expired(leg), leg.err, ("already expired",), (leg.kind, leg.level))
-            o = leg.order
-            if o is None or (leg.err is not None and leg.err.startswith(SKIP)):
-                continue
-            m = meta.get(o["a"])
-            if m is None:
-                unknown[leg.kind] += 1
-                continue
-            sz_dec, is_spot, usdc = m
-            tag = tag_of(leg)
-            t["tick"].add(not px_ok(o["p"], sz_dec, is_spot), leg.err, FAMILIES["tick"], tag)
-            t["lot"].add(not sz_ok(o["s"], sz_dec, allow_zero="trigger" in o["t"]), leg.err, FAMILIES["lot"], tag)
-            if usdc:
-                pred = below_min_value(o["p"], o["s"]) and not exempt_from_min_value(leg)
-                t["minvalue"].add(pred, leg.err, FAMILIES["minvalue"], tag)
-    return t, unknown
+            preds = {"expiry": expired(leg)}
+            _leg_rules(leg, meta, scan, preds)
+            t["expiry"].add(preds["expiry"], leg.err, FAMILIES["expiry"], (leg.kind, leg.level))
+            scan.score.add(leg.err, preds)
+    return scan
 
 
-def print_rules(name, t, unknown, out=sys.stdout):
-    print(f"[{name}] legs with unknown asset id (skipped): {dict(unknown)}", file=out)
+def _leg_rules(leg, meta, scan, preds):
+    """Tick, lot and minimum value on one order leg; fills preds and the tallies."""
+    t, o = scan.tallies, leg.order
+    if o is None:
+        return
+    if leg.err is not None and leg.err.startswith(SKIP):
+        scan.skipped += 1
+        return
+    m = meta.get(o["a"])
+    if m is None:
+        scan.unknown[leg.kind] += 1
+        return
+    sz_dec, is_spot, usdc = m
+    tag = tag_of(leg)
+    size_tag = tag + (("size 0",) if _dec(o["s"]) == 0 else ())
+    preds["tick"] = not px_ok(o["p"], sz_dec, is_spot)
+    preds["lot"] = not sz_ok(o["s"], sz_dec, allow_zero="trigger" in o["t"])
+    t["tick"].add(preds["tick"], leg.err, FAMILIES["tick"], tag)
+    t["lot"].add(preds["lot"], leg.err, FAMILIES["lot"], size_tag)
+    t["lot, no trigger exception"].add(not sz_ok(o["s"], sz_dec), leg.err, FAMILIES["lot"], size_tag)
+    if usdc:
+        low = below_min_value(o["p"], o["s"])
+        preds["minvalue"] = low and not exempt_from_min_value(leg)
+        t["minvalue"].add(preds["minvalue"], leg.err, FAMILIES["minvalue"], size_tag)
+        t["minvalue, no trigger exception"].add(low, leg.err, FAMILIES["minvalue"], size_tag)
+
+
+def print_rules(name, scan, out=sys.stdout):
+    t = scan.tallies
+    print(f"[{name}] order legs with unknown asset id (skipped): {dict(scan.unknown)}", file=out)
+    print(f"[{name}] order legs whose whole action expired or hit the abstraction limit (skipped): {scan.skipped}", file=out)
+    print(f"[{name}] order legs in another quote token (left out of minvalue): {t['tick'].n - t['minvalue'].n}", file=out)
     for k, x in t.items():
         print(
             f"{name}\t{k}\tn={x.n}\tright_refuse={x.right_refuse}\tright_accept={x.right_accept}"
             f"\twrong_accept={x.wrong_accept}\twrong_refuse={x.wrong_refuse}\tmasked={x.masked}",
             file=out,
         )
-        for (cat, tag), n in x.diag.most_common(12):
+        for (cat, tag), n in x.diag.most_common():
             print(f"    {cat}\t{tag}\tn={n}", file=out)
+
+
+def print_score(named, out=sys.stdout):
+    """One Markdown table for all files: recorded refusals against the rules."""
+
+    def row(label, name, recorded, correct, missed, untested, wrong):
+        share = f"{100 * correct / recorded:.2f} %" if recorded else "-"
+        print(f"| {label} | {name} | {recorded:,} | {correct:,} ({share}) | {missed} | {untested} | {wrong} |", file=out)
+
+    print("| Refusal kind | File | recorded refusals | predicted correctly | missed | not testable | accepted legs wrongly refused |", file=out)
+    print("|---|---|---:|---:|---:|---:|---:|", file=out)
+    for k, label in (("tick", "tick"), ("lot", "lot and zero size"), ("minvalue", "minimum value"), ("expiry", "expiry")):
+        for name, s in named:
+            f = s.family[k]
+            row(label, name, f["recorded"], f["correct"], f"{f['missed']:,}", f"{f['untested']:,}", f"{f['wrong_refuse']:,}")
+    for name, s in named:
+        missed, untested = (sum(f[x] for f in s.family.values()) for x in ("missed", "untested"))
+        row("covered kinds together", name, s.refused - s.uncovered, s.correct, f"{missed:,}", f"{untested:,}", f"{s.wrong_refuse_legs:,}")
+    for name, s in named:
+        row("kinds no rule covers", name, s.uncovered, 0, f"{s.uncovered:,}", "-", "-")
+    for name, s in named:
+        untested = sum(f["untested"] for f in s.family.values())
+        row("**all recorded refusals**", name, s.refused, s.correct, f"{s.refused - s.correct - untested:,}", f"{untested:,}", f"{s.wrong_refuse_legs:,}")
+    for name, s in named:
+        print(f"{name}: legs={s.legs:,} accepted={s.accepted:,} refused={s.refused:,}; refused for another reason than the rule that fired={s.other_reason:,}", file=out)
 
 
 def oid_gaps(b):
@@ -325,6 +472,22 @@ def oid_gaps(b):
     return {"oids": len(oids), "span": span, "missing": span - len(oids), "refused_order_legs": refused}
 
 
+def labels(text):
+    """Count labels of the rule rows (`| R<id> | ...`); a row that does not hold
+    exactly one label word is returned as bad."""
+    count, bad = collections.Counter(), []
+    for line in text.splitlines():
+        m = re.match(r"\| (R\d+[a-z]?) \|", line)
+        if not m:
+            continue
+        words = re.findall(r"\b(VERIFIED|OBSERVED|GUESS)\b", line)
+        if len(words) == 1 and f"| {words[0]} |" in line:
+            count[words[0]] += 1
+        else:
+            bad.append(m.group(1))
+    return count, bad
+
+
 class Detail:
     """Refusal texts by order kind, reduce-only flag and tif, and the numbers inside them."""
 
@@ -343,10 +506,15 @@ class Detail:
 
 
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("census", "rules", "detail", "oids") or (argv[1] == "rules" and "--meta" not in argv):
+    if len(argv) < 3 or argv[1] not in ("census", "rules", "detail", "oids", "labels") or (argv[1] == "rules" and "--meta" not in argv):
         print(__doc__)
         return 2
     cmd = argv[1]
+    if cmd == "labels":
+        with open(argv[2]) as f:
+            count, bad = labels(f.read())
+        print(f"rules={sum(count.values())}", *(f"{k}={count[k]}" for k in ("VERIFIED", "OBSERVED", "GUESS")), "bad rows:", bad)
+        return 1 if bad else 0
     limit = None
     if "--limit" in argv:
         limit = int(argv[argv.index("--limit") + 1])
@@ -377,10 +545,13 @@ def main(argv):
         print_census(census(blocks(argv[2], limit)))
         return 0
     meta = load_meta(argv[argv.index("--meta") + 1])
+    named = []
     for flag, name in (("--fit", "fit"), ("--report", "report")):
         path = argv[argv.index(flag) + 1]
-        t, unknown = rule_scan(blocks(path, limit), meta)
-        print_rules(name, t, unknown)
+        scan = rule_scan(blocks(path, limit), meta)
+        print_rules(name, scan)
+        named.append(("A (fitted on)" if name == "fit" else "B (held out, partly seen)", scan.score))
+    print_score(named)
     return 0
 
 
