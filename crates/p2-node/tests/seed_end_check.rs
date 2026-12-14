@@ -607,3 +607,79 @@ fn cli_exits_nonzero_on_a_difference_and_on_a_wrong_seed_height() {
     assert!(out.contains("NOT like-for-like"), "{out}");
     assert!(out.contains("not seeded"), "{out}");
 }
+
+fn eth_grid() -> AssetGrid {
+    AssetGrid {
+        asset: 1,
+        coin: "ETH".into(),
+        ..grid()
+    }
+}
+
+/// D1. A coin we hold a grid for and native's end snapshot does not list (a
+/// delisted coin). Our book of it is empty: the rest is compared, the coin is
+/// named, nothing fails.
+#[test]
+fn a_coin_missing_from_natives_snapshot_with_an_empty_book_is_named_not_failed() {
+    let s = L4Snapshot::from_json(&seed_book("1.0")).unwrap();
+    let (e, _) =
+        HlExecEngine::from_snapshot(&[grid(), eth_grid()], &s, H, &NextOid::given(500)).unwrap();
+    let c = e.end_check(&s, Some(H));
+    assert!(c.difference.is_none(), "{c:?}");
+    assert!(c.passed(), "{c:?}");
+    assert_eq!(c.books, 1, "only the BTC book was compared");
+    assert_eq!(c.not_in_native, vec!["ETH".to_owned()]);
+    let t = c.to_text();
+    assert!(t.contains("not in native's snapshot: ETH"), "{t}");
+    // The label carries the named coin and does not claim every book was compared.
+    let facts = LabelFacts {
+        seeded: true,
+        end_state: Some((true, H)),
+        compared: (c.books, c.orders),
+        not_in_native: c.not_in_native.clone(),
+        ..LabelFacts::default()
+    };
+    let l = verdict_label(5, 5, &facts);
+    assert!(
+        l.starts_with("like-for-like on the modelled books only"),
+        "{l}"
+    );
+    assert!(l.contains("not in native's snapshot: ETH"), "{l}");
+}
+
+/// D1. Our book for the missing coin holds orders: we cannot show they match.
+/// A difference, named; the other books are still compared.
+#[test]
+fn a_coin_missing_from_natives_snapshot_with_orders_of_ours_is_a_difference() {
+    let seed = L4Snapshot::from_json(&with_book(&seed_book("1.0"), "ETH", 2)).unwrap();
+    let (e, rep) =
+        HlExecEngine::from_snapshot(&[grid(), eth_grid()], &seed, H, &NextOid::given(500)).unwrap();
+    assert_eq!(rep.loaded, 6);
+    let native_end = L4Snapshot::from_json(&seed_book("1.0")).unwrap();
+    let c = e.end_check(&native_end, Some(H));
+    assert!(!c.passed(), "{c:?}");
+    let d = c.difference.clone().unwrap();
+    assert!(
+        d.contains("ETH") && d.contains("not in native's snapshot") && d.contains("2 orders"),
+        "{d}"
+    );
+    assert_eq!(c.books, 1, "BTC was still compared");
+    assert!(c.to_text().contains("FAILED"), "{}", c.to_text());
+}
+
+/// D1 with F3: when every grid's coin is missing, no book was compared and the
+/// check does not pass, whatever is named.
+#[test]
+fn all_coins_missing_from_natives_snapshot_compares_nothing_and_fails() {
+    let s = L4Snapshot::from_json(&format!("[{H},[]]")).unwrap();
+    let e = HlExecEngine::new(&[grid(), eth_grid()]);
+    let c = e.end_check(&s, Some(H));
+    assert_eq!(c.books, 0);
+    assert_eq!(c.not_in_native.len(), 2);
+    assert!(!c.passed(), "{c:?}");
+    assert!(
+        c.to_text().contains("no book was compared"),
+        "{}",
+        c.to_text()
+    );
+}

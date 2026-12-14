@@ -10,7 +10,7 @@ use hl_node_convert::node::{BlockBatches, BookDiff, NodeError};
 use serde_json::Value;
 
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
-use crate::hl_exec_engine::Unmodelled;
+use crate::hl_exec_engine::{not_compared, Unmodelled};
 use crate::source::{all_read, Source, SourceError};
 
 /// Native `node_raw_book_diffs` (one batch per block) keyed by height.
@@ -193,7 +193,7 @@ pub fn validate(blocks: &[ReplayBlock], snapshot: u64) -> Result<(), ReplayError
 }
 
 /// What the label depends on. `Default` is "nothing established".
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LabelFacts {
     /// The engine started from a native snapshot, not an empty book.
     pub seeded: bool,
@@ -204,6 +204,9 @@ pub struct LabelFacts {
     pub compared: (u64, u64),
     /// Native books the run does not model: named, never compared.
     pub unmodelled: Unmodelled,
+    /// Coins with a grid that native's end snapshot does not list: named,
+    /// never compared.
+    pub not_in_native: Vec<String>,
     /// The whole-book end check: (passed, height); `None` = not run.
     pub end_state: Option<(bool, u64)>,
     /// Blocks mismatched and resynced from native's diffs.
@@ -258,7 +261,7 @@ impl LabelFacts {
 #[must_use]
 pub fn verdict_label(k: u64, n: u64, facts: &LabelFacts) -> String {
     let fails = facts.failures();
-    let rest = facts.unmodelled.to_text();
+    let rest = not_compared(&facts.unmodelled, &facts.not_in_native);
     let mut s = if fails.is_empty() {
         let h = facts.end_state.map_or(0, |e| e.1);
         let (books, orders) = facts.compared;
@@ -342,6 +345,8 @@ pub struct Replay {
     pub compared: (u64, u64),
     /// Native books the run does not model (set by the caller).
     pub unmodelled: Unmodelled,
+    /// Coins with a grid that native's end snapshot does not list (set by the caller).
+    pub not_in_native: Vec<String>,
     /// N: blocks attempted.
     pub blocks: u64,
     /// Blocks reproduced exactly.
@@ -523,6 +528,7 @@ impl Replay {
             seed_skipped: self.seed_skipped,
             compared: self.compared,
             unmodelled: self.unmodelled,
+            not_in_native: self.not_in_native.clone(),
             end_state: end,
             resynced: self.resynced,
             unsupported_blocks: self.blocks_with_unsupported,
@@ -545,7 +551,8 @@ impl Replay {
             "end-state check: {}",
             match self.end_state {
                 None => "not run",
-                Some(true) if self.unmodelled != Unmodelled::default() =>
+                Some(true)
+                    if self.unmodelled != Unmodelled::default() || !self.not_in_native.is_empty() =>
                     "every compared book equals native's",
                 Some(true) => "final book equals native's",
                 Some(false) => "final book DIFFERS from native's",

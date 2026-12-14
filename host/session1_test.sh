@@ -364,7 +364,7 @@ c="$q/session1"
 cap() { # cap STALL_FROM STALL_TO CODE : blocks 1 s behind, none written from STALL_FROM to STALL_TO min after the start
   rm -f "$blocks/6"
   fn "$q" "$polls"'utc_to_ms() { echo $(((1800000000 + $1) * 1000)); }
-    list_expected() { :; }; hash_unchanged() { :; }; link_new_states() { echo LINKED; }; snapshot_pair() { :; }; snapshot_due() { :; }
+    list_expected() { :; }; hash_unchanged() { :; }; link_new_states() { echo LINKED; }; snapshot_first() { :; }; snapshot_due() { :; }
     on_sleep() {
       local m=$((($(uptime_s) - 600) / 60))
       if ((m >= '"$1"' && m < '"$2"')); then return 0; fi
@@ -560,15 +560,17 @@ echo "$*" >> "$HOME/calls"
 [ "$(cat "$HOME/snap")" = fail ] && exit 28
 o="$(printf "%s" "$*" | sed "s/.*\"outPath\":\"\([^\"]*\)\".*/\1/")"
 e="]"; [ "$(cat "$HOME/snap")" = cut ] && e=""
-echo "[$(($(cat "$HOME/up") * 10)),[]$e" > "$o"'
-snaps() { # snaps MODE CODE
-  rm -rf "$s/session1" "$s/calls"; mkdir "$s/session1"; echo "$1" > "$s/snap"
-  fn "$s" "$polls"'last_height() { echo $(($(uptime_s) * 10)); }; block_ms() { echo $((($(now_ms) - 1000))); }
+echo "[$(($(cat "$HOME/up") * $(cat "$HOME/rate"))),[]$e" > "$o"'
+snaps() { # snaps MODE CODE : the clock gives 10 blocks a second unless a test writes a rate file
+  rm -rf "$s/session1" "$s/calls"; mkdir "$s/session1"; echo "$1" > "$s/snap"; echo "${RATE:-10}" > "$s/rate"
+  fn "$s" "$polls"'last_height() { echo $(($(uptime_s) * $(cat "$HOME/rate"))); }; block_ms() { echo $((($(now_ms) - 1000))); }
     list_expected() { :; }; hash_unchanged() { :; }; link_new_states() { :; }; '"$2"
 }
 out="$(snaps ok 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"; cat "$SESSION_DIR/l4/PAIR"; ls "$SESSION_DIR/l4"')"; rc=$?
 expect "the capture still ends at 120 min" 0 "$rc" "DONE at 12[01] min" "$out"
-expect "the pair is 500 blocks apart" 0 "$rc" "^6000 6500\$" "$out"
+expect "the pair is 20,100 blocks apart (20,000 counted after 100 of warm-up), taken within a minute of it" 0 "$rc" "^6000 26[1-7][0-9][0-9]\$" "$out"
+refute "and it is not cut short" "short" "$(cat "$s/session1/snapshots.txt")"
+expect "snapshots.txt says how many blocks the pair holds" 0 0 "pair: 20[1-9][0-9][0-9] blocks.*reached" "$(cat "$s/session1/snapshots.txt")"
 expect "one about 10,000 blocks later" 0 "$rc" "^later-1[67][0-9]*.json" "$out"
 expect "one near the end" 0 "$rc" "^end-7[4-8][0-9]*.json" "$out"
 [ "$(grep -c fileSnapshot "$s/calls")" = 4 ] && ok "four requests" || bad "four requests: $(grep -c fileSnapshot "$s/calls")"
@@ -580,6 +582,21 @@ for m in cut fail; do
   refute "and gives no pair ($m)" "^PAIR" "$out"
   expect "it is recorded ($m)" 0 0 "start FAILED" "$(cat "$s/session1/snapshots.txt")"
 done
+# A slow chain: capture A ends before 20,100 blocks. The second snapshot is then taken at the end.
+out="$(RATE=2 snaps ok 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"; cat "$SESSION_DIR/l4/PAIR"')"; rc=$?
+expect "a slow chain: the capture still ends at 120 min" 0 "$rc" "DONE at 12[01] min" "$out"
+expect "and the second snapshot is taken at the end, with fewer blocks" 0 "$rc" "^1200 1[34][0-9][0-9][0-9]\$" "$out"
+expect "snapshots.txt says how many blocks and why" 0 0 "pair: 1[23][0-9][0-9][0-9] blocks, fewer than the 20100 wanted: capture A ended first" "$(cat "$s/session1/snapshots.txt")"
+# The second snapshot fails: no pair, recorded, nothing stops.
+out="$(snaps ok 'curl() { case "$*" in *second.part*) return 28 ;; esac; command curl "$@"; }; step4; echo "DONE"; ls "$SESSION_DIR/l4"')"; rc=$?
+expect "a failed second snapshot does not stop the capture" 0 "$rc" "^DONE" "$out"
+refute "and gives no pair" "^PAIR" "$out"
+expect "it is recorded" 0 0 "second FAILED" "$(cat "$s/session1/snapshots.txt")"
+# A second run of step 4 keeps the first snapshot: it is not taken again and the pair starts from its height.
+out="$(snaps ok 'step4; rm "$SESSION_DIR/l4/PAIR" "$SESSION_DIR/l4"/second-*.json "$SESSION_DIR/l4"/later-*.json "$SESSION_DIR/l4"/end-*.json; step4; echo AGAIN; cat "$SESSION_DIR/l4/PAIR"; ls "$SESSION_DIR/l4"')"; rc=$?
+expect "a second run of step 4 keeps the first snapshot's height as the start of the pair" 0 "$rc" "^6000 2[67][0-9][0-9][0-9]\$" "$out"
+[ "$(grep -c '^start height' "$s/session1/snapshots.txt")" = 1 ] && ok "and takes the first snapshot once" || bad "and takes the first snapshot once"
+[ "$(grep -c 'start-' <<<"$out")" = 1 ] && ok "one start file" || bad "one start file"
 
 # ---- item 10: the window is exactly H0 < h <= H1 ----
 w="$work/cut"; mkdir "$w"
@@ -606,6 +623,34 @@ lines 10 30; grep ":17.123" "$w/d" >> "$w/d2"; cat "$w/d2" >> "$w/d"; cut_bad "a
 lines 10 30; grep ":17.123" "$w/b" > "$w/b2"; cat "$w/b2" >> "$w/b"; cut_bad "a block twice" "twice"
 lines 10 19; cut_bad "the last height is missing" "20"
 lines 10 30; echo '{"abci_block":{"ti' >> "$w/b"; out="$(cut_it 14 20)"; expect "a half line at the end of a file is left out" 0 $? "6 blocks" "$out"
+# 20,000 blocks do not fit in memory as lines: the cut holds the position of each line, not the line.
+# 400 blocks of 40 KB (blocks and diffs, 32 MB in all): the peak must stay far under that.
+m="$work/cutmem"; mkdir "$m"
+peak="$(python3 -I -c '
+import sys, tracemalloc
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import session1_input as si
+d = Path(sys.argv[2])
+pad = "x" * 20000
+b = open(d / "b", "w"); f = open(d / "d", "w")
+for h in range(1, 401):
+    t = f"2026-12-01T00:00:00.{h:06d}"
+    b.write("{\"abci_block\":{\"time\":\"" + t + "789\",\"round\":1},\"pad\":\"" + pad + "\"}\n")
+    f.write("{\"block_time\":\"" + t + "\",\"block_number\":" + str(h) + ",\"pad\":\"" + pad + "\"}\n")
+b.close(); f.close()
+(d / "blocks.list").write_text(str(d / "b") + "\n")
+(d / "diffs.list").write_text(str(d / "d") + "\n")
+(d / "statuses.list").write_text(str(d / "d") + "\n")
+(d / "times.list").write_text(str(d / "t") + "\n")
+(d / "t").write_text("")
+(d / "out").mkdir()
+tracemalloc.start()
+si.cut(0, 400, d, d / "out")
+print(tracemalloc.get_traced_memory()[1])
+' "$here" "$m")"
+[ "$(wc -l < "$m/out/blocks.jsonl" | tr -d ' ')" = 400 ] && ok "the streamed cut still writes all 400 blocks" || bad "the streamed cut writes all 400 blocks"
+[ -n "$peak" ] && [ "$peak" -lt 4000000 ] && ok "the cut's peak memory is $peak bytes, not the 32 MB of the window" || bad "the cut's peak memory is ${peak:-unknown} bytes (window 32 MB)"
 
 # ---- item 11: step 6 calls the final tools, inside its budget, and stops nothing ----
 g="$work/six"
@@ -641,7 +686,12 @@ expect "book-check: 3 coins times 1 check snapshot" 0 0 "^book-check $S/input/no
 refute "and a memory cap" "nocap" "$(grep '^systemd-run' <<<"$call" | grep -v 'MemoryMax=4904M.*MemorySwapMax=0' | sed 's/^/nocap /')"
 [ "$(grep -c '^systemd-run.*--scope' <<<"$call")" -ge 7 ] && ok "each in its own scope" || bad "each in its own scope"
 sum="$(sed -n 's/^timeout -k \([0-9]*\) \([0-9]*\) .*/\1 \2/p' <<<"$call" | awk '{t += $1 + $2} END {print t + 300}')"
-[ "$sum" -gt 1000 ] && [ "$sum" -le 1800 ] && ok "all limits and the stop of native fit 30 min ($sum s)" || bad "all limits fit 30 min ($sum s)"
+b6="$(fn "$g" 'echo "$B6"')"
+[ "$sum" -gt 1000 ] && [ "$sum" -le $((b6 * 60)) ] && ok "all limits and the stop of native fit step 6's budget of $b6 min ($sum s)" || bad "all limits fit $b6 min ($sum s)"
+# The paced pass sleeps to native's block times: about 0.07 s a block, for the longest window the script accepts.
+maxb="$(fn "$g" 'echo "$REPLAY_MAX_BLOCKS"')"; tr_="$(sed -n 's/^timeout -k [0-9]* \([0-9]*\) \(.*\/\)\{0,1\}p2-node replay .*/\1/p' <<<"$call")"
+[ -n "$tr_" ] && [ "$tr_" -ge $((maxb * 70 / 1000 * 3 / 2)) ] && ok "the replay's time limit ($tr_ s) is 1.5 times the paced pass of the longest window ($maxb blocks at 0.07 s)" || bad "the replay's time limit ($tr_ s) against $maxb blocks"
+expect "step 6 says how many blocks the window has and that it is short of the wanted ones" 0 0 "window: 6 blocks.*fewer than the 20100 wanted" "$(cat "$S/step6.log")"
 # Diffs of builder dex coins are always there, and --strict fails on the first one, with or without --coin.
 refute "convert runs without --strict: builder dex coins would always fail it" "^hl-node-convert.* --strict" "$call"
 refute "and gaps stay an error" "^hl-node-convert.* --allow-gaps" "$call"
@@ -666,8 +716,9 @@ expect "killed tools stop nothing" 0 $? "WENT-ON" "$out"
 expect "they are recorded" 0 0 "replay: exit 137" "$(cat "$S/step6.log")"
 out="$(six 'rm "$SESSION_DIR/l4/PAIR";')"; expect "no pair: nothing to replay, session goes on" 0 $? "WENT-ON" "$out"
 expect "and the reason is recorded" 0 0 "no snapshot pair" "$(cat "$S/step6.log")"
-out="$(six 'echo "14 2000" > "$SESSION_DIR/l4/PAIR";')"; expect "a window that is too long for memory is not replayed" 0 $? "WENT-ON" "$out"
-expect "and that is recorded" 0 0 "1986 blocks" "$(cat "$S/step6.log")"
+out="$(six 'echo "14 30000" > "$SESSION_DIR/l4/PAIR";')"; expect "a window longer than the replay's time limit allows is not replayed" 0 $? "WENT-ON" "$out"
+expect "and that is recorded" 0 0 "29986 blocks" "$(cat "$S/step6.log")"
+refute "no tool ran on it" "^p2-node replay" "$(cat "$g/calls")"
 out="$(six 'avail_mb() { echo 4500; };')"; expect "no memory to spare: no tool runs" 0 0 "not run.*memory" "$(cat "$S/step6.log")"
 
 # The flags the script passes are flags of the tools, when this repo has those tools.

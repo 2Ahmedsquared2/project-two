@@ -536,6 +536,10 @@ pub struct EndCheck {
     pub orders: u64,
     /// Native books the run does not model, not compared.
     pub unmodelled: Unmodelled,
+    /// Coins we have a grid for and native's snapshot does not list (a
+    /// delisted coin), with an empty book of ours: named, not compared, not a
+    /// failure. One with orders of ours is a difference instead.
+    pub not_in_native: Vec<String>,
     /// The first difference, `None` when none was found.
     pub difference: Option<String>,
 }
@@ -547,6 +551,12 @@ impl EndCheck {
         self.books > 0 && self.difference.is_none()
     }
 
+    /// What was not compared, in words; `None` when every book was.
+    #[must_use]
+    pub fn not_compared_text(&self) -> Option<String> {
+        not_compared(&self.unmodelled, &self.not_in_native)
+    }
+
     /// Report line.
     #[must_use]
     pub fn to_text(&self) -> String {
@@ -556,7 +566,7 @@ impl EndCheck {
         );
         match (&self.difference, self.books) {
             (None, 0) => format!("{head}; end check FAILED: no book was compared\n"),
-            (None, _) => match self.unmodelled.to_text() {
+            (None, _) => match self.not_compared_text() {
                 None => format!("{head}; end check passed: whole book equals native's\n"),
                 Some(u) => format!(
                     "{head}; end check passed: every compared book equals native's; NOT compared: {u}\n"
@@ -565,6 +575,20 @@ impl EndCheck {
             (Some(d), _) => format!("{head}; end check FAILED: first difference: {d}\n"),
         }
     }
+}
+
+/// The books a run did not compare, named: those it does not model and the
+/// coins native's snapshot does not list. `None` when there are none.
+#[must_use]
+pub fn not_compared(unmodelled: &Unmodelled, not_in_native: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = unmodelled.to_text().into_iter().collect();
+    if !not_in_native.is_empty() {
+        parts.push(format!(
+            "not in native's snapshot: {}",
+            not_in_native.join(", ")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// `(price ticks, oid, user, size lots)` of one order.
@@ -660,6 +684,25 @@ impl HlExecEngine {
         }
         for g in &self.grids {
             let native = snap.book(&g.coin);
+            if native.is_none() {
+                // Delisted or not listed by native: we cannot compare it. An
+                // empty book of ours is named; one with orders is a difference.
+                let held: usize = self.inner.book(g.asset).map_or(0, |b| {
+                    [Side::Bid, Side::Ask]
+                        .into_iter()
+                        .flat_map(|s| b.levels(s).map(move |p| b.queue(s, p).count()))
+                        .sum()
+                });
+                if held == 0 {
+                    c.not_in_native.push(g.coin.clone());
+                } else if c.difference.is_none() {
+                    c.difference = Some(format!(
+                        "{}: not in native's snapshot, and our book holds {held} orders: cannot show they match",
+                        g.coin
+                    ));
+                }
+                continue;
+            }
             for (side, name) in [(Side::Bid, "bid"), (Side::Ask, "ask")] {
                 let theirs: Vec<Row> = native
                     .map(|b| if side == Side::Bid { &b.bids } else { &b.asks })
@@ -694,14 +737,7 @@ impl HlExecEngine {
                     c.difference = first_difference(&g.coin, name, g, &ours, &theirs);
                 }
             }
-            if native.is_some() {
-                c.books += 1;
-            } else if c.difference.is_none() {
-                c.difference = Some(format!(
-                    "{}: the snapshot has no book for this grid",
-                    g.coin
-                ));
-            }
+            c.books += 1;
         }
         for b in &snap.books {
             let n = b

@@ -29,57 +29,84 @@ def millis(text: bytes) -> bytes:
     return head + b"." + frac[:3].ljust(3, b"0")
 
 
-def lines(names: Path) -> Iterator[bytes]:
-    """Complete lines of the files named in a list; native may have been cut off in one."""
+Where = tuple[int, int, int]  # (file number, offset, length) of one line
+
+
+def lines(names: Path, files: list[str]) -> Iterator[tuple[Where, bytes]]:
+    """Complete lines of the files named in a list, with where each is; native may have been cut off in one.
+
+    The window can be 20,000 blocks of some hundred kilobytes: nothing but one line and
+    these positions is held at a time (the file names are appended to `files`).
+    """
     for name in names.read_text().splitlines():
+        files.append(name)
         with open(name, "rb") as f:
+            at = 0
             for line in f:
+                here = at
+                at += len(line)
                 if line.rstrip().endswith(b"}"):
-                    yield line.rstrip() + b"\n"
+                    yield (len(files) - 1, here, len(line)), line.rstrip() + b"\n"
 
 
-def by_height(names: Path, key: re.Pattern[bytes], h0: int, h1: int) -> dict[int, bytes]:
-    out: dict[int, bytes] = {}
-    for line in lines(names):
+def by_height(
+    names: Path, key: re.Pattern[bytes], h0: int, h1: int, files: list[str]
+) -> dict[int, Where]:
+    out: dict[int, Where] = {}
+    for where, line in lines(names, files):
         m = key.search(line)
         if m and h0 < (h := int(m[1])) <= h1:
             if h in out:
                 raise Refused(f"{names.name}: height {h} is there twice")
-            out[h] = line
+            out[h] = where
     return out
 
 
+def write_sorted(path: Path, part: dict[int, Where], files: list[str]) -> None:
+    """The lines of `part` in height order, read back one at a time."""
+    with path.open("wb") as out:
+        for h in sorted(part):
+            n, at, size = part[h]
+            with open(files[n], "rb") as f:
+                f.seek(at)
+                out.write(f.read(size).rstrip() + b"\n")
+
+
 def cut(h0: int, h1: int, lists: Path, out: Path) -> str:
-    diffs = by_height(lists / "diffs.list", NUMBER, h0, h1)
+    names: dict[str, list[str]] = {k: [] for k in ("diffs", "statuses", "times", "blocks")}
+    diffs = by_height(lists / "diffs.list", NUMBER, h0, h1, names["diffs"])
     gone = [h for h in range(h0 + 1, h1 + 1) if h not in diffs]
     if gone or h1 <= h0:
         raise Refused(f"diffs: {len(gone)} heights missing in {h0 + 1}..{h1}, first {gone[:1]}")
     # A replica_cmds line has no height: its block time, the same as in the diffs, gives it.
     height_at: dict[bytes, int] = {}
-    for h, line in diffs.items():
+    for h, (n, at, size) in diffs.items():
+        with open(names["diffs"][n], "rb") as f:
+            f.seek(at)
+            line = f.read(size)
         m = TIME.search(line)
         if not m:
             raise Refused(f"diffs: height {h} has no block_time")
         height_at[millis(m[1])] = h
-    blocks: dict[int, bytes] = {}
-    for line in lines(lists / "blocks.list"):
+    blocks: dict[int, Where] = {}
+    for where, line in lines(lists / "blocks.list", names["blocks"]):
         m = BLOCK.search(line)
-        at = height_at.get(millis(m[1])) if m else None
-        if at is not None:
-            if at in blocks:
-                raise Refused(f"blocks: height {at} is there twice")
-            blocks[at] = line
+        height = height_at.get(millis(m[1])) if m else None
+        if height is not None:
+            if height in blocks:
+                raise Refused(f"blocks: height {height} is there twice")
+            blocks[height] = where
     gone = [h for h in diffs if h not in blocks]
     if gone:
         raise Refused(f"blocks: {len(gone)} heights missing, first {min(gone)}")
     parts = {
         "diffs": diffs,
-        "statuses": by_height(lists / "statuses.list", NUMBER, h0, h1),
-        "times": by_height(lists / "times.list", HEIGHT, h0, h1),
+        "statuses": by_height(lists / "statuses.list", NUMBER, h0, h1, names["statuses"]),
+        "times": by_height(lists / "times.list", HEIGHT, h0, h1, names["times"]),
         "blocks": blocks,
     }
     for name, part in parts.items():
-        (out / f"{name}.jsonl").write_bytes(b"".join(part[h] for h in sorted(part)))
+        write_sorted(out / f"{name}.jsonl", part, names[name])
     return f"{len(blocks)} blocks, heights {h0 + 1} to {h1}; {len(parts['times'])} block times"
 
 

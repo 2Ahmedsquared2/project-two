@@ -44,20 +44,24 @@ MAX_TGZ_BYTES=500000000 # a larger records.tgz is not for the Mac: its disk is s
 SNAP_LATER_BLOCKS=10000 # a third book snapshot this long after the first
 SNAP_END_MIN=5          # and a fourth this long before the end of capture A
 SNAP_TIMEOUT_S=120      # one snapshot request; under STALL_STOP_MIN, so that it never looks like a stall
-PAIR_WAIT_S=180         # 500 blocks are under a minute at the tip; after this the second one is taken anyway
-# Replay window. Memory, not time, is the limit: 'p2-node replay' took about 15 KB
-# per action on generated blocks; at 930 actions a block that is an ESTIMATED 14 MB
-# per block, so 500 blocks are about 7 GB and 10,000 (140 GB) cannot fit in 61 GB.
-REPLAY_BLOCKS=500
-REPLAY_MAX_BLOCKS=1000  # the second snapshot may come late; a longer window is refused
+# Replay window. 'p2-node replay' reads its blocks as a stream, so memory no longer
+# limits it (91 MB for 20,000 blocks, measured on the Mac, not on the host); time does:
+# the paced pass sleeps to native's own block times, about 0.07 s a block.
+REPLAY_COUNTED_BLOCKS=20000 # blocks the paced pass counts
 REPLAY_WARM_BLOCKS=100  # the paced pass counts none of these
+REPLAY_BLOCKS=$((REPLAY_COUNTED_BLOCKS + REPLAY_WARM_BLOCKS)) # between the first two snapshots
+# The second snapshot is taken at the next poll after the height is reached (up to 60 s, about
+# 840 blocks) and takes up to SNAP_TIMEOUT_S (about 1,700 blocks). A longer window is refused.
+REPLAY_MAX_BLOCKS=$((REPLAY_BLOCKS + 3000))
 TOOL_MEM_MB=24000       # cap of each step 6 tool; less when less is available
-# Seconds for each step 6 tool. With KILL_S each and STOP_WAIT_S they fit B6.
-T_GRIDS=30 T_CUT=240 T_REPLAY=480 T_CONVERT=180 T_BOOKS=120 T_CENSUS=180 T_L4=120 KILL_S=10
+# Seconds for each step 6 tool. With KILL_S each and STOP_WAIT_S they fit B6. T_REPLAY: the paced
+# pass of REPLAY_MAX_BLOCKS (1,617 s at 0.07 s a block) and 1,083 s for the 8 other walks. The
+# host rates of the tools on 20,000 blocks are NOT measured: these are limits, not estimates.
+T_GRIDS=30 T_CUT=300 T_REPLAY=2700 T_CONVERT=420 T_BOOKS=240 T_CENSUS=300 T_L4=120 KILL_S=10
 TEST_B_WINDOW_MIN=10
 TEST_A_RECORD_MIN=30
 
-B1=20 B2=90 B3=10 B4=120 B5=45 B6=30 B7=20
+B1=20 B2=90 B3=10 B4=120 B5=45 B6=75 B7=20 # B6 was 30 for 500 blocks
 TOTAL_BUDGET=$((B1 + B2 + B3 + B4 + B5 + B6 + B7))
 
 # Flag sets for the native node. B1 of the method needs --batch-by-block.
@@ -831,8 +835,9 @@ step4() {
   step_begin 4 "Capture A: flag set A, ${CAPTURE_A_MIN} min at the tip" "$B4"
   check "start the window, or continue the one an earlier run of this step started (capture-A.start is written once)" capture_start
   plan curl -X POST "$INFO_URL" -d "$(snapshot_body "$SESSION_DIR/l4/<label>.part")"
-  check "book snapshots: one now and one ${REPLAY_BLOCKS} blocks later (the replay pair)" snapshot_pair
-  note "a third ${SNAP_LATER_BLOCKS} blocks after the first and a fourth ${SNAP_END_MIN} min before the end; all are kept, with the wall time of each in snapshots.txt, since a snapshot may slow native"
+  check "book snapshots: the first now (a second run of this step keeps the first one)" snapshot_first
+  note "the second ${REPLAY_BLOCKS} blocks after the first (the replay pair: ${REPLAY_COUNTED_BLOCKS} counted blocks after ${REPLAY_WARM_BLOCKS} of warm-up), taken from the minute loop below with its stop checks; if capture A ends first it is taken then, with fewer blocks, and snapshots.txt and step6.log say how many and why"
+  note "another ${SNAP_LATER_BLOCKS} blocks after the first and one ${SNAP_END_MIN} min before the end; all are kept, with the wall time of each in snapshots.txt, since a snapshot may slow native"
   unconfirmed "fileSnapshot is answered when the file is complete; check: snapshots.txt. A file without height or end is kept as .bad and recorded"
   note "expected files: see the capture table in docs/bench/SESSION1.md; periodic_abci_states files are hard-linked into ${SESSION_DIR}/abci as they appear (the node may prune them)"
   check "until ${CAPTURE_A_MIN} min after capture-A.start: every minute the stop conditions and a new block under ${LINE_LAG_S} s old, STOP after ${STALL_STOP_MIN} min without one; every 5 minutes new state files are linked" capture_wait
@@ -875,27 +880,43 @@ take_snapshot() { # take_snapshot LABEL : l4/LABEL-<height in the file>.json; se
     put snapshots.txt "$1 FAILED (curl exit $rc, or no height or end in the file) wall_ms $ms"
   fi
 }
-snapshot_pair() { # the window of the replay: l4/PAIR holds the two heights written in the files
-  local h0 h t0
-  if [ -s "$SESSION_DIR/l4/PAIR" ]; then return 0; fi
-  take_snapshot start
-  h0="$SNAP_H"
-  if [ -z "$h0" ]; then return 0; fi
-  t0="$(uptime_s)"
-  while (($(uptime_s) - t0 < PAIR_WAIT_S)); do
-    h="$(last_height)"
-    if ((${h:-0} >= h0 + REPLAY_BLOCKS)); then break; fi
-    sleep 5
-  done
-  take_snapshot second
-  if [ -n "$SNAP_H" ]; then echo "$h0 $SNAP_H" > "$SESSION_DIR/l4/PAIR"; fi
+first_height() { # the height IN the first snapshot's file: l4/START, written once; an earlier run's is kept
+  if [ -s "$SESSION_DIR/l4/START" ]; then cat "$SESSION_DIR/l4/START"; fi
 }
-snapshot_due() { # snapshot_due NOW END : the third and the fourth, once each
-  local h0="" h
-  if [ -s "$SESSION_DIR/l4/PAIR" ]; then h0="$(cut -d' ' -f1 "$SESSION_DIR/l4/PAIR")"; fi
+snapshot_first() { # the first snapshot of the replay window; l4/PAIR (two heights) is written when the second is taken
+  if [ -n "$(first_height)" ]; then return 0; fi
+  take_snapshot start
+  if [ -n "$SNAP_H" ]; then echo "$SNAP_H" > "$SESSION_DIR/l4/START"; fi
+}
+SNAP_SECOND=0
+take_second() { # take_second WHY : the second snapshot; writes l4/PAIR and how many blocks it holds and why
+  local h0 n
+  h0="$(first_height)"
+  SNAP_SECOND=$((SNAP_SECOND + 1))
+  take_snapshot second
+  if [ -z "$SNAP_H" ]; then return 0; fi
+  n=$((SNAP_H - h0))
+  echo "$h0 $SNAP_H" > "$SESSION_DIR/l4/PAIR"
+  echo "$1" > "$SESSION_DIR/l4/PAIR.why"
+  if ((n < REPLAY_BLOCKS)); then
+    put snapshots.txt "pair: $n blocks, fewer than the $REPLAY_BLOCKS wanted: $1"
+  else
+    put snapshots.txt "pair: $n blocks, $1"
+  fi
+}
+snapshot_due() { # snapshot_due NOW END [final] : the other snapshots, once each; the second of the pair when its height is reached, or at the end
+  local h0 h
+  h0="$(first_height)"
   h="$(last_height)"
   if ((SNAP_LATER == 0)) && [ -n "$h0" ] && ((${h:-0} >= h0 + SNAP_LATER_BLOCKS)); then SNAP_LATER=1; take_snapshot later; fi
-  if ((SNAP_END == 0 && $2 - $1 <= SNAP_END_MIN * 60)); then SNAP_END=1; take_snapshot end; fi
+  if [ -n "$h0" ] && [ ! -s "$SESSION_DIR/l4/PAIR" ] && ((SNAP_SECOND < 2)); then
+    if ((${h:-0} >= h0 + REPLAY_BLOCKS)); then
+      take_second "reached the wanted height"
+    elif [ "${3:-}" = final ]; then
+      take_second "capture A ended first"
+    fi
+  fi
+  if [ "${3:-}" != final ] && ((SNAP_END == 0 && $2 - $1 <= SNAP_END_MIN * 60)); then SNAP_END=1; take_snapshot end; fi
 }
 
 capture_wait() {
@@ -928,6 +949,7 @@ capture_wait() {
     snapshot_due "$now" "$end"
     i=$((i + 1))
   done
+  snapshot_due "$now" "$end" final
   link_new_states
 }
 
@@ -1013,7 +1035,7 @@ test_a_rest() {
 step6() {
   step_begin 6 "Native stopped: grids, one short replay, convert, book-check, census" "$B6"
   check "stop native" stop_native_or_halt
-  note "the window is H0 < h <= H1, the heights IN the first two snapshot files, about ${REPLAY_BLOCKS} blocks and never over ${REPLAY_MAX_BLOCKS}: memory is the limit (see REPLAY_BLOCKS)"
+  note "the window is H0 < h <= H1, the heights IN the first two snapshot files, ${REPLAY_BLOCKS} blocks wanted (${REPLAY_COUNTED_BLOCKS} counted after ${REPLAY_WARM_BLOCKS} of warm-up), never over ${REPLAY_MAX_BLOCKS}: the paced replay's time is the limit (see T_REPLAY)"
   note "every tool has a timeout (with the stop of native all fit ${B6} min) and a memory cap of ${TOOL_MEM_MB} MB, or what is available less ${MIN_AVAIL_MB} MB; a failure goes to step6.log and stops nothing"
   check "cut blocks, diffs, statuses and block times to the window; a gap, a duplicate or a missing last height is refused" build_input
   check "run the tools" run_step6_tools
@@ -1043,6 +1065,11 @@ build_input() {
   if [ ! -s "$SESSION_DIR/l4/PAIR" ]; then put step6.log "no snapshot pair: no window to cut or replay (snapshots.txt)"; return 0; fi
   read -r h0 h1 < "$SESSION_DIR/l4/PAIR"
   if ((h1 - h0 > REPLAY_MAX_BLOCKS)); then put step6.log "window refused: $((h1 - h0)) blocks, over $REPLAY_MAX_BLOCKS"; return 0; fi
+  if ((h1 - h0 < REPLAY_BLOCKS)); then
+    put step6.log "window: $((h1 - h0)) blocks, fewer than the $REPLAY_BLOCKS wanted ($REPLAY_COUNTED_BLOCKS counted after $REPLAY_WARM_BLOCKS of warm-up): $(cat "$SESSION_DIR/l4/PAIR.why" 2> /dev/null || echo 'reason not recorded')"
+  else
+    put step6.log "window: $((h1 - h0)) blocks ($REPLAY_BLOCKS wanted)"
+  fi
   for d in blocks:replica_cmds diffs:node_raw_book_diffs statuses:node_order_statuses times:node_fast_block_times; do
     files_since "$HL_HOME/data/${d#*:}" "$SESSION_DIR/synced.marker" > "$in/${d%%:*}.list"
   done

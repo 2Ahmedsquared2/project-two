@@ -503,6 +503,7 @@ fn replay(a: &Args) -> ExitCode {
                     first.end_state = Some(c.passed());
                     first.compared = (c.books, c.orders);
                     first.unmodelled = first.unmodelled.larger(c.unmodelled);
+                    first.not_in_native.clone_from(&c.not_in_native);
                     end_failed = !c.passed();
                     end_text = c.to_text();
                 }
