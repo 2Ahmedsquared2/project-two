@@ -351,7 +351,11 @@ impl Replay {
         let mut r = Replay::starting_at(snapshot);
         for b in blocks {
             let acts = b.user_actions();
-            let out = engine.execute_block(b.block.time_ns, &acts);
+            let out = engine.execute_block_bundled(
+                b.block.time_ns,
+                &acts,
+                &crate::engine::bundle_lens(&b.block),
+            );
             r.record(b, &out, engine);
         }
         Ok(r)

@@ -4,10 +4,12 @@
 //! Rules applied, and where each comes from (nothing here is from the
 //! hl-node binary):
 //!
-//! - actions run in the given order; legs of an action in array order. Our
-//!   200-block public sample (heights 1232390001..=1232390200) shows native
-//!   oids strictly increasing in file order (0 violations), so the driver
-//!   passes actions in file order.
+//! - `execute_block` runs actions in the order given, legs of an action in
+//!   array order. Native does not run a block in file order: inside each
+//!   signed-action bundle it runs actions that send no GTC/IOC leg first, then
+//!   cancels, then the rest (`execute_block_bundled`; `ACTION_ORDERING` 1 and
+//!   2.2). A replay of a real block must use `execute_block_bundled`; file
+//!   order is right only for a block whose bundles already sit in that order.
 //! - every order leg that reaches the book logic takes the next oid, also
 //!   when it is then rejected as an ALO that would cross or an IOC that found
 //!   nothing (sample: oid gap of exactly 1 per such reject). A leg rejected by

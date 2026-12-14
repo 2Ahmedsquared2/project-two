@@ -3,16 +3,23 @@
 //! Translates decoded block actions into `hl-exec`'s typed legs, and its
 //! outcome back into native's response JSON and raw book diff schema.
 //!
-//! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping: "na"`),
-//! `cancel`, `cancelByCloid`, `noop`. Everything else, and any action with
-//! a leg the engine rejected or could not model, is [`ActionResult::Unsupported`]:
-//! no rejection string is guessed, so such a block never counts as reproduced.
+//! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
+//! or `{"p": N}`, no builder), `modify`, `batchModify`, `cancel`,
+//! `cancelByCloid`, `noop`. Everything else, and any action with a leg the
+//! engine rejected for a reason whose native text is not recorded, is
+//! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
+//! block never counts as reproduced. Texts and shapes come from recorded
+//! blocks 1256340001.. (counts are in the tests and the PR).
+//!
+//! Blocks run in native's in-block order: [`Engine::execute_block_bundled`]
+//! gets the bundle lengths and the engine runs three passes per bundle (ALO
+//! and modify, then cancel, then GTC/IOC). [`Engine::execute_block`] keeps the
+//! order given.
 //!
 //! Known gaps (each makes blocks Unsupported or divergent, never falsely
-//! reproduced): no in-block reordering by bundle (`execute_block_bundled`
-//! needs bundle lengths the contract does not pass), no seed book (callers
-//! resync from native diffs), no signer recovery (native's `user` is used),
-//! and translation allocates per block (timing here is not a speed claim).
+//! reproduced): no seed book (callers resync from native diffs), no signer
+//! recovery (native's `user` is used), and translation allocates per block
+//! (timing here is not a speed claim).
 //!
 //! Two more gaps after a resync, because `Engine::resync` gets only native's
 //! raw book diffs, which carry neither fact:
@@ -25,8 +32,8 @@
 //! Closing them needs the block's order statuses or responses in the contract.
 
 use hl_exec::{
-    Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, Oid, OrderRef, OrderReq,
-    OrderStatus, Px, Side, Sz, Tif, User,
+    Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, ModifyReq, Oid, OrderRef,
+    OrderReq, OrderStatus, Px, RejectReason, Side, Sz, Tif, User,
 };
 use hl_node_convert::node::{BookDiff, DiffKind, NodeSide};
 use std::fmt::Write as _;
@@ -58,11 +65,16 @@ pub struct HlExecEngine {
     /// at the start of that block, or, when a diff could not be converted
     /// (unknown coin, off the grid, no side), as `execute_block` left it.
     pub resync_errors: u64,
+    /// A resync added orders without their cloids: a refused `cancelByCloid`
+    /// may only mean "cloid unknown", so its text is not produced.
+    cloids_lossy: bool,
 }
 
 enum Plan {
     Order(User, Vec<OrderReq>),
     Cancel(User, Vec<CancelReq>, &'static str),
+    /// `modify` (`false`) or `batchModify` (`true`).
+    Modify(User, Vec<ModifyReq>, bool),
     Noop,
     Unsupported,
 }
@@ -76,6 +88,7 @@ impl HlExecEngine {
             inner: hl_exec::Engine::new(&assets, Capacity::default(), EngineConfig::default()),
             grids: grids.to_vec(),
             resync_errors: 0,
+            cloids_lossy: false,
         }
     }
 
@@ -109,20 +122,41 @@ impl HlExecEngine {
         match a.action_type {
             "noop" => Plan::Noop,
             "order" => {
-                if v.get("grouping").and_then(Value::as_str) != Some("na") {
+                // A builder fee is not modelled (only fees; not confirmed).
+                if v.get("builder").is_some() {
                     return Plan::Unsupported;
                 }
+                let Some(priority) = priority_of(v.get("grouping")) else {
+                    return Plan::Unsupported;
+                };
                 let Some(legs) = v.get("orders").and_then(Value::as_array) else {
                     return Plan::Unsupported;
                 };
                 let mut out = Vec::with_capacity(legs.len());
                 for o in legs {
-                    match self.leg(o) {
+                    match self.leg(o, priority) {
                         Some(l) => out.push(l),
                         None => return Plan::Unsupported,
                     }
                 }
                 Plan::Order(user, out)
+            }
+            "modify" => match self.modify_leg(v) {
+                Some(m) => Plan::Modify(user, vec![m], false),
+                None => Plan::Unsupported,
+            },
+            "batchModify" => {
+                let Some(ms) = v.get("modifies").and_then(Value::as_array) else {
+                    return Plan::Unsupported;
+                };
+                let mut out = Vec::with_capacity(ms.len());
+                for m in ms {
+                    match self.modify_leg(m) {
+                        Some(l) => out.push(l),
+                        None => return Plan::Unsupported,
+                    }
+                }
+                Plan::Modify(user, out, true)
             }
             "cancel" | "cancelByCloid" => {
                 let by_cloid = a.action_type == "cancelByCloid";
@@ -157,7 +191,21 @@ impl HlExecEngine {
         }
     }
 
-    fn leg(&self, o: &Value) -> Option<OrderReq> {
+    /// `{"oid": <number or cloid string>, "order": <leg>}`; a modify carries
+    /// no grouping, so no priority fee.
+    fn modify_leg(&self, m: &Value) -> Option<ModifyReq> {
+        let target = match m.get("oid")? {
+            Value::Number(n) => OrderRef::Oid(Oid(n.as_u64()?)),
+            Value::String(c) => OrderRef::Cloid(parse_cloid(c)?),
+            _ => return None,
+        };
+        Some(ModifyReq {
+            target,
+            order: self.leg(m.get("order")?, 0)?,
+        })
+    }
+
+    fn leg(&self, o: &Value, priority: u64) -> Option<OrderReq> {
         let asset = u32::try_from(o.get("a")?.as_u64()?).ok()?;
         let g = self.grid(asset)?;
         if o.get("r")?.as_bool()? {
@@ -190,43 +238,78 @@ impl HlExecEngine {
             reduce_only: false,
             tif,
             cloid,
-            priority: 0,
+            priority,
             pre_reject: None,
             oid_hint: None,
         })
     }
 
-    fn leg_json(&self, leg: Option<&OrderReq>, asset: Asset, s: OrderStatus) -> Option<Value> {
+    /// One leg's status in native's shape. Every shape and text here was
+    /// read from recorded blocks (counts in the tests and the PR); a status
+    /// with no recorded shape is `None` (the action is then Unsupported).
+    fn leg_json(
+        &self,
+        leg: Option<&OrderReq>,
+        asset: Asset,
+        s: OrderStatus,
+        ctx: Ctx,
+    ) -> Option<Value> {
         let g = self.grid(asset)?;
         let cloid = leg.and_then(|l| l.cloid);
-        let mut v = match s {
-            OrderStatus::Placed {
-                oid,
-                filled,
-                notional,
-                rested,
-            } => {
-                if filled.0 == 0 {
-                    (rested.0 > 0).then(|| json!({"resting": {"oid": oid.0}}))
-                } else if rested.0 > 0 {
-                    None // partial fill + rest: native's shape not yet confirmed.
-                } else {
-                    let avg = u64::try_from(notional / u128::from(filled.0)).ok()?;
-                    Some(json!({"filled": {
-                        "totalSz": fmt_fixed(filled.0, g.sz_decimals, true),
-                        "avgPx": fmt_fixed(avg, g.px_decimals, true),
-                        "oid": oid.0}}))
-                }
+        let with_cloid = |mut inner: Value| {
+            if let Some(c) = cloid {
+                inner["cloid"] = json!(format!("0x{:032x}", c.0));
             }
-            OrderStatus::Cancelled => Some(json!("success")),
-            OrderStatus::Rejected(_) | OrderStatus::Unsupported => None,
-        }?;
-        if let (Some(c), Some(inner)) =
-            (cloid, v.as_object_mut().and_then(|m| m.values_mut().next()))
-        {
-            inner["cloid"] = json!(format!("0x{:032x}", c.0));
+            inner
+        };
+        match (ctx, s) {
+            // A leg that filled anything answers `filled` with the filled
+            // part, also when the rest then rests (10 of 10 recorded GTCs).
+            (
+                Ctx::Order,
+                OrderStatus::Placed {
+                    oid,
+                    filled,
+                    notional,
+                    ..
+                },
+            ) if filled.0 > 0 => {
+                let avg = u64::try_from(notional / u128::from(filled.0)).ok()?;
+                Some(json!({"filled": with_cloid(json!({
+                    "totalSz": fmt_fixed(filled.0, g.sz_decimals, true),
+                    "avgPx": fmt_fixed(avg, g.px_decimals, true),
+                    "oid": oid.0}))}))
+            }
+            // A modify leg that fills was never recorded: no guess.
+            (
+                Ctx::Order | Ctx::BatchModify,
+                OrderStatus::Placed {
+                    oid,
+                    filled,
+                    rested,
+                    ..
+                },
+            ) if filled.0 == 0 && rested.0 > 0 => {
+                Some(json!({"resting": with_cloid(json!({"oid": oid.0}))}))
+            }
+            (Ctx::Cancel, OrderStatus::Cancelled) => Some(json!("success")),
+            (Ctx::Order, OrderStatus::Rejected(RejectReason::AloWouldCross { bid, ask })) => {
+                let t = bbo_text(g, bid, ask)?;
+                Some(
+                    json!({"error": format!("Post only order would have immediately matched, bbo was {t}. asset={asset}")}),
+                )
+            }
+            (Ctx::Order, OrderStatus::Rejected(RejectReason::IocNoMatch)) => Some(json!({"error":
+                format!("Order could not immediately match against any resting orders. asset={asset}")})),
+            (Ctx::Cancel, OrderStatus::Rejected(RejectReason::UnknownOrder)) => {
+                Some(json!({"error":
+                format!("Order was never placed, already canceled, or filled. asset={asset}")}))
+            }
+            (Ctx::BatchModify, OrderStatus::Rejected(r)) => {
+                modify_refusal(g, r).map(|e| json!({"error": e}))
+            }
+            _ => None,
         }
-        Some(v)
     }
 
     fn diff_json(&self, d: &hl_exec::BookDiff) -> Option<BookDiff> {
@@ -261,6 +344,36 @@ impl HlExecEngine {
 
 impl Engine for HlExecEngine {
     fn execute_block(&mut self, block_time_ns: u64, actions: &[UserAction<'_>]) -> BlockOutcome {
+        self.run_block(block_time_ns, actions, None)
+    }
+
+    fn execute_block_bundled(
+        &mut self,
+        block_time_ns: u64,
+        actions: &[UserAction<'_>],
+        bundle_lens: &[u32],
+    ) -> BlockOutcome {
+        self.run_block(block_time_ns, actions, Some(bundle_lens))
+    }
+
+    fn resync(&mut self, _height: u64, native_diffs: &[BookDiff]) {
+        self.resync_diffs(native_diffs);
+    }
+
+    fn resync_errors(&self) -> u64 {
+        self.resync_errors
+    }
+}
+
+impl HlExecEngine {
+    /// `bundle_lens`: `None` runs the actions in the order given; `Some`
+    /// runs native's three passes inside each bundle.
+    fn run_block(
+        &mut self,
+        block_time_ns: u64,
+        actions: &[UserAction<'_>],
+        bundle_lens: Option<&[u32]>,
+    ) -> BlockOutcome {
         let plans: Vec<Plan> = actions.iter().map(|a| self.plan(a)).collect();
         let typed: Vec<hl_exec::UserAction<'_>> = plans
             .iter()
@@ -273,15 +386,21 @@ impl Engine for HlExecEngine {
                     user: *u,
                     cancels: c,
                 },
+                Plan::Modify(u, m, _) => hl_exec::UserAction::Modify {
+                    user: *u,
+                    modifies: m,
+                },
                 Plan::Noop => hl_exec::UserAction::Noop,
                 Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
             })
             .collect();
         let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
-        let out = self
-            .inner
-            .execute_block_with_expiry(block_time_ns / 1_000_000, &typed, &expiry)
-            .clone();
+        let ms = block_time_ns / 1_000_000;
+        let out = match bundle_lens {
+            None => self.inner.execute_block_with_expiry(ms, &typed, &expiry),
+            Some(l) => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
+        }
+        .clone();
         let mut results = Vec::with_capacity(actions.len());
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
@@ -289,6 +408,7 @@ impl Engine for HlExecEngine {
             let legs_n = match p {
                 Plan::Order(_, l) => l.len(),
                 Plan::Cancel(_, l, _) => l.len(),
+                Plan::Modify(_, l, _) => l.len(),
                 _ => st.len(),
             };
             let res = match p {
@@ -300,15 +420,39 @@ impl Engine for HlExecEngine {
                 Plan::Order(_, legs) => legs
                     .iter()
                     .zip(st)
-                    .map(|(l, s)| self.leg_json(Some(l), l.asset, *s))
+                    .map(|(l, s)| self.leg_json(Some(l), l.asset, *s, Ctx::Order))
                     .collect::<Option<Vec<_>>>()
                     .map(|s| json!({"status": "ok", "response": {"type": "order", "data": {"statuses": s}}})),
                 Plan::Cancel(_, legs, ty) => legs
                     .iter()
                     .zip(st)
-                    .map(|(l, s)| self.leg_json(None, l.asset, *s))
+                    .map(|(l, s)| {
+                        let lost = self.cloids_lossy && matches!(l.target, OrderRef::Cloid(_));
+                        if lost && matches!(s, OrderStatus::Rejected(_)) {
+                            return None;
+                        }
+                        self.leg_json(None, l.asset, *s, Ctx::Cancel)
+                    })
                     .collect::<Option<Vec<_>>>()
                     .map(|s| json!({"status": "ok", "response": {"type": ty, "data": {"statuses": s}}})),
+                // One leg; a success is `default` whatever it placed (2,068 of
+                // 2,087 recorded), a refusal is an action-level error.
+                Plan::Modify(_, legs, false) => match (legs.first(), st.first()) {
+                    (Some(_), Some(OrderStatus::Placed { .. })) if legs.len() == 1 => {
+                        Some(json!({"status": "ok", "response": {"type": "default"}}))
+                    }
+                    (Some(l), Some(OrderStatus::Rejected(r))) if legs.len() == 1 => self
+                        .grid(l.order.asset)
+                        .and_then(|g| modify_refusal(g, *r))
+                        .map(|e| json!({"status": "err", "response": e})),
+                    _ => None,
+                },
+                Plan::Modify(_, legs, true) => legs
+                    .iter()
+                    .zip(st)
+                    .map(|(l, s)| self.leg_json(Some(&l.order), l.order.asset, *s, Ctx::BatchModify))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|s| json!({"status": "ok", "response": {"type": "order", "data": {"statuses": s}}})),
             };
             results.push(res.map_or(ActionResult::Unsupported, ActionResult::Response));
         }
@@ -319,7 +463,7 @@ impl Engine for HlExecEngine {
         }
     }
 
-    fn resync(&mut self, _height: u64, native_diffs: &[BookDiff]) {
+    fn resync_diffs(&mut self, native_diffs: &[BookDiff]) {
         let mut conv = Vec::with_capacity(native_diffs.len());
         for d in native_diffs {
             let Some(g) = self.grid_by_coin(&d.coin) else {
@@ -362,13 +506,54 @@ impl Engine for HlExecEngine {
                 cloid: None,
             });
         }
+        if conv.iter().any(|d| matches!(d.kind, XDiff::New { .. })) {
+            self.cloids_lossy = true;
+        }
         if self.inner.resync(&conv).is_err() {
             self.resync_errors += 1;
         }
     }
+}
 
-    fn resync_errors(&self) -> u64 {
-        self.resync_errors
+/// Which action a leg belongs to: the same engine status prints differently.
+#[derive(Clone, Copy)]
+enum Ctx {
+    Order,
+    Cancel,
+    BatchModify,
+}
+
+/// `grouping`: `"na"` is no priority fee, `{"p": N}` is fee rate `N` (38,009
+/// of 74,586 recorded order actions); anything else (`normalTpsl`,
+/// `positionTpsl`, extra keys) is not modelled.
+fn priority_of(g: Option<&Value>) -> Option<u64> {
+    match g? {
+        Value::String(s) if s == "na" => Some(0),
+        Value::Object(m) if m.len() == 1 => m.get("p")?.as_u64(),
+        _ => None,
+    }
+}
+
+/// `"99@101"` (best bid at best ask), both sides needed; prices plain, no
+/// `.0` (native prints `47786@47787`, `61.252@61.253`).
+fn bbo_text(g: &AssetGrid, bid: Option<Px>, ask: Option<Px>) -> Option<String> {
+    Some(format!(
+        "{}@{}",
+        fmt_fixed(bid?.0, g.px_decimals, false),
+        fmt_fixed(ask?.0, g.px_decimals, false)
+    ))
+}
+
+/// Why native refused a modify, when the engine's reason determines the text
+/// (recorded: 10 + 12,798 missing target; 9 + 33 post-only that would cross).
+fn modify_refusal(g: &AssetGrid, r: RejectReason) -> Option<String> {
+    match r {
+        RejectReason::ModifyUnknownOrder => Some("Cannot modify canceled or filled order".into()),
+        RejectReason::AloWouldCross { bid, ask } => Some(format!(
+            "Error placing new order during modify: Post only order would have immediately matched, bbo was {}.",
+            bbo_text(g, bid, ask)?
+        )),
+        _ => None,
     }
 }
 
