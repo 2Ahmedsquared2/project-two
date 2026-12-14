@@ -6,6 +6,9 @@
 //! book-check <dataset.jsonl> --replay [--no-stp] [--no-compare]
 //! ```
 //!
+//! `--expect-books N` fails unless exactly N recorded books (L4 plus L2) were
+//! compared: a snapshot missing from the dataset cannot be seen otherwise.
+//!
 //! `--replay` replays the raw signed actions (`txs`) through the reference
 //! book instead of the per-order `ops`, and prints the replay counts.
 //! `--no-stp` turns self-trade prevention off; `--no-compare` replays the
@@ -26,7 +29,7 @@ use hl_book_ref::Book;
 use hl_dataset::Reader;
 
 const USAGE: &str =
-    "usage: book-check <dataset.jsonl> [--candidate ref|hl-exec] | <dataset.jsonl> --replay [--no-stp] [--no-compare]";
+    "usage: book-check <dataset.jsonl> [--candidate ref|hl-exec] | <dataset.jsonl> --replay [--no-stp] [--no-compare]; both take [--expect-books N]";
 
 struct Args {
     dataset: PathBuf,
@@ -34,12 +37,14 @@ struct Args {
     replay: bool,
     stp: bool,
     compare: bool,
+    expect_books: Option<u64>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut dataset = None;
     let mut candidate = "ref".to_owned();
     let (mut replay, mut stp, mut compare) = (false, true, true);
+    let mut expect_books = None;
     let mut it = std::env::args_os().skip(1);
     while let Some(arg) = it.next() {
         match arg.to_str() {
@@ -48,6 +53,11 @@ fn parse_args() -> Result<Args, String> {
                     .next()
                     .and_then(|s| s.to_str().map(str::to_owned))
                     .ok_or_else(|| "--candidate needs a value".to_owned())?;
+            }
+            Some("--expect-books") => {
+                let n = it.next().and_then(|s| s.to_str()?.parse::<u64>().ok());
+                expect_books =
+                    Some(n.ok_or_else(|| "--expect-books needs a whole number".to_owned())?);
             }
             Some("--replay") => replay = true,
             Some("--no-stp") => stp = false,
@@ -65,6 +75,11 @@ fn parse_args() -> Result<Args, String> {
     if !replay && (!stp || !compare) {
         return Err(format!("--no-stp and --no-compare need --replay\n{USAGE}"));
     }
+    if expect_books.is_some() && !compare {
+        return Err(format!(
+            "--expect-books cannot be used with --no-compare\n{USAGE}"
+        ));
+    }
     if candidate != "ref" && candidate != "hl-exec" {
         return Err(format!(
             "unknown candidate {candidate:?}; known: ref, hl-exec\n{USAGE}"
@@ -81,6 +96,7 @@ fn parse_args() -> Result<Args, String> {
         replay,
         stp,
         compare,
+        expect_books,
     })
 }
 
@@ -109,7 +125,7 @@ fn main() -> ExitCode {
     }
     match run(&args) {
         Ok(report) => {
-            if let Some(code) = nothing_compared(&report) {
+            if let Some(code) = too_few_compared(&report, args.expect_books) {
                 return code;
             }
             println!("{report}");
@@ -126,10 +142,14 @@ fn main() -> ExitCode {
     }
 }
 
-/// A check that compared no recorded book proves nothing: exit 1 and say so.
-fn nothing_compared(report: &book_check::Report) -> Option<ExitCode> {
-    if report.l4_books_compared + report.l2_books_compared > 0 {
-        return None;
+/// A check that compared no recorded book, or another number than the caller
+/// stated, proves nothing: exit 1 and say so.
+fn too_few_compared(report: &book_check::Report, expected: Option<u64>) -> Option<ExitCode> {
+    let compared = report.l4_books_compared + report.l2_books_compared;
+    if compared > 0 {
+        let expected = expected.filter(|n| *n != compared)?;
+        eprintln!("FAIL: compared {compared} books, expected {expected}");
+        return Some(ExitCode::from(1));
     }
     eprintln!(
         "FAIL: compared 0 books ({} blocks read): the dataset has no recorded book records, so nothing was checked",
@@ -156,7 +176,7 @@ fn run_replay(args: &Args) -> ExitCode {
     match check_replay(reader, config, args.compare) {
         Ok(report) => {
             if args.compare {
-                if let Some(code) = nothing_compared(&report.compared) {
+                if let Some(code) = too_few_compared(&report.compared, args.expect_books) {
                     return code;
                 }
             }
