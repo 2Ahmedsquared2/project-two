@@ -291,4 +291,61 @@ echo 600 > "$p/block"; rm "$p/lag"; echo 500 > "$p/l1"
 out="$(fn "$p" "$accept")"; expect "acceptance: a node that stalled after the sync" 3 $? "STOP CONDITION.*tip" "$out"
 rm "$p/l1"
 
+# ---- item 4: the early sync stop. The speed comes from the block time of blocks
+# applied since native started, never from exchangeStatus (it may be server time). ----
+verdict() { fn "$p" "if sync_verdict $1; then echo GO-ON; else echo STOP; fi"; } # GAINED_S WALL_S LAG_S ELAPSED_S
+out="$(verdict "600 600 100 900")"; expect "speed exactly 1 stops" 0 $? "^STOP" "$out"
+expect "the speed is printed" 0 0 "speed 1.00" "$out"
+out="$(verdict "0 600 100 900")"; expect "speed 0 stops" 0 $? "^STOP" "$out"
+out="$(verdict "-900 600 100 900")"; expect "block time going back stops" 0 $? "^STOP" "$out"
+out="$(verdict "606 600 60 900")"; expect "just over 1 goes on when the lag is small" 0 $? "^GO-ON" "$out"
+out="$(verdict "606 600 100 900")"; expect "just over 1 stops when the lag is not" 0 $? "^STOP" "$out"
+out="$(verdict "1200 600 6600 600")"; expect "a projection of exactly 120 min goes on" 0 $? "^GO-ON" "$out"
+expect "the minutes left are printed" 0 0 "110 min left" "$out"
+out="$(verdict "1200 600 6601 600")"; expect "one second over 120 min stops" 0 $? "^STOP" "$out"
+out="$(verdict "1200 600 6660 600")"; expect "121 min stops" 0 $? "^STOP" "$out"
+
+q="$work/sync"
+node_home sync
+blocks="$q/hl/data/node_fast_block_times/hourly/20261201"
+touch -t 202611300000 "$blocks/5"
+sim='utc_to_ms() { echo $(((1800000000 + $1) * 1000)); }
+on_sleep() { # from FIRST s after the start: blocks at SPEED hundredths, LAG s behind at first; from SLOW_AT s on at SPEED2
+  local k=$(($(uptime_s) - 600 - FIRST)) k2=0 l
+  if ((k < 0)); then return 0; fi
+  if ((SLOW_AT > 0 && k > SLOW_AT)); then k2=$((k - SLOW_AT)); k=$SLOW_AT; fi
+  l=$((LAG - (SPEED - 100) * k / 100 - (SPEED2 - 100) * k2 / 100))
+  if ((l < 1)); then l=1; fi
+  echo "{\"height\":$(uptime_s),\"block_time\":\"$(($(uptime_s) - l))\",\"apply_duration\":0.01}" > "$HOME/hl/data/node_fast_block_times/hourly/20261201/6"
+}
+FIRST=60 LAG=3000 SPEED=200 SLOW_AT=0 SPEED2=100; '
+sync() { # sync SETTINGS : one wait for the tip; $q/lag stays what the local server says
+  rm -rf "$q/session1"; rm -f "$blocks/6"; mkdir "$q/session1"
+  touch -t 202612010000 "$q/session1/sync.marker"
+  fn "$q" "$polls$sim$1"' wait_sync; echo "SYNCED at $(($(uptime_s) / 60 - 10)) min"'
+}
+echo 0 > "$q/lag" # the server says 0 s behind all the time: its own clock
+out="$(sync "")"; rc=$?
+expect "a sync at speed 2 reaches the tip" 0 "$rc" "SYNCED at 5[0-3]" "$out"
+expect "speed and projection are in the records" 0 0 "speed 2.00" "$(cat "$q/session1/sync-time.txt")"
+[ "$(grep -c 'speed 2.00' <<<"$out")" -ge 4 ] && ok "it is measured again every 10 min" || bad "it is measured again every 10 min"
+[ -e "$q/session1/synced.marker" ] && ok "reaching the tip leaves synced.marker" || bad "reaching the tip leaves synced.marker"
+out="$(sync "SPEED=100;")"; rc=$?
+expect "a node that keeps its distance is stopped" 3 "$rc" "STOP CONDITION.*speed 1.00" "$out"
+expect "10 min after the first block, not at 120 min" 3 "$rc" "sync, 1[01] min" "$out"
+refute "and not later" "sync, 1[2-9] min" "$out"
+[ -e "$q/session1/synced.marker" ] && bad "no synced.marker before the tip" || ok "no synced.marker before the tip"
+out="$(sync "LAG=90000;")"; expect "a projection over 120 min is stopped" 3 $? "STOP CONDITION.*min left" "$out"
+out="$(sync "SLOW_AT=1200;")"; rc=$?
+expect "a node that slows down later is stopped at a recheck" 3 "$rc" "STOP CONDITION.*speed 1.00" "$out"
+refute "within one more window" "sync, [4-9][0-9] min" "$out"
+out="$(sync "FIRST=99999;")"; rc=$?
+expect "no applied block in 15 min stops; the old file does not count" 3 "$rc" "STOP CONDITION.*no block.*15 min" "$out"
+expect "at 14:30 it still goes on" 3 "$rc" "sync, 14 min" "$out"
+refute "at 15:00 it does not" "sync, 16 min" "$out"
+out="$(sync "FIRST=870; LAG=600;")"; expect "a first block at 14:30 is in time" 0 $? SYNCED "$out"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+[ "$(grep -n 'sync.marker' <<<"$out" | head -n1 | cut -d: -f1)" -lt "$(grep -n 'run-non-validator' <<<"$out" | head -n1 | cut -d: -f1)" ] 2> /dev/null &&
+  ok "sync.marker is set before native starts" || bad "sync.marker is set before native starts"
+
 exit "$fail"

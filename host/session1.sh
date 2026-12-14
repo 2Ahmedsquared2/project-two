@@ -21,6 +21,8 @@ set -euo pipefail
 # ---- limits (the plan's section 4; changing one is a commit with a reason) ----
 SYNC_WARN_MIN=90        # budget for step 2
 SYNC_STOP_MIN=120       # stop condition: not at the tip after this long
+SYNC_FIRST_BLOCK_MIN=15 # stop condition: no block applied this long after native started
+SYNC_WINDOW_MIN=10      # the sync speed is measured over this long, again and again
 TOTAL_STOP_MIN=360      # stop condition: whole session, counted from boot (the machine is billed from there)
 AUTO_STOP_MIN=400       # the machine powers itself off this long after boot: the 360 above, 20 to pack, 20 spare
 BOOT_STOP_MIN=240       # what the machine sets for itself at every boot
@@ -34,7 +36,7 @@ MAJFLT_PER_MIN=1000     # native major faults per 60 s that count as "rising", w
 MAJFLT_STREAK_STOP=3    # this many such stretches of 60 s or more in a row stop the session
 TIP_LAG_S=10            # at the tip: wall clock now minus the node's L1 time under this, 3 polls in a row
 TIP_EARLY_S=-2          # and not under this: clocks differ a little, more than that is a wrong clock
-LINE_LAG_S=60           # acceptance: the newest written block may be this old (native buffers its files)
+LINE_LAG_S=60           # the newest written block may be this old at the tip (native buffers its files)
 CAPTURE_A_MIN=120
 TEST_B_WINDOW_MIN=10
 TEST_A_RECORD_MIN=30
@@ -288,9 +290,10 @@ last_height() {
   if [ -n "$f" ]; then tail -n1 "$f" | sed -n 's/.*"height":\([0-9]*\).*/\1/p'; fi
 }
 utc_to_ms() { date -u -d "$1" +%s%3N 2> /dev/null || true; } # empty when it does not parse
-block_ms() { # block_time in ms of the newest written line, or "none"
+block_ms() { # block_ms [MARKER] : block_time in ms of the newest written line, or "none"; with MARKER only from a file changed after it
   local f t=""
   f="$(newest_file "$HL_HOME/data/node_fast_block_times")"
+  if [ -n "$f" ] && [ -n "${1:-}" ]; then f="$(find "$f" -newer "$1" 2> /dev/null || true)"; fi
   if [ -n "$f" ]; then t="$(last_block_line "$f" | sed -n 's/.*"block_time":"\([^"]*\)".*/\1/p')"; fi
   if [ -n "$t" ]; then t="$(utc_to_ms "$t")"; fi
   echo "${t:-none}"
@@ -323,13 +326,61 @@ sum_apply() { # sum_apply H0 H1 : "n seconds" for heights H0 < h <= H1 over this
       END { printf "%d %.6f\n", n, s }'
 }
 
+# ---- the early sync stop: a sync that cannot make it must not cost two hours ----
+sync_verdict() { # sync_verdict GAINED_S WALL_S LAG_S ELAPSED_S : print speed and projection; 1 = stop
+  local gained="$1" left
+  if ((gained < 0)); then gained=0; fi
+  printf 'speed %d.%02d (%s s of blocks in %s s), %s s behind' $((gained / $2)) $((gained * 100 / $2 % 100)) "$gained" "$2" "$3"
+  if ((gained <= $2)); then printf ': not catching up\n'; return 1; fi
+  left=$((($3 * $2 + gained - $2 - 1) / (gained - $2))) # the lag shrinks by speed - 1 each second
+  printf ', %d min left, %d min in all\n' $(((left + 59) / 60)) $((($4 + left + 59) / 60))
+  (($4 + left <= SYNC_STOP_MIN * 60))
+}
+SYNC_T="" SYNC_B="" SYNC_LAST="" # window start (s since boot), block time there (ms), newest block time seen (ms)
+sync_watch() { # sync_watch BLOCK_MS|none WAITED_S : at every poll of the sync
+  local b="$1" now wall behind line rc=0
+  now="$(uptime_s)"
+  if [ "$b" = none ]; then
+    if [ -z "$SYNC_LAST" ]; then
+      if (($2 >= SYNC_FIRST_BLOCK_MIN * 60)); then halt "no block was applied in the first ${SYNC_FIRST_BLOCK_MIN} min"; fi
+      return 0
+    fi
+    b="$SYNC_LAST" # a reading that fails counts as no progress, so a dead node shows
+  fi
+  SYNC_LAST="$b"
+  if [ -z "$SYNC_T" ]; then
+    SYNC_T="$now" SYNC_B="$b"
+    put sync-time.txt "first applied block seen after $(($2 / 60)) min, $(behind_s "$b") s behind"
+    return 0
+  fi
+  wall=$((now - SYNC_T))
+  if ((wall < SYNC_WINDOW_MIN * 60)); then return 0; fi
+  behind="$(behind_s "$b")"
+  if ((behind > LINE_LAG_S)); then # nearer than that the speed is 1 because there is nothing left to catch up
+    line="$(sync_verdict $(((b - SYNC_B) / 1000)) "$wall" "$behind" "$2")" || rc=1
+    put sync-time.txt "after $(($2 / 60)) min: $line"
+    if ((rc == 1)); then halt "the sync does not reach the tip within ${SYNC_STOP_MIN} min: $line"; fi
+  fi
+  SYNC_T="$now" SYNC_B="$b"
+}
+
 wait_for_tip() { # wait_for_tip MINUTES LABEL : returns 0 at the tip, 1 on the limit
-  local t0 waited=0 good=0 lag warned=0
+  local t0 waited=0 good=0 lag warned=0 mark="" block=none behind=0
+  # While native catches up, exchangeStatus alone is not believed: if its time
+  # is the server's own clock it says "at the tip" from the first answer on.
+  case "$2" in sync) mark=sync.marker ;; catch-up) mark=test-restart.marker ;; esac
   t0="$(uptime_s)"
   while ((waited < $1 * 60)); do
     lag="$(tip_lag_s)"
-    say "    $2, $((waited / 60)) min: lag ${lag} s"
-    if at_tip "$lag"; then good=$((good + 1)); else good=0; fi
+    if [ -n "$mark" ]; then
+      block="$(block_ms "$SESSION_DIR/$mark")"
+      behind="$(behind_s "$block")"
+      say "    $2, $((waited / 60)) min: lag ${lag} s, newest written block ${behind} s old"
+    else
+      say "    $2, $((waited / 60)) min: lag ${lag} s"
+    fi
+    if [ "$2" = sync ]; then sync_watch "$block" "$waited"; fi
+    if at_tip "$lag" && [ "$behind" != none ] && ((behind <= LINE_LAG_S)); then good=$((good + 1)); else good=0; fi
     if [ "$lag" != none ] && ((lag < TIP_EARLY_S)); then
       say "    WARNING: the node's L1 time is ahead of this clock by $((-lag)) s: the clock is wrong, this never counts as the tip"
     fi
@@ -568,6 +619,7 @@ native_times_after_build() {
 
 step2() {
   step_begin 2 "Start native (flag set A), record binary hash and version, wait for the tip" "$B2"
+  cmd touch "$SESSION_DIR/sync.marker"
   cmd_bg visor-A "$VISOR" run-non-validator "${FLAGS_A[@]}"
   put flags-A.txt "${FLAGS_A[*]}"
   if ((DRY == 0)); then
@@ -582,6 +634,7 @@ step2() {
   check "record sha256 and version of the running binary" record_hash start
   unconfirmed "hl-node --version prints a version; check: read binary-version.txt. If empty, record the output of 'hl-node --help' by hand"
   check "wait for the tip: lag under ${TIP_LAG_S} s on 3 polls in a row; warn at ${SYNC_WARN_MIN} min, STOP at ${SYNC_STOP_MIN} min" wait_sync
+  note "early stop: no block applied in ${SYNC_FIRST_BLOCK_MIN} min; or, every ${SYNC_WINDOW_MIN} min from the first one, a speed of 1 or less or a projection over ${SYNC_STOP_MIN} min"
   put steps.log "step 2 end"
 }
 
@@ -592,6 +645,7 @@ wait_sync() {
     t1="$(date +%s)"
     mins=$(((t1 - t0) / 60))
     put sync-time.txt "reached the tip after ${mins} min"
+    if [ ! -e "$SESSION_DIR/synced.marker" ]; then cmd touch "$SESSION_DIR/synced.marker"; fi
   else
     halt "sync did not reach the tip within ${SYNC_STOP_MIN} min"
   fi
