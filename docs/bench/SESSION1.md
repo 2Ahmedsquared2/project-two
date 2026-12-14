@@ -1,0 +1,364 @@
+# Host session 1: runbook
+
+One paid session of about 6 hours on a rented Linux machine. It records the
+native `hl-node` while it follows the chain. Script: `host/session1.sh`.
+Method: [METHOD.md](METHOD.md), section B1.
+
+It needs Ahmed's yes. The script runs no AWS command: it prints what the `aws`
+agent must do as `MANUAL (aws agent)`. Words in `<...>` are placeholders; the
+real values never go into this repo. `<NODE_USER>` is the Linux user whose home,
+`<NODE_HOME>`, holds `hl-visor`. `<REPO_DIR>` is this repo on the machine.
+
+## What the session answers, and what it does not
+
+It answers:
+
+- Is native's own data recorded at the tip, with its time for each block?
+- Do our tools read the formats native writes today?
+- How far does our replay get on one window of about 500 recorded blocks?
+
+It does not answer:
+
+- **Whether we are faster than native.** The session gives no speed figure
+  against native. Our counting stops at the first block we do not reproduce, and
+  at most 106 of 2,000 recorded blocks can match today
+  ([REPORT.md](REPORT.md), [METHOD.md](METHOD.md)).
+- Whether the books of builder-deployed dexes are right. `book-check` covers the
+  main perps and the spot pairs only.
+
+## Before the yes
+
+What the script expects from the aws side, and how the script checks it.
+
+| Expected | Checked by the script |
+|---|---|
+| The price per hour is read again and told to Ahmed | not checked by the script |
+| Termination protection is on | not checked by the script |
+| An upload role is on the machine. It may write and read `session1-*` keys of `<BUCKET>` and no others | not checked by the script. Without it the data stays on the disk |
+| The `aws` command is installed on the machine, for the upload | not checked by the script |
+| The session is driven with `aws ssm send-command`. The `session-manager-plugin` is not installed on the Mac | not checked by the script |
+| The security group `<SG>` lets in 4001 and 4002, and 3001 is closed. Read the rule, write it down, change nothing. Report it if it differs | not checked by the script; step 1 prints the reminder |
+| The Mac has 10 GB free | not checked by the script; step 1 prints the reminder |
+| The code is at the exact commit from the end of this page. The repo is public, so no credential is needed | step 1 writes `git rev-parse HEAD` to `steps.log`. It does not compare it with this page |
+| The script runs as `<NODE_USER>`, not as root | preflight looks for `hl-visor`, `visor.json`, `override_gossip_config.json` and `hl/` in the home of the user it runs as |
+| `<NODE_USER>` may use `sudo` without a password | `--detach` and the power-off timer need it; without it nothing starts |
+| `cargo`, `systemd-run` and python3 3.9 or later are there | preflight |
+| 250 GB of disk are free | preflight |
+| The clock is synchronized and at most 0.5 s off | preflight |
+
+Set termination protection before the start:
+
+```
+aws ec2 modify-instance-attribute --instance-id <INSTANCE> --disable-api-termination --region <REGION>
+```
+
+## Start
+
+The clock that counts is the machine's uptime: it is billed from boot. The
+machine sets itself to power off 240 minutes after each boot. The script's first
+action moves that to 400 minutes after boot. It refuses to start if it cannot.
+
+1. Start the machine:
+
+   ```
+   aws ec2 start-instances --instance-ids <INSTANCE> --region <REGION>
+   ```
+
+2. Run every command below on the machine in this form. `send-command` runs as
+   root, so each command names the user. Output over 24,000 characters is cut.
+
+   ```
+   aws ssm send-command --instance-ids <INSTANCE> --region <REGION> --document-name AWS-RunShellScript --parameters '{"commands":["<COMMAND>"],"executionTimeout":["3600"]}'
+   aws ssm get-command-invocation --command-id <COMMAND_ID> --instance-id <INSTANCE> --region <REGION>
+   ```
+
+3. Fetch the code at the exact commit. The last line must print `<COMMIT>`:
+
+   ```
+   sudo -u <NODE_USER> -H git clone <PUBLIC_REPO_URL> <REPO_DIR>
+   sudo -u <NODE_USER> -H git -C <REPO_DIR> fetch origin <COMMIT>
+   sudo -u <NODE_USER> -H git -C <REPO_DIR> checkout --detach <COMMIT>
+   sudo -u <NODE_USER> -H git -C <REPO_DIR> rev-parse HEAD
+   ```
+
+4. Run the preflight alone. It does not start the node. It may take 10 minutes,
+   because it tries native's `compute-l4-snapshots` on an old state. It ends with `PREFLIGHT PASSED`,
+   or exits 2 and names what is wrong:
+
+   ```
+   sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh --preflight
+   ```
+
+5. **Start the session:**
+
+   ```
+   sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --detach
+   ```
+
+   It returns at once. The script goes on as the systemd unit `session1`. Native
+   runs in its own unit, `visor-A`, and from step 5 on `visor-B`. A lost
+   connection stops neither.
+
+### Watch it
+
+```
+systemctl is-active session1
+systemctl is-active visor-A visor-B
+tail -n 50 <NODE_HOME>/session1/run.log
+```
+
+Look within the first minutes: a refusal or a failed preflight shows only in
+`run.log`. When `session1` is not active any more, look in `run.log` for these, in
+this order:
+
+- `PREFLIGHT FAILED` or `refused`: nothing was started.
+- `PACK FAILED`: see "Stop conditions", exit 4.
+- `STOP CONDITION`: it stopped early, with the reason. Step 7 ran after it, so
+  `SESSION OVER` follows. The last line then says `ended with exit 3` and
+  advises `--only 7`; that is not needed when `SESSION OVER` is there.
+- `SESSION OVER` alone: the run went to the end.
+- None of these, but `ended with exit`: the script died (below).
+
+### Run one step again
+
+```
+sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --detach --only <N>
+```
+
+`--only` runs that step and no later one. To go on, run the next steps the same
+way, one after the other. Wait until `session1` is not active before each.
+
+- **Step 2:** stop native first, with `systemctl stop visor-A` (`visor-B` once step 5
+  began), and wait until `pgrep -x hl-node` prints nothing. If `visor-A`
+  still runs, the script takes the failed start as a stop condition, stops native
+  and packs. The 120 minutes start again, and native goes on from what is on the
+  disk.
+- **Steps 3 and 4:** native must be running. Step 4 keeps its first start time,
+  records what is left of the 120 minutes (at least 5) and notes in
+  `capture-A.txt` that a gap may exist.
+- **Step 5:** stops native and starts it again on flag set B.
+- **Step 6:** stops native. It needs the first two snapshots from step 4.
+- **Step 7:** stops native and packs.
+
+## The steps
+
+| Step | What it does | Budget |
+|---|---|---|
+| 1 | preflight, disk and memory, commit, host record, `tune.sh --hugepages 0` | 20 min |
+| 2 | start native on flag set A, record its hash and version, build our tools next to the sync, wait for the tip | 90 min |
+| 3 | check: at the tip, files grow, a timing line reads; keep the `meta` answers and the memory figures | 10 min |
+| 4 | capture A: 120 minutes at the tip, with four book snapshots | 120 min |
+| 5 | restart native on flag set B, then three tests of `apply_duration` | 45 min |
+| 6 | stop native, run our tools on one window of about 500 blocks | 30 min |
+| 7 | host record, final hash, pack, checksums, print the upload commands | 20 min |
+
+The budgets add up to 335 minutes. A budget is a plan. What ends the session is
+in "Stop conditions".
+
+**The tip** means: on 3 polls in a row the wall clock minus the node's
+`exchangeStatus` time is at least -2 and under 10 seconds. While native catches
+up, the newest block it wrote must also be at most 60 seconds old.
+
+**By hand, once, in step 3:** compare the height in `accept.txt` with the latest
+height of the public API. They must be within a few blocks.
+
+**Flag sets.** Both follow `hl-visor run-non-validator`.
+
+- A, every file we want: `--write-order-statuses --write-raw-book-diffs
+  --write-fills --write-misc-events --batch-by-block --replica-cmds-style
+  actions-and-responses --serve-info --disable-output-file-buffering`
+- B, only what our input needs: `--write-raw-book-diffs --write-fills
+  --batch-by-block --replica-cmds-style actions-and-responses --serve-info
+  --disable-output-file-buffering`
+
+Output buffering is off in both. That adds disk writes, so native's times are
+from a node run that way. Say so wherever they are quoted.
+
+**Step 4, files.** They are under `<NODE_HOME>/hl/data/`:
+
+| Data | Path |
+|---|---|
+| blocks with responses | `replica_cmds/{start_time}/{date}/{height}` |
+| book diffs | `node_raw_book_diffs/hourly/{date}/{hour}` |
+| order statuses (set A only) | `node_order_statuses/hourly/{date}/{hour}` |
+| fills | `node_fills/hourly/{date}/{hour}` |
+| misc events (set A only) | `misc_events/hourly/{date}/{hour}` |
+| time per block | `node_fast_block_times/hourly/{date}/{hour}` |
+| states | `periodic_abci_states/{date}/{height}.rmp`; linked into `session1/abci` as they appear |
+
+The four snapshots go to `session1/l4`: at the start, 500 blocks later, 10,000
+blocks after the first, and 5 minutes before the end. `snapshots.txt` has how
+long each took, because a snapshot may slow native.
+
+**Step 5, tests.** (a) 30 minutes on flag set B, to compare `apply_duration` with
+capture A. (b) In 10 of those minutes, the sum of `apply_duration`, native's CPU
+seconds and the wall seconds, in `test-b.txt`. (c) How long native took to catch
+up after the restart, in `test-c-catchup.txt`. If it is not at the tip within 15
+minutes, that is recorded and the step goes on.
+
+**Step 6, tools.** The window runs from the first snapshot to the second. A window
+over 1,000 blocks, or one with a missing block, is refused. The tools are
+`p2-node grids`, `p2-node replay`, `hl-node-convert`, `book-check`,
+`hl-block census` and native's `compute-l4-snapshots` on the first state. Each
+has a time limit and a memory cap of at most 24,000 MB. `step6.log` has every
+exit code. A tool that fails stops nothing. `book-check` runs only when the
+convert ended well and its counts are clean; else `step6.log` says
+`book-check: not run`. The convert leaves out diffs of coins that are not in
+`meta.json`, such as those of builder-deployed dexes. When its counts are clean,
+`step6.log` has how many.
+
+## Stop conditions
+
+A stop writes `STOPPED.txt`, stops native, packs and exits 3. What is kept:
+
+- **Before the tip was reached once:** `records.tgz` only. All raw files stay on
+  the disk.
+- **After it:** the raw archive and `records.tgz`. All raw files stay on the disk
+  too.
+
+| Stop | When it is checked |
+|---|---|
+| over 360 minutes since boot | while the script waits |
+| under 100 GB of disk free | while the script waits |
+| under 4,096 MB of memory available | while the script waits |
+| native's major faults rise by over 1,000 per 60 s, 3 times in a row | while the script waits |
+| the hash of `hl-node` is not the start hash | while the script waits, after step 4, after the restart in step 5 |
+| the power-off timer cannot be set, 5 times in a row | while the script waits |
+| the unit of native does not start, or no `hl-node` process comes up | steps 2 and 5 |
+| no block applied 15 minutes after native started | step 2 |
+| native gains 1 second of blocks per second or less, or will need over 120 minutes in all | step 2, every 10 minutes |
+| not at the tip after 120 minutes | step 2 |
+| not at the tip within 5 minutes, no readable timing line, the newest one over 60 s old, or no file grows in 60 s | step 3 |
+| no new block for 5 minutes | step 4 |
+| native does not stop within 300 s | steps 5 and 6 |
+
+"While the script waits" is every 30 seconds in a wait for the tip and every
+minute in steps 4 and 5. Steps 1 and 3 check once or twice as well. It is not checked while a snapshot is taken or while the
+tools of step 6 run. There the time limits and the power-off timer hold.
+
+If native writes new states or blocks but no block times, the 15-minute stop and
+the speed stop do not work. Then only the 120 minutes decide.
+
+In step 7 native also gets 300 s to stop. If it does not, the pack goes on and
+`pack.txt` says so.
+
+Two other ends:
+
+- **Exit 2, refused.** Preflight failed, the timer could not be set, or `--only`
+  found no earlier run. This run started nothing and packed nothing. If
+  preflight fails before native ever ran, the script sets the timer back to 240
+  minutes after boot.
+- **Exit 4, `PACK FAILED`.** The bad archive is removed and the raw files stay.
+  Fix the cause and run step 7 again.
+
+**After every end the machine is still on and billed**, until the `aws` agent
+stops it or the timer does, 400 minutes after boot. A reboot starts the 240, 360
+and 400 minutes again, so the `aws` agent keeps its own deadline: 400 minutes
+after the first start.
+
+## If the sync cannot finish
+
+The node's data on the disk is about 13 days old, and how fast native catches up
+was never measured. This is the likeliest way to end early.
+
+- Cost by then: about $2.90. That is 20 minutes for step 1, 120 for the sync and
+  20 to pack, at $1.09 an hour. The minutes between boot and the start command
+  come on top. An early stop costs less.
+- Native's progress stays on the disk. A later try goes on from there.
+- Moving the old node data aside, to start from a fresh state, is **Ahmed's
+  decision**. So is deleting it.
+
+## If the script itself dies
+
+Native goes on until the power-off timer, and nobody checks the stop conditions.
+The raw files stay. Either run the step it was in again and go on from there, or
+stop native and pack:
+
+```
+sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --detach --only 7
+```
+
+## What comes back
+
+Step 7 writes to `<NODE_HOME>/session1/out`:
+
+- `session1-<utc>.tar.zst` (`.tar.gz` without zstd), the raw capture: the data
+  files changed since the tip was first reached, the linked states and the
+  snapshots. It leaves out the catch-up and what can be made again (`input/`,
+  `replay-out/`).
+- `records.tgz`: the files at the top of `session1/`, `host-before` and
+  `host-after`. A file over 50 MB is named in `pack.txt` and goes to the raw
+  archive instead; before the tip it stays on the disk.
+- `SHA256SUMS`.
+
+Each archive is read back on the machine before it counts. Then:
+
+1. Upload each file and read it back, **on the machine**. `run.log` prints these
+   lines with the real names. The second command must print the hash that
+   `SHA256SUMS` has for that file. For `SHA256SUMS` itself, compare with
+   `sha256sum` of the local file:
+
+   ```
+   aws s3 cp <NODE_HOME>/session1/out/<FILE> s3://<BUCKET>/session1-<utc>/<FILE> --region <REGION>
+   aws s3 cp s3://<BUCKET>/session1-<utc>/<FILE> - --region <REGION> | sha256sum
+   ```
+
+   With no role, or when it is refused, the data stays on the disk. Do not delete
+   the disk. The timer does not wait for an upload: if it cuts one off, the files
+   are still on the disk.
+2. Copy `records.tgz`, and nothing else, from the bucket to the Mac. Step 7
+   prints its size. Over 500 MB it prints `do NOT copy records.tgz to the Mac`,
+   and the file stays on the disk. The raw capture stays in the bucket.
+3. Stop the machine and confirm it. Never terminate it:
+
+   ```
+   aws ec2 stop-instances --instance-ids <INSTANCE> --region <REGION>
+   aws ec2 describe-instances --instance-ids <INSTANCE> --region <REGION> --query 'Reservations[].Instances[].State.Name'
+   ```
+
+4. Leave the security group and termination protection as they are.
+5. Write the hours run and the bill estimate in the spend record.
+
+## Cost
+
+About $8. $1.09 an hour is a figure from 2026-11-19, **not confirmed today**. Six
+hours are $6.54; the 400 minutes to the power-off are $7.27. Address and storage
+add under $1. The machine's 1,000 GB disk is paid with or without this session.
+The limit is $15. The `aws` agent watches it: the script knows no price.
+
+## Not confirmed
+
+None of this was seen on a real machine. The script was tested on macOS only, with
+stand-ins for native, systemd and the tools. Files named here are in
+`<NODE_HOME>/session1` unless a path is given.
+
+| Not confirmed | Check on the machine |
+|---|---|
+| The child process is called `hl-node` | `ps -e` in the first minute of step 2 |
+| `hl-node --version` prints a version | `binary-version.txt`; if it is empty, save `hl-node --help` by hand |
+| Native takes all flags of set A together | the preflight line on `--help`, then `visor-A.log` |
+| Native writes `node_fast_block_times` with these flags, also while it catches up | `ls <NODE_HOME>/hl/data` in the first 10 minutes, and `sync-time.txt`. If it is missing in step 3, the session stops |
+| How fast native catches up | `sync-time.txt`, from about 10 minutes after the first block |
+| `exchangeStatus` gives the chain's time, not the server's clock | `accept.txt`: the newest written block is under 60 s old too |
+| Which public request gives the latest height | the `blockDetails` request in `docs/LATENCY_PROBE.md`, or `hl-latency` |
+| The local server answers `meta` for each dex | `meta-source.txt` names each answer as local, public or NO |
+| `fileSnapshot` answers only when the file is complete, how long it takes, and what it writes | `snapshots.txt`; a bad file is kept as `l4/<label>.bad` |
+| Native keeps old states long enough to link them | `capture-A-files.txt` against `abci/` |
+| Native writes a diffs line for every block, also an empty one | `tool-cut.log`: a missing height refuses the window |
+| `replica_cmds` and the diffs give a block the same time | `tool-cut.log`: if not, it says that heights are missing in blocks |
+| `systemd-run --scope` with a memory cap works through `sudo -n`, and `timeout` is the GNU one | `step6.log`: exit codes and the `tool-*.log` files |
+| The tools fit their memory and time. About 7 GB for the window is an estimate | `step6.log`: 124 is the time limit, 137 is killed |
+| The real converter prints its counts as our test stand-in does | `tool-convert.log`; if not, `step6.log` says `book-check: not run` |
+| `compute-l4-snapshots` reads a new state | `step6.log`, the `compute-l4` line |
+| The build works on the machine and ends before step 6 | `step6.log`, the `release build` line, and `build.log` |
+| The raw capture fits the disk, and its upload fits the time left | `pack.txt` for the size; `uptime` against 400 minutes |
+| Today's price per hour | the `aws` agent, before the yes |
+
+## The commit
+
+The commit must hold the final `p2-node` and `book-check`, with the flags step 6
+uses. Check it before the yes: `bash host/session1_test.sh` on that commit exits 0
+and prints no line that starts with `skip flags`. With such a line, step 6 may fail
+on the machine; the capture does not need these tools.
+
+Commit to run: `<HEAD>`
