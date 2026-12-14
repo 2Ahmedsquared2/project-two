@@ -53,6 +53,8 @@ fn replay_with(name: &str, order: &[usize], diffs: &str) -> std::process::Output
     let o = Command::new(env!("CARGO_BIN_EXE_p2-node"))
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             f.to_str().unwrap(),
             "--diffs",

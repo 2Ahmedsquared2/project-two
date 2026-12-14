@@ -16,7 +16,7 @@ use p2_node::timing::{prewarm, run_passes, Timed, TimingConfig};
 
 const USAGE: &str = "usage:
   p2-node replay --blocks <replica_cmds file> --diffs <node_raw_book_diffs batch file> --snapshot-height <H>
-                 [--engine null|echo|hl-exec --grids FILE [--seed-snapshot FILE [--seed-next-oid N]] [--end-snapshot FILE]]
+                 --engine null|echo|hl-exec [--grids FILE [--seed-snapshot FILE [--seed-next-oid N]] [--end-snapshot FILE]]
                  [--passes N>=5] [--prewarm-passes N] [--window-blocks N]
                  [--core C] [--require-mlock] [--out DIR]
   p2-node gen --blocks N --actions K --seed S --out-blocks F --out-diffs F
@@ -25,6 +25,10 @@ const USAGE: &str = "usage:
                  [--snapshot-height H] [--prewarm-snapshot-height H]
                  (one trial per process; prints one CSV line per block: config,event,ns,...;
                  each file's first block is height H+1, H is 0 when not given)
+  p2-node grids --meta F --spot-meta F --perp-dexs F [--dex-meta NAME=F,NAME=F] [--check-snapshot F] --out FILE
+                 (builds the --grids file from saved info answers: info type meta, spotMeta,
+                 perpDexs and, for each dex it lists, meta with dex=NAME; a missing
+                 answer is an error; --check-snapshot fails when a book in an l4 snapshot has no grid)
   p2-node native-times <node_fast_block_times file>
                  (native's own apply_duration per block: median/p90/p99/max/mean, ns)
 --seed-snapshot starts hl-exec from a native l4Snapshots file at --snapshot-height (the oid counter is
@@ -159,6 +163,19 @@ fn main() -> ExitCode {
             0,
         ),
         "native-times" => (native_times, &[], &[], 1),
+        "grids" => (
+            grids,
+            &[
+                "--meta",
+                "--spot-meta",
+                "--perp-dexs",
+                "--dex-meta",
+                "--check-snapshot",
+                "--out",
+            ],
+            &[],
+            0,
+        ),
         _ => return usage(&format!("unknown command {command}")),
     };
     match Args::parse(rest, valued, switches, files) {
@@ -243,7 +260,11 @@ fn replay(a: &Args) -> ExitCode {
     let Ok(prewarm) = u32::try_from(prewarm) else {
         return usage("--prewarm-passes too large");
     };
-    let engine = a.get("--engine").unwrap_or("null");
+    // No default: a run that picks the engine for you reports on an engine
+    // you did not choose (the old default executed nothing).
+    let Some(engine) = a.get("--engine") else {
+        return usage("replay needs --engine null|echo|hl-exec");
+    };
     if !matches!(engine, "null" | "echo" | "hl-exec") {
         return usage("--engine must be null, echo or hl-exec");
     }
@@ -739,6 +760,60 @@ fn run_trial(a: &Args) -> Result<String, (u8, String)> {
         let _ = writeln!(out, "{config},{i},{t},{pin_state},{backing},{usage},{sink}");
     }
     Ok(out)
+}
+
+/// `grids`: the `--grids` file from saved info answers (see `p2_node::grids`).
+fn grids(a: &Args) -> ExitCode {
+    let mut paths = Vec::new();
+    for f in ["--meta", "--spot-meta", "--perp-dexs", "--out"] {
+        match a.get(f) {
+            Some(p) => paths.push(p),
+            None => return usage(&format!("grids needs {f}")),
+        }
+    }
+    let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
+    let run = || -> Result<(), String> {
+        let mut dex_metas = Vec::new();
+        for item in a.get("--dex-meta").into_iter().flat_map(|v| v.split(',')) {
+            let (name, file) = item
+                .split_once('=')
+                .filter(|(n, f)| !n.is_empty() && !f.is_empty())
+                .ok_or_else(|| format!("--dex-meta {item}: want NAME=FILE"))?;
+            if dex_metas.iter().any(|(n, _)| n == name) {
+                return Err(format!("--dex-meta {name} given twice"));
+            }
+            dex_metas.push((name.to_owned(), read(file)?));
+        }
+        let mut g = p2_node::grids::build(
+            &read(paths[0])?,
+            &read(paths[1])?,
+            &read(paths[2])?,
+            &dex_metas,
+        )?;
+        g.sort_by_key(|x| x.asset);
+        if let Some(path) = a.get("--check-snapshot") {
+            let snap = hl_node_convert::snapshot::L4Snapshot::from_json(&read(path)?)
+                .map_err(|e| format!("--check-snapshot {path}: {e}"))?;
+            let gone = p2_node::grids::missing(&g, snap.books.iter().map(|b| b.coin.as_str()));
+            if !gone.is_empty() {
+                return Err(format!(
+                    "--check-snapshot {path}: books with no grid: {}",
+                    gone.join(", ")
+                ));
+            }
+        }
+        let text = serde_json::to_string_pretty(&g).map_err(|e| e.to_string())?;
+        std::fs::write(paths[3], text).map_err(|e| format!("{}: {e}", paths[3]))?;
+        println!("{} grids written to {}", g.len(), paths[3]);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 /// Native's own per-block `apply_duration` (from `node_fast_block_times`).
