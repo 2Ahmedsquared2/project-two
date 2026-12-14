@@ -664,3 +664,76 @@ Text has no `asset=`.
 | G7.5 OI cap: unit of the cap, when "at cap" is true, reductions allowed (R33b, R34) | test 3 of 5.5; then open interest and caps from the state file |
 | G7.6 Where each limit sits in the order of checks | pair counts on (3, 4), (9, 10), (9, 13), (11, 13) |
 | G7.7 Maker volume counts in `cum_vlm` | `cumVlm` of a user before and after a known maker fill |
+
+## 6. Build order
+
+Models follow the lead's rule: thinking and review on Fable, building on Opus, simple jobs on Sonnet.
+`cfo/routing.md` was not read for this page. Every step is one PR, test first, through the gate and
+the latency review (steps that touch `engine.rs` or the book slot are hot path: before and after
+numbers on a quiet machine, not on the Mac). Session 1 is AWS and needs Ahmed's yes; no step here
+runs AWS.
+
+| Step | What | Needs | Files | Who | Done when |
+|---|---|---|---|---|---|
+| B0 | Today's counts of 5.5 (four functions and their tests) | nothing | `scripts/margin_scan.py`, its test | python, Sonnet | the four counts are in `M&L` with commands; the abstraction fallback is kept or dropped |
+| B1 | Ids and tables: `UserId`, `AccountRules`, `UserAcct`, `Position`, `SpotCell`, `AssetState`, slabs, journal and undo. No rule yet | nothing | new `crates/hl-exec/src/account.rs`; `types.rs` (`Capacity`); `engine.rs` only to own the struct and call undo | rust, Opus | unit tests of alloc, free, undo; zero allocation after warm-up shown by the existing allocation test |
+| B2 | The hook: `admit_state` called from `place_admitted` and `modify`, the maker hook at a fill, `reduce_only` and `UserId` in the book slot; all checks answer "pass" | B1 | `engine.rs`, book code | rust, Opus | every existing test passes unchanged; replay output identical on the test window |
+| B3 | Abstraction fallback and the price band with a reference price fed from outside | B0, B2 | new `limits.rs`, adapter texts | rust, Opus | unit tests of 5.5; `block_count.py count` before and after |
+| B4 | State-file reader: the day the snapshot arrives (section 7). Python first, to a flat file of cells | the snapshot | new `scripts/state_dump.py` | python, Opus; Fable reads the layout | the three reads of section 7 answered in a note; cells per table counted |
+| B5 | Task 3: positions from fills, reduce-only check, seed from B4 or from `startPosition` | B2; B4 or `node_fills` | new `position.rs`, adapter (`leg` no longer drops `r: true`), `from_snapshot` | rust, Opus | pass line of 2.5 |
+| B6 | `margin_fit.py`: candidates M1 to M4 scored | B4, `node_fills`, the mark key (G4.3) | new script | python, Opus; Fable reviews the fit for honesty (fit half, report half) | one candidate with zero wrong answers on the report half, or a written "none fits" with the residue |
+| B7 | Task 4 in Rust: the winner of B6, `updateLeverage`, `updateIsolatedMargin`, fees | B5, B6 | new `margin.rs`, adapter (two action types) | rust, Opus | pass line of 3.5 |
+| B8 | Task 5: spot cells, holds, the check | B2, B4 | new `spot.rs`, adapter texts | rust, Opus | hold-sum test of 4.5, then its pass line |
+| B9 | Task 7, rest: open-order limit, OI cap | B2; B5 for the OI cap; B4 for `cum_vlm` | `limits.rs` | rust, Opus | pass line of 5.5 |
+
+Parallel, with no shared file: **B0, B1** now. After B2: **B3**, and after the snapshot **B4, then B5,
+B8** side by side (`position.rs` and `spot.rs`; each adds its own arm to the adapter's text table,
+so the second to merge rebases one small conflict). **B6** runs beside B5 and B8 (Python only). B7
+waits for B5 and B6. B9 shares `limits.rs` with B3, so it follows it.
+
+B1, B2 and B3 need no snapshot. They can merge before session 1 runs, so that on the day only B4 is
+between the data and the first rule.
+
+Risks:
+- The state file's layout is undocumented. If it cannot be read from the data alone in a day, tasks 4
+  and 5 have no start (3.4, 4.4). Fallback: public per-user answers for the users of one 500-block
+  window, taken near the snapshot height; inexact, good for a fit, not for a pass line.
+- Clean room: the state file is an output the node writes, like the blocks. Reading its keys is
+  reading data. If the lead rules that it is not allowed, the fallback above is the only source.
+- Mark prices: if no price action matches the saved `markPx`, margin and the band stay inexact.
+- Unmodelled events (transfers, funding, liquidation) spoil the accounts of the users they touch.
+  The design marks such users `Unknown` and reports how many legs that costs; it never guesses.
+- The book slot grows (B2). If the latency review shows a loss, `UserId` replaces the 20-byte address
+  in the slot and the address moves to the `users` table.
+
+## 7. The day the snapshot arrives: read these three things first
+
+1. **Does the state file hold accounts?** List its top-level keys and sizes
+   (`python3 -I` with a MessagePack reader, on a copy, in an empty folder). Find one known public
+   figure in it: the open interest of the biggest perp from the saved `metaAndAssetCtxs`. Then find
+   per-user perp balance, positions and spot balances. If they are not there, stop and write the
+   risk note: tasks 4 and 5 fall back to public answers.
+2. **Leverage, mode and the counters.** Per (user, asset) leverage and cross or isolated, also for
+   pairs with no position; per user the abstraction mode, the abstraction counter and the cumulative
+   volume; per asset mark, oracle, open interest and cap. Each one found or not found decides a row
+   of 3.4 and 5.4.
+3. **Does it agree with what we already have?** (a) Each user's resting-order count and spot hold
+   from the L4 snapshot at the same height against the file (tests R13 at once, 4.5). (b) For the
+   first fills after that height in `node_fills`, `startPosition` against the file's position. (c)
+   Whether the L4 file was taken with trigger orders. If (a) or (b) disagree, the two files are not
+   at the same height, and nothing else is worth fitting until that is explained.
+
+## 8. What session 1 must bring, in one list
+
+Must have (a missing one stops a task): the state file at or before the window start and the next
+one (tasks 4, 5; checks for 3 and 7); `node_fills` for the window (`startPosition`, `closedPnl`, fee:
+tasks 3, 4, 5); the L4 snapshot with users at the window start (all tasks); `meta` per dex with
+`marginTables`, `spotMeta` and `perpDexs` at the window start (tasks 4, 5, 7).
+
+Should have (a missing one leaves a guess open): `node_order_statuses` (G3.2, G4.7), `misc_events`
+(funding, transfers, liquidations), one L4 snapshot with `includeTriggerOrders: true` (G7.1),
+`metaAndAssetCtxs` per dex and `perpsAtOpenInterestCap` saved at the snapshot time (G4.3, G7.4, G7.5),
+and for about 20 users of the window `clearinghouseState`, `spotClearinghouseState`,
+`userAbstraction`, `userRateLimit` and `userFees` from the node's local info server right after the
+snapshot (to check the decoded file; whether the local server answers these is a GUESS).
+No address from any of these goes into the repo.
