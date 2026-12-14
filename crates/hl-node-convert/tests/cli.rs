@@ -345,7 +345,12 @@ fn convert_gaps(d: &PathBuf, diffs: &PathBuf, extra: &[&str]) -> Output {
 fn a_gap_is_an_error_unless_allow_gaps_is_given() {
     let (d, diffs) = gap_dataset("gap-default");
     let r = convert_gaps(&d, &diffs, &[]);
-    assert_eq!(r.status.code(), Some(2), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(
+        r.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
     assert!(!d.join("out").exists());
     fs::remove_dir_all(d).unwrap_or_else(|e| panic!("{e}"));
 }

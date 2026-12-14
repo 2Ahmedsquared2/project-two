@@ -17,7 +17,10 @@ fn golden(name: &str) -> String {
 
 /// Write `text` to a unique temp file and run `book-check` on it with `extra`.
 fn run(tag: &str, text: &str, extra: &[&str]) -> (i32, String, String) {
-    let path = std::env::temp_dir().join(format!("book-check-not-empty-{}-{tag}.jsonl", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "book-check-not-empty-{}-{tag}.jsonl",
+        std::process::id()
+    ));
     std::fs::write(&path, text).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_book-check"))
         .arg(&path)
@@ -55,7 +58,11 @@ fn blocks_without_any_book_record_exit_nonzero_and_say_why() {
 
 #[test]
 fn a_replay_with_compare_and_no_book_record_exits_nonzero() {
-    let (code, _, stderr) = run("nobooks-replay", &without_books(&golden("replay.jsonl")), &["--replay"]);
+    let (code, _, stderr) = run(
+        "nobooks-replay",
+        &without_books(&golden("replay.jsonl")),
+        &["--replay"],
+    );
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("compared 0 books"), "{stderr}");
 }
@@ -93,7 +100,11 @@ fn one_snapshot_removed_still_passes_but_counts_one_fewer() {
 fn a_wrong_size_in_one_op_makes_the_check_fail() {
     let text = golden("basic.jsonl");
     assert!(text.contains(r#""op":"resize","oid":1,"sz":150"#));
-    let bad = text.replacen(r#""op":"resize","oid":1,"sz":150"#, r#""op":"resize","oid":1,"sz":151"#, 1);
+    let bad = text.replacen(
+        r#""op":"resize","oid":1,"sz":150"#,
+        r#""op":"resize","oid":1,"sz":151"#,
+        1,
+    );
     let (code, _, stderr) = run("badsize", &bad, &[]);
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("divergence"), "{stderr}");
