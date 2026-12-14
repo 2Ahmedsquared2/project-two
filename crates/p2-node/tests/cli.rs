@@ -201,10 +201,7 @@ fn native_times_summary() {
     let many: String = (1..=200u64)
         .map(|i| {
             line.replace("1232430001", &format!("{}", 1000 + i))
-                .replace(
-                    "0.00262916",
-                    &format!("{:.3}", f64::from(u32::try_from(i).unwrap()) / 1e3),
-                )
+                .replace("0.00262916", &format!("0.{i:03}"))
                 + "\n"
         })
         .collect();

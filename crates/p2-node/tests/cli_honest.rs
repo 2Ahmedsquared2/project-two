@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -322,23 +323,25 @@ fn warm_trial_refuses_a_diff_it_cannot_apply() {
 
 /// Native times for generated heights `from..=to`, block time as `gen` has it.
 fn native_times(from: u64, to: u64) -> String {
-    (from..=to)
-        .map(|h| {
-            format!(
-                "{{\"hardfork_version\":57,\"height\":{h},\"evm_block_num\":1,\
-                 \"block_time\":\"2025-09-08T00:00:{:02}.{:03}000000\",\
-                 \"begin_block_wall_time\":\"x\",\"apply_duration\":0.001}}\n",
-                h * 70 / 1000,
-                h * 70 % 1000
-            )
-        })
-        .collect()
+    let mut s = String::new();
+    for h in from..=to {
+        let _ = writeln!(
+            s,
+            "{{\"hardfork_version\":57,\"height\":{h},\"evm_block_num\":1,\
+             \"block_time\":\"2025-09-08T00:00:{:02}.{:03}000000\",\
+             \"begin_block_wall_time\":\"x\",\"apply_duration\":0.001}}",
+            h * 70 / 1000,
+            h * 70 % 1000
+        );
+    }
+    s
 }
 
 #[test]
 fn twenty_paced_blocks_print_not_measured_in_every_bin() {
     let d = Dir::new("paced");
-    let (b, df, t, out) = (d.path("b20"), d.path("d20"), d.path("t"), d.path("out"));
+    let (blocks, diffs) = (d.path("b20"), d.path("d20"));
+    let (times, out) = (d.path("t"), d.path("out"));
     let o = run(&[
         "gen",
         "--blocks",
@@ -346,20 +349,21 @@ fn twenty_paced_blocks_print_not_measured_in_every_bin() {
         "--actions",
         "2",
         "--out-blocks",
-        &b,
+        &blocks,
         "--out-diffs",
-        &df,
+        &diffs,
     ]);
     assert_eq!(o.code, Some(0), "{}", o.stderr);
     d.write("t", &native_times(1, 20));
     let replay = |more: &[&str]| {
-        let mut v = vec!["replay", "--blocks", &b, "--diffs", &df, "--engine", "echo"];
+        let mut v = vec!["replay", "--blocks", &blocks, "--diffs", &diffs];
+        v.extend(["--engine", "echo"]);
         v.extend(["--snapshot-height", "0", "--passes", "5"]);
         v.extend(more);
         run(&v)
     };
     let paced = ["--paced", "spin", "--window-blocks", "2"];
-    let o = replay(&[&paced[..], &["--native-times", &t, "--out", &out]].concat());
+    let o = replay(&[&paced[..], &["--native-times", &times, "--out", &out]].concat());
     assert_eq!(o.code, Some(0), "{}", o.stderr);
     for bin in ["idle", "expected", "peak", "burst", "all", "pooled passes"] {
         let row = o.stdout.lines().find(|l| l.starts_with(bin));
@@ -388,13 +392,13 @@ fn twenty_paced_blocks_print_not_measured_in_every_bin() {
 
     // Native's file is checked before a block runs.
     d.write("t", &(native_times(1, 20) + &native_times(7, 7)));
-    let o = replay(&[&paced[..], &["--native-times", &t]].concat());
+    let o = replay(&[&paced[..], &["--native-times", &times]].concat());
     refused(&o, 1, "height 7 twice");
     d.write(
         "t",
         &native_times(2, 21).replace("\"height\":21,", "\"height\":1,"),
     );
-    let o = replay(&[&paced[..], &["--native-times", &t]].concat());
+    let o = replay(&[&paced[..], &["--native-times", &times]].concat());
     refused(&o, 1, "block time");
 }
 
