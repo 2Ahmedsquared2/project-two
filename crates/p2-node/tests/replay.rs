@@ -113,7 +113,9 @@ impl Engine for LensSpy {
         lens: &[u32],
     ) -> BlockOutcome {
         assert_eq!(
-            lens.iter().map(|&l| l as usize).sum::<usize>(),
+            lens.iter()
+                .map(|&l| usize::try_from(l).unwrap())
+                .sum::<usize>(),
             actions.len()
         );
         self.0.push(lens.to_vec());
