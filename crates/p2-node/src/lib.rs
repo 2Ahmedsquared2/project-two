@@ -9,6 +9,7 @@
 pub mod engine;
 pub mod engines;
 pub mod gen;
+pub mod grids;
 pub mod hl_exec_engine;
 pub mod native_times;
 pub mod replay;

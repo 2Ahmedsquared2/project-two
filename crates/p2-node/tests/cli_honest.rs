@@ -72,6 +72,9 @@ impl Dir {
         let (b, d) = (self.path(blocks), self.path("d"));
         let mut v = vec!["replay", "--blocks", &b, "--diffs", &d];
         v.extend(["--snapshot-height", "0", "--passes", "5"]);
+        if !more.contains(&"--engine") {
+            v.extend(["--engine", "null"]);
+        }
         v.extend(more);
         run(&v)
     }
@@ -262,4 +265,24 @@ fn empty_input_is_not_a_success() {
     v.extend(["--blocks", &f[0], "--diffs", &f[1]]);
     v.extend(["--prewarm-blocks", &f[2], "--prewarm-diffs", &f[3]]);
     refused(&run(&v), 2, "--n");
+}
+
+#[test]
+fn replay_does_not_pick_an_engine_for_you() {
+    let d = Dir::new("engine-required");
+    let (b, df) = (d.path("b"), d.path("d"));
+    let o = run(&[
+        "replay",
+        "--blocks",
+        &b,
+        "--diffs",
+        &df,
+        "--snapshot-height",
+        "0",
+        "--passes",
+        "5",
+    ]);
+    assert_eq!(o.code, Some(2), "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--engine"), "{}", o.stderr);
+    assert_eq!(o.stdout, "", "a run without an engine printed samples");
 }

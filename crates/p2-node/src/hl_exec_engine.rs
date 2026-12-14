@@ -45,7 +45,7 @@ use serde_json::{json, Value};
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 
 /// Static price and size grid of one asset (from the public `meta`).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetGrid {
     /// Hyperliquid asset index.
