@@ -521,10 +521,27 @@ fn priority_fee_grouping_is_modelled_and_other_groupings_are_not() {
         o["grouping"] = g;
         assert_eq!(run(&mut e, A, &o).0, ActionResult::Unsupported);
     }
-    // a builder fee is not modelled.
+}
+
+/// A builder fee changes what the user pays, not the book or the answer.
+#[test]
+fn a_builder_fee_order_runs_like_any_other() {
+    let mut e = engine();
     let mut o = order(true, "100000", "0.01", "Gtc");
     o["builder"] = json!({"b": B, "f": 10});
-    assert_eq!(run(&mut e, A, &o).0, ActionResult::Unsupported);
+    let (r, d) = run(&mut e, A, &o);
+    assert_eq!(r, statuses(&json!([{"resting":{"oid":0}}])));
+    assert_eq!((d.len(), d[0].user.as_str()), (1, A));
+    // Not the form of a builder fee: never recorded.
+    for b in [
+        json!({"b": "0xzz", "f": 10}),
+        json!({"b": B, "f": "10"}),
+        json!({"b": B}),
+        json!(1),
+    ] {
+        o["builder"] = b;
+        assert_eq!(run(&mut e, A, &o).0, ActionResult::Unsupported);
+    }
 }
 
 #[test]
