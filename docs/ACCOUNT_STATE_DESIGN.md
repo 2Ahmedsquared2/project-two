@@ -275,3 +275,157 @@ but it is there today.
 | G3.5 Position 0 gives the reduce-only text | count refused reduce-only legs of users whose `szi` is 0 in the state |
 | G3.6 The state file holds positions per user | open the file (section 7, first read) |
 | G3.7 A reduce-only leg takes no margin and no open-order slot different from others | pair counts (10, 13) and (9, 10) |
+
+## 3. Task 4: perp margin, `updateLeverage`, `updateIsolatedMargin`
+
+Blocks this removes, lead's count (not rerun): from 765 / 869 to 1,264 / 1,453. Blockers:
+`ref:margin`, `act:updateLeverage`, `act:updateIsolatedMargin`. Needs task 3.
+
+The formula for the margin an order needs is **not known** (R2, R9 GUESS). So this task has a step
+before any Rust: fit the candidates of 3.3 on the session window in Python, then build the winner.
+
+### 3.1 State
+
+Per user (`UserAcct`, dense):
+
+| Field | Type | Unit | Bound |
+|---|---|---|---|
+| `perp_usdc` | `i64` | micro-USDC; the cross balance (docs field `crossMarginSummary.totalRawUsd`, 6 decimals in the example, VERIFIED) | 0.1 |
+| `mode` | `u8` | `Standard`, `Unified`, `PortfolioMargin`, `DexAbstraction`, `Unknown` | n/a |
+| `positions_head` | `u32` | slab index | 0.3 |
+| `fee_taker_ppm`, `fee_maker_ppm` | `i32` each | parts per million of notional; a maker rate can be negative | a rate is far below 100 % = 10^6 |
+
+Per (user, perp asset), added to `Position`:
+
+| Field | Type | Unit | Bound |
+|---|---|---|---|
+| `leverage` | `u8` | 1 to the asset's maximum (an integer, VERIFIED `D/trading/margining`) | the docs' example maximum is 50; `u8` holds 255, asserted at load |
+| `is_cross` | `bool` | | |
+| `iso_usdc` | `i64` | micro-USDC of isolated margin (docs field `leverage.rawUsd`, VERIFIED field, meaning GUESS) | 0.1 |
+| `open_bid`, `open_ask` | `u64` each | lots of resting orders that are not reduce-only, per side | the book's level totals are `u64` |
+| `open_bid_ntl`, `open_ask_ntl` | `u128` each | ticks x lots of the same orders | a sum of at most 2^20 orders (`Capacity.orders`) of below `2^127`... see note |
+
+Note on `open_*_ntl`: one order is below `2^128` in theory, which leaves no room for a sum. DECISION:
+refuse at admission any order whose `px x sz` is at or above `2^100` (10^30 ticks x lots, 10^24
+USDC): then 2^20 of them sum below `2^120`. Such an order cannot pass the margin check anyway.
+
+A user's leverage for an asset exists **without a position** (it is set by `updateLeverage` before the
+first order). So a `Position` slot is also created by `updateLeverage`, and freed only when `szi == 0`,
+no resting order, and leverage and mode are the asset's defaults. The default is a GUESS (cross at the
+asset's maximum leverage, or 20); `activeAssetData` gives it per user and coin (VERIFIED request).
+
+Per perp asset (`AssetState`, dense):
+
+| Field | Type | Unit |
+|---|---|---|
+| `mark_px`, `oracle_px` | `u64` | ticks. A mark off the tick grid: GUESS whether it happens; if it does, these two get their own finer scale of 10^-8 and a `u128` product |
+| `max_leverage` | `u8` | |
+| `tiers` | fixed array of 8 `(lower_bound: u64 micro-USDC, max_lev: u8, maint_deduction: u64 micro-USDC)` | from `meta.marginTables` (VERIFIED R5); the deduction is computed at load so that margin is continuous (VERIFIED R4). More than 8 tiers: the loader fails loudly |
+| `only_isolated`, `strict_isolated` | `bool` | from `meta.universe` (`onlyIsolated`, `marginMode`, VERIFIED fields) |
+| `collateral` | `TokenIx` | `collateralToken` of the dex's `meta` (VERIFIED field). A builder dex may not use USDC |
+
+### 3.2 Events
+
+| Event | Update | Rounding |
+|---|---|---|
+| Fill | task 3's `pnl` goes to `perp_usdc` (cross) or `iso_usdc` (isolated). Fee: `fee = px*q * rate_ppm / 10^6`, taken from the same cell | fee rounding: GUESS (candidates: toward zero, half-up, up). Decided by `fee` in `node_fills` (field not re-read in the docs) |
+| Fill that opens on an isolated asset | `iso_usdc += initial margin of the added size`, `perp_usdc -=` the same | GUESS. `D/trading/margining` says only that isolated margin is the position's own |
+| Fill that reduces an isolated position | margin leaves `iso_usdc` in proportion to the closed part ("Margin is proportionally removed as the position is closed", VERIFIED for strict isolated; GUESS for plain isolated) | GUESS, toward zero |
+| Order rests / is cancelled / fills (not reduce-only) | `open_bid` or `open_ask` and its `_ntl` plus or minus | exact |
+| `updateLeverage {asset, isCross, leverage}` | set `leverage`, `is_cross`. Raising leverage with an open position is allowed (VERIFIED: "can be increased without closing the position"). Lowering it, and changing cross to isolated with a position or resting orders: GUESS (refused, or allowed when margin suffices). Also the answer to R11 (`Cannot automatically accept new margin tiers`): GUESS that a successful `updateLeverage` clears it | n/a. Error texts: `python3 -I scripts/block_count.py types $A` lists them ("errors differ", A 2,355 actions) |
+| `updateIsolatedMargin {asset, isBuy, ntli}` | `iso_usdc += ntli`, `perp_usdc -= ntli`. `ntli` is said to be micro-USDC as an integer (`D/for-developers/api/exchange-endpoint`, not re-read: GUESS). Removing needs `iso margin after >= max(initial_margin_required, 0.1 * position value)` (VERIFIED formula, `D/trading/margining`); refused on a strict-isolated asset (VERIFIED) | compare in integers, no division: `iso_after * 10 >= ntl` and `iso_after * leverage >= ntl` (rounding of the initial margin itself: GUESS) |
+| Funding, hourly | `pay = szi * oracle_px * rate` (VERIFIED, oracle not mark, `D/trading/funding`), from `perp_usdc` or `iso_usdc` | GUESS. Rate scale and rounding unknown. Files A and B hold no full hour (16:09:58 to 16:33:56), so no funding is in them (GUESS that it is paid on the hour). Decided by `misc_events` of session 1, which spans two hours |
+| Price update (`SetGlobalAction`, `validatorL1UpdateReferenceOracle`, `perpDeploy` `setOracle`) | `mark_px`, `oracle_px` | which key is the mark: GUESS (`ACTION_TYPES.md`: keys `pxs`, `oraclePxs`, `externalPerpPxs`). Without this the margin check cannot be exact after the first price update in the window |
+| Liquidation | VERIFIED: account value below maintenance margin, at the mark price; market orders to the book; over 100k USDC only 20 % and a 30 s cooldown; below 2/3 of maintenance the backstop takes it (`D/trading/liquidations`) | DECISION: not built in task 4. The replay tool counts blocks whose `node_fills` carry a liquidation and reports them apart. Reason: it is a block-boundary process of its own, with an unknown order against the block's actions |
+| Transfers (`usdSend`, `usdClassTransfer`, `sendAsset`, `withdraw3`, deposits, `vaultTransfer`, `subAccountTransfer`) | change `perp_usdc` | not in this task. Until built, a user who sends or receives one is marked `Unknown` and their later legs are Unsupported. Counts: `ACTION_TYPES.md` (each under 400 actions per file) |
+
+### 3.3 The check
+
+Step 13 of section 1, for a leg that is not reduce-only. Candidates for R2 and R9, all computable
+from 3.1, as `AccountRules.margin_model`:
+
+- **M1** (DECISION for the first fit; it is NautilusTrader's margin account): worst case per asset.
+  `need(asset) = max(|szi + open_bid + q_buy|, |szi - open_ask - q_sell|) * mark / leverage`.
+  `value = perp_usdc + sum over cross positions of (szi * mark - entry_ntl)`. Refuse when
+  `value < sum over cross assets of need`.
+- **M2**: as M1 but resting and new orders are valued at their limit price, not the mark.
+- **M3**: resting orders reserve nothing; only the position after this order counts (R8 says margin
+  is checked again at each match, which would make a reservation unnecessary).
+- **M4**: as M1 plus the taker fee of the order.
+
+Isolated: the same comparison with `perp_usdc` alone on the left (the new margin must be moved out of
+the cross balance) and only this asset on the right. Unrealised profit of cross positions counts as
+margin (VERIFIED: "automatically be available as initial margin for new positions").
+All comparisons are done multiplied out (`value * leverage >= ntl`), so no division and no rounding
+in the check itself; with several assets and different leverage the sum needs one division per
+asset, rounding GUESS (candidates: up, toward zero).
+
+Unified users (`mode == Unified`): the left side is the spot USDC cell of task 5 minus its hold
+(VERIFIED: "single balance for each asset"). Portfolio margin: DECISION, not modelled; the user's
+legs are Unsupported. How many users that is: first read of the snapshot.
+
+At the fill (step 17, R8): the maker is checked with the same model for the filled size. A maker that
+fails: GUESS that its order is cancelled (the docs' status list is said to hold `marginCanceled`, not
+re-read) and the taker goes on to the next order.
+
+### 3.4 What the snapshot must hold
+
+| Field | In the node's state file | In a public info answer | If nowhere |
+|---|---|---|---|
+| `perp_usdc` per user, per dex | GUESS yes | `clearinghouseState` `crossMarginSummary.totalRawUsd` (per user, per dex) | **nothing replaces it. Task 4 cannot start.** A ledger roll-forward needs a start |
+| `leverage`, `is_cross`, `iso_usdc` per (user, asset), also for assets with no position | GUESS yes | with a position: `clearinghouseState` `position.leverage{type,value,rawUsd}`. Without: `activeAssetData` (per user **and per coin**) | the asset default (GUESS), then learned from each `updateLeverage` in the window. Users with an order before their first `updateLeverage` and no position are wrong by an unknown amount |
+| `mode` per user | GUESS yes | `userAbstraction` (per user) | `Unknown`; learned at the user's `userSetAbstraction`. Until then the user's legs are Unsupported |
+| fee rates per user | GUESS yes | `userFees` (per user) | derive from the first fill of each user in `node_fills` (`fee / notional`), GUESS that the rate is constant in the window |
+| `mark_px`, `oracle_px` per asset at the snapshot height | GUESS yes | `metaAndAssetCtxs` per dex (all assets in one answer, no user; not tied to a height) | the first price action in the window; legs before it are Unsupported for margin |
+| `marginTables`, `maxLeverage`, `onlyIsolated`, `marginMode`, `collateralToken` | maybe | `meta` per dex (no user). Session 1 keeps the `meta` answers (step 3) | n/a |
+| resting orders with user, side, size, price | L4 snapshot (exists) | | n/a |
+
+A public answer is per user and is taken at the moment of the request, not at the snapshot height.
+For a window of 500 blocks that means one request per user, per dex, per request type, against a
+moving state: usable to check a state file we have decoded, not to replace it.
+
+### 3.5 Tests from recorded data
+
+- Step 0, before Rust: `scripts/margin_fit.py` (to write, Python, stdlib): loads the decoded state,
+  rolls it forward over the window with `node_fills` and the blocks, and for each candidate M1 to M4
+  prints, per file: recorded margin refusals, predicted correctly, missed, accepted legs wrongly
+  refused. Same table shape as `M&L` section 3.
+- Pass line: every `Insufficient margin to place order` refusal in the session window is predicted
+  (order legs; A had 53,845 and B 41,555 in 10,000 blocks, so a 500-block window should hold a few
+  thousand) and **no accepted leg is refused**. Fit on the first half of the window, report on the
+  second half and on the 10,000-block window between snapshots 1 and 3.
+- Cross-check with no rule in it: our `perp_usdc` after every fill against a `clearinghouseState` of
+  the same user is not possible offline; instead compare our end state with the second state file
+  (`periodic_abci_states` at the next height), cell by cell. Pass: equal for every user with no
+  transfer, funding or liquidation in between.
+- Blocks with a liquidation fill, a funding event or a transfer by a user who also trades: counted and
+  excluded, and the count is printed next to the pass line.
+- Unit tests (asset 0, `szDecimals` 0, so 1 lot = 1 coin and 1 tick = 10^-6 USDC; mark 100 USDC =
+  100,000,000 ticks; leverage 10, cross, model M1):
+
+| State | Leg | Expected |
+|---|---|---|
+| `perp_usdc` 100 USDC, no position | buy 10 at 100 (ntl 1,000, needs 100) | accepted |
+| same | buy 11 at 100 (needs 110) | error `Insufficient margin to place order. asset=0` |
+| 100 USDC, resting buy 10 | buy 1 | M1: the error. M3: accepted |
+| 100 USDC, long 10 | sell 10, not reduce-only | accepted (exposure falls) |
+| 100 USDC, long 10 | sell 25 (flip to -15, needs 150) | the error |
+| 100 USDC, long 10 at entry 100, mark 110 | buy 1 more (value 200, needs 121) | accepted: unrealised profit counts (VERIFIED) |
+| isolated, 5 USDC margin on a 100 USDC position, leverage 20 | `updateIsolatedMargin` -1 | refused: 4 < max(5, 10). Text: take from the recorded errors (`block_count.py types`) |
+| any | `updateLeverage` to 51 on a 50x asset | refused. Text from the recorded errors |
+
+### 3.6 Guesses of this task
+
+| Guess | Turns into OBSERVED by |
+|---|---|
+| G4.1 The margin model (M1 to M4), the price it uses and its rounding (R2, R9) | `margin_fit.py`: one candidate with zero wrong answers on the report half |
+| G4.2 The state file holds balances, leverage, mode and marks | open it (section 7) |
+| G4.3 Which price action carries the mark | compare each key's values with `metaAndAssetCtxs.markPx` saved in session 1, and with the state file's marks at its height |
+| G4.4 Fee rate and fee rounding | `fee` in `node_fills` against `px*q*rate` |
+| G4.5 Isolated margin moves at open and close | `leverage.rawUsd` in a `clearinghouseState` before and after, or the two state files |
+| G4.6 `updateLeverage` with an open position or resting orders | its recorded error texts by case, with the state: `block_count.py types`, then a join with positions |
+| G4.7 A maker that fails margin at the match is cancelled | `node_order_statuses`: orders ending `marginCanceled` |
+| G4.8 Funding time, rate scale and rounding | `misc_events` funding entries against `szi * oracle * rate` |
+| G4.9 Default leverage and mode of a (user, asset) never set | `activeAssetData` for a handful of fresh (user, coin) pairs; or the state file's layout |
+| G4.10 Where the margin check sits (R40) | pair counts (13, 14) and (13, 15) |
+| G4.11 `ntli` is micro-USDC | re-read `D/for-developers/api/exchange-endpoint`; then the two state files |
