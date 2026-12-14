@@ -8,11 +8,15 @@
 //! a leg the engine rejected or could not model, is [`ActionResult::Unsupported`]:
 //! no rejection string is guessed, so such a block never counts as reproduced.
 //!
+//! Blocks run in native's in-block order: [`Engine::execute_block_bundled`]
+//! gets the bundle lengths and the engine runs three passes per bundle (ALO
+//! and modify, then cancel, then GTC/IOC). [`Engine::execute_block`] keeps the
+//! order given.
+//!
 //! Known gaps (each makes blocks Unsupported or divergent, never falsely
-//! reproduced): no in-block reordering by bundle (`execute_block_bundled`
-//! needs bundle lengths the contract does not pass), no seed book (callers
-//! resync from native diffs), no signer recovery (native's `user` is used),
-//! and translation allocates per block (timing here is not a speed claim).
+//! reproduced): no seed book (callers resync from native diffs), no signer
+//! recovery (native's `user` is used), and translation allocates per block
+//! (timing here is not a speed claim).
 //!
 //! Two more gaps after a resync, because `Engine::resync` gets only native's
 //! raw book diffs, which carry neither fact:
@@ -261,6 +265,36 @@ impl HlExecEngine {
 
 impl Engine for HlExecEngine {
     fn execute_block(&mut self, block_time_ns: u64, actions: &[UserAction<'_>]) -> BlockOutcome {
+        self.run_block(block_time_ns, actions, None)
+    }
+
+    fn execute_block_bundled(
+        &mut self,
+        block_time_ns: u64,
+        actions: &[UserAction<'_>],
+        bundle_lens: &[u32],
+    ) -> BlockOutcome {
+        self.run_block(block_time_ns, actions, Some(bundle_lens))
+    }
+
+    fn resync(&mut self, _height: u64, native_diffs: &[BookDiff]) {
+        self.resync_diffs(native_diffs);
+    }
+
+    fn resync_errors(&self) -> u64 {
+        self.resync_errors
+    }
+}
+
+impl HlExecEngine {
+    /// `bundle_lens`: `None` runs the actions in the order given; `Some`
+    /// runs native's three passes inside each bundle.
+    fn run_block(
+        &mut self,
+        block_time_ns: u64,
+        actions: &[UserAction<'_>],
+        bundle_lens: Option<&[u32]>,
+    ) -> BlockOutcome {
         let plans: Vec<Plan> = actions.iter().map(|a| self.plan(a)).collect();
         let typed: Vec<hl_exec::UserAction<'_>> = plans
             .iter()
@@ -278,10 +312,12 @@ impl Engine for HlExecEngine {
             })
             .collect();
         let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
-        let out = self
-            .inner
-            .execute_block_with_expiry(block_time_ns / 1_000_000, &typed, &expiry)
-            .clone();
+        let ms = block_time_ns / 1_000_000;
+        let out = match bundle_lens {
+            None => self.inner.execute_block_with_expiry(ms, &typed, &expiry),
+            Some(l) => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
+        }
+        .clone();
         let mut results = Vec::with_capacity(actions.len());
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
@@ -319,7 +355,7 @@ impl Engine for HlExecEngine {
         }
     }
 
-    fn resync(&mut self, _height: u64, native_diffs: &[BookDiff]) {
+    fn resync_diffs(&mut self, native_diffs: &[BookDiff]) {
         let mut conv = Vec::with_capacity(native_diffs.len());
         for d in native_diffs {
             let Some(g) = self.grid_by_coin(&d.coin) else {
@@ -365,10 +401,6 @@ impl Engine for HlExecEngine {
         if self.inner.resync(&conv).is_err() {
             self.resync_errors += 1;
         }
-    }
-
-    fn resync_errors(&self) -> u64 {
-        self.resync_errors
     }
 }
 

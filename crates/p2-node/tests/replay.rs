@@ -99,6 +99,48 @@ impl Engine for Scripted {
     }
 }
 
+/// Records the bundle lengths the driver hands the engine.
+struct LensSpy(Vec<Vec<u32>>);
+
+impl Engine for LensSpy {
+    fn execute_block(&mut self, _t: u64, _a: &[UserAction<'_>]) -> BlockOutcome {
+        panic!("the driver must call execute_block_bundled");
+    }
+    fn execute_block_bundled(
+        &mut self,
+        _t: u64,
+        actions: &[UserAction<'_>],
+        lens: &[u32],
+    ) -> BlockOutcome {
+        assert_eq!(
+            lens.iter().map(|&l| l as usize).sum::<usize>(),
+            actions.len()
+        );
+        self.0.push(lens.to_vec());
+        BlockOutcome::default()
+    }
+    fn resync(&mut self, _h: u64, _d: &[BookDiff]) {}
+}
+
+#[test]
+fn driver_passes_bundle_lengths_to_the_engine() {
+    let blocks = input();
+    let mut e = LensSpy(Vec::new());
+    Replay::run(&mut e, &blocks, 999).unwrap();
+    let want: Vec<Vec<u32>> = blocks
+        .iter()
+        .map(|b| {
+            b.block()
+                .bundles
+                .iter()
+                .map(|x| u32::try_from(x.actions.len()).unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(e.0, want);
+    assert!(want.iter().any(|w| !w.is_empty()));
+}
+
 #[test]
 fn engine_never_sees_native_responses() {
     // UserAction carries what a block carries, not what native answered.
