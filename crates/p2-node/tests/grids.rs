@@ -1,7 +1,11 @@
 //! `p2-node grids` turns saved public info answers into the `--grids` file,
 //! and refuses an input that is missing a piece instead of leaving a gap.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::many_single_char_names
+)]
 
 use std::path::PathBuf;
 use std::process::Command;
