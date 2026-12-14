@@ -380,7 +380,7 @@ fn statuses(statuses: &Value) -> ActionResult {
     )
 }
 
-fn modify(oid: Value, px: &str, sz: &str, tif: &str) -> Value {
+fn modify(oid: &Value, px: &str, sz: &str, tif: &str) -> Value {
     json!({"type":"modify","oid":oid,"order":{"a":0,"b":true,"p":px,"s":sz,"r":false,"t":{"limit":{"tif":tif}}}})
 }
 
@@ -393,7 +393,11 @@ fn priority_fee_grouping_is_modelled_and_other_groupings_are_not() {
     o["grouping"] = json!({"p": 68});
     let (r, _) = run(&mut e, A, &o);
     assert_eq!(r, statuses(&json!([{"resting":{"oid":0}}])));
-    for g in [json!({"p": 1, "x": 2}), json!({"p": "1"}), json!("normalTpsl")] {
+    for g in [
+        json!({"p": 1, "x": 2}),
+        json!({"p": "1"}),
+        json!("normalTpsl"),
+    ] {
         o["grouping"] = g;
         assert_eq!(run(&mut e, A, &o).0, ActionResult::Unsupported);
     }
@@ -407,7 +411,7 @@ fn priority_fee_grouping_is_modelled_and_other_groupings_are_not() {
 fn modify_replaces_the_order_and_answers_default() {
     let mut e = engine();
     run(&mut e, A, &order(true, "100", "0.01", "Gtc"));
-    let (r, d) = run(&mut e, A, &modify(json!(0), "99", "0.02", "Alo"));
+    let (r, d) = run(&mut e, A, &modify(&json!(0), "99", "0.02", "Alo"));
     assert_eq!(r, ok_default());
     assert_eq!(d.len(), 2);
     assert_eq!(d[0].raw_book_diff, DiffKind::Remove);
@@ -416,12 +420,12 @@ fn modify_replaces_the_order_and_answers_default() {
 
 #[test]
 fn modify_by_cloid_string() {
-    let mut e = engine();
+    let mut eng = engine();
     let c = "0x0000000000000000000000000000abcd";
     let mut o = order(true, "100", "0.01", "Gtc");
     o["orders"][0]["c"] = json!(c);
-    run(&mut e, A, &o);
-    let (r, d) = run(&mut e, A, &modify(json!(c), "99", "0.02", "Alo"));
+    run(&mut eng, A, &o);
+    let (r, d) = run(&mut eng, A, &modify(&json!(c), "99", "0.02", "Alo"));
     assert_eq!(r, ok_default());
     assert_eq!(d[0].raw_book_diff, DiffKind::Remove);
 }
@@ -430,14 +434,14 @@ fn modify_by_cloid_string() {
 #[test]
 fn modify_of_a_missing_order_is_native_s_text() {
     let mut e = engine();
-    let (r, d) = run(&mut e, A, &modify(json!(77), "99", "0.02", "Alo"));
+    let (r, d) = run(&mut e, A, &modify(&json!(77), "99", "0.02", "Alo"));
     assert_eq!(
         r,
         ActionResult::Response(
             json!({"status":"err","response":"Cannot modify canceled or filled order"})
         )
     );
-    assert!(d.is_empty());
+    assert_eq!(d.len(), 0);
 }
 
 /// 9 modifies refused when placing, with the bbo and no asset suffix.
@@ -447,7 +451,7 @@ fn modify_into_a_crossing_alo_is_native_s_text() {
     run(&mut e, B, &order(false, "101", "0.01", "Gtc"));
     run(&mut e, B, &order(true, "99", "0.01", "Gtc"));
     run(&mut e, A, &order(true, "98", "0.01", "Gtc")); // oid 2
-    let (r, _) = run(&mut e, A, &modify(json!(2), "101", "0.01", "Alo"));
+    let (r, _) = run(&mut e, A, &modify(&json!(2), "101", "0.01", "Alo"));
     assert_eq!(
         r,
         ActionResult::Response(json!({"status":"err","response":
@@ -457,13 +461,13 @@ fn modify_into_a_crossing_alo_is_native_s_text() {
 
 #[test]
 fn batch_modify_answers_one_status_per_leg() {
-    let mut e = engine();
+    let mut eng = engine();
     let c = "0x0000000000000000000000000000abcd";
     let mut o = order(true, "100", "0.01", "Gtc");
     o["orders"][0]["c"] = json!(c);
-    run(&mut e, A, &o);
+    run(&mut eng, A, &o);
     let leg = |oid: Value, px: &str, c: Option<&str>| {
-        let mut m = modify(oid, px, "0.01", "Alo");
+        let mut m = modify(&oid, px, "0.01", "Alo");
         if let Some(c) = c {
             m["order"]["c"] = json!(c);
         }
@@ -472,7 +476,7 @@ fn batch_modify_answers_one_status_per_leg() {
     let new_c = "0x0000000000000000000000000000beef";
     let b = json!({"type":"batchModify","modifies":[
         leg(json!(0), "99", Some(new_c)), leg(json!(55), "98", None)]});
-    let (r, _) = run(&mut e, A, &b);
+    let (r, _) = run(&mut eng, A, &b);
     assert_eq!(
         r,
         statuses(&json!([
@@ -481,9 +485,10 @@ fn batch_modify_answers_one_status_per_leg() {
         ]))
     );
     // a crossing ALO leg: native's text in the leg.
-    run(&mut e, B, &order(false, "101", "0.01", "Gtc"));
+    run(&mut eng, B, &order(false, "101", "0.01", "Gtc"));
+    run(&mut eng, B, &order(true, "99", "0.01", "Gtc"));
     let b = json!({"type":"batchModify","modifies":[leg(json!(1), "101", None)]});
-    let (r, _) = run(&mut e, A, &b);
+    let (r, _) = run(&mut eng, A, &b);
     assert_eq!(
         r,
         statuses(&json!([{"error":
@@ -507,10 +512,10 @@ fn batch_modify_leg_that_fills_is_unsupported() {
 fn modify_reduce_only_or_trigger_is_unsupported() {
     let mut e = engine();
     run(&mut e, A, &order(true, "100", "0.01", "Gtc"));
-    let mut m = modify(json!(0), "99", "0.01", "Alo");
+    let mut m = modify(&json!(0), "99", "0.01", "Alo");
     m["order"]["r"] = json!(true);
     assert_eq!(run(&mut e, A, &m).0, ActionResult::Unsupported);
-    let mut m = modify(json!(0), "99", "0.01", "Alo");
+    let mut m = modify(&json!(0), "99", "0.01", "Alo");
     m["order"]["t"] = json!({"trigger":{"isMarket":true,"triggerPx":"1","tpsl":"tp"}});
     assert_eq!(run(&mut e, A, &m).0, ActionResult::Unsupported);
 }
@@ -540,8 +545,10 @@ fn refused_alo_ioc_and_cancel_have_native_s_texts() {
     );
     assert_eq!(
         r,
-        ActionResult::Response(json!({"status":"ok","response":{"type":"cancel","data":{"statuses":
-            [{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}}))
+        ActionResult::Response(
+            json!({"status":"ok","response":{"type":"cancel","data":{"statuses":
+            [{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}})
+        )
     );
     let c = "0x0000000000000000000000000000abcd";
     let (r, _) = run(
@@ -551,8 +558,10 @@ fn refused_alo_ioc_and_cancel_have_native_s_texts() {
     );
     assert_eq!(
         r,
-        ActionResult::Response(json!({"status":"ok","response":{"type":"cancel","data":{"statuses":
-            [{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}}))
+        ActionResult::Response(
+            json!({"status":"ok","response":{"type":"cancel","data":{"statuses":
+            [{"error":"Order was never placed, already canceled, or filled. asset=0"}]}}})
+        )
     );
 }
 
