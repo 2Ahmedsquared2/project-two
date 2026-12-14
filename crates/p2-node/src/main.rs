@@ -395,7 +395,8 @@ fn replay(a: &Args) -> ExitCode {
         prewarm_passes: prewarm,
         window_blocks: window,
     };
-    let input = (&files as &dyn Source, snapshot);
+    let src: &dyn Source = &files;
+    let input = (src, snapshot);
     let seed = match seed_setup(a, &grids, &files, snapshot) {
         Ok(s) => s,
         Err(e) => {
