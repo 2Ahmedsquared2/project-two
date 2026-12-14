@@ -24,6 +24,8 @@ fn replay_null_engine_reports_coverage_and_writes_outputs() {
     let o = bin()
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             &data("three_blocks.jsonl"),
             "--diffs",
@@ -83,6 +85,8 @@ fn pin_off_linux_closes_the_gate() {
     let o = bin()
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             &data("three_blocks.jsonl"),
             "--diffs",
@@ -104,6 +108,8 @@ fn too_few_passes_exit_2() {
     let o = bin()
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             &data("three_blocks.jsonl"),
             "--diffs",
@@ -197,6 +203,8 @@ fn replay_snapshot_at_u64_max_is_refused() {
     let o = bin()
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             &data("three_blocks.jsonl"),
             "--diffs",
