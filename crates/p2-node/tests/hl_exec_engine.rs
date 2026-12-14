@@ -238,7 +238,9 @@ fn vault_owner_is_the_vault_when_no_user_is_given() {
     let (_, d) = run_vault(&mut e, None, Some(B), &order(true, "100", "0.01", "Gtc"));
     assert_eq!(d[0].user, B);
     let (r, _) = run_vault(&mut e, Some(B), Some(B), &cancel_of(0));
-    assert!(matches!(&r, ActionResult::Response(v) if v["response"]["data"]["statuses"][0] == "success"));
+    assert!(
+        matches!(&r, ActionResult::Response(v) if v["response"]["data"]["statuses"][0] == "success")
+    );
 }
 
 /// Another user (here the plain signer A, no vault) does not own the vault's
@@ -263,9 +265,18 @@ fn another_user_cannot_cancel_a_vault_order() {
 fn vault_cases_not_seen_in_recorded_data_stay_unsupported() {
     let mut e = engine();
     let o = order(true, "100", "0.01", "Gtc");
-    assert_eq!(run_vault(&mut e, Some(A), Some(B), &o).0, ActionResult::Unsupported);
-    assert_eq!(run_vault(&mut e, None, Some("0xzz"), &o).0, ActionResult::Unsupported);
-    assert_eq!(run_vault(&mut e, None, None, &o).0, ActionResult::Unsupported);
+    assert_eq!(
+        run_vault(&mut e, Some(A), Some(B), &o).0,
+        ActionResult::Unsupported
+    );
+    assert_eq!(
+        run_vault(&mut e, None, Some("0xzz"), &o).0,
+        ActionResult::Unsupported
+    );
+    assert_eq!(
+        run_vault(&mut e, None, None, &o).0,
+        ActionResult::Unsupported
+    );
 }
 
 #[test]
