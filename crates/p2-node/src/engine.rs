@@ -61,10 +61,37 @@ pub struct BlockOutcome {
     pub book_diffs: Vec<BookDiff>,
 }
 
+/// The number of actions in each signed-action bundle of `block`, in block
+/// order: the `bundle_lens` of [`Engine::execute_block_bundled`].
+#[must_use]
+pub fn bundle_lens(block: &hl_block::Block) -> Vec<u32> {
+    block
+        .bundles
+        .iter()
+        .map(|b| u32::try_from(b.actions.len()).unwrap_or(u32::MAX))
+        .collect()
+}
+
 /// An execution engine under test.
 pub trait Engine {
-    /// Executes one block's actions at `block_time_ns`.
+    /// Executes one block's actions at `block_time_ns`, in the order given.
     fn execute_block(&mut self, block_time_ns: u64, actions: &[UserAction<'_>]) -> BlockOutcome;
+    /// Executes one block the way native does: `bundle_lens[j]` is the number
+    /// of actions in the block's `j`-th signed-action bundle (see
+    /// [`bundle_lens`]; actions past the sum form one last bundle, empty means
+    /// one bundle). Native runs each bundle in three passes, not in file
+    /// order, so the replay driver calls this one. `results` stay in input
+    /// order. The default ignores the bundles, for an engine that has no
+    /// in-block order of its own.
+    fn execute_block_bundled(
+        &mut self,
+        block_time_ns: u64,
+        actions: &[UserAction<'_>],
+        bundle_lens: &[u32],
+    ) -> BlockOutcome {
+        let _ = bundle_lens;
+        self.execute_block(block_time_ns, actions)
+    }
     /// Called after a mismatch at `height`: bring the book in line with
     /// native's diffs for that block so later blocks are compared from
     /// native's state.

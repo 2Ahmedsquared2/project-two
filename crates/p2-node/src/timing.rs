@@ -189,8 +189,9 @@ fn one_pass<E: Engine>(
         let block =
             hl_block::decode_block(line).map_err(|e| TimingError::Decode(i + 1, e.to_string()))?;
         let acts: Vec<UserAction<'_>> = block.actions().map(UserAction::from_signed).collect();
+        let lens = crate::engine::bundle_lens(&block);
         let t_exec = Instant::now();
-        let out = engine.execute_block(block.time_ns, &acts);
+        let out = engine.execute_block_bundled(block.time_ns, &acts, &lens);
         let exec_ns = ns(t_exec);
         let parse_exec_ns = ns(t_parse);
         drop(acts);

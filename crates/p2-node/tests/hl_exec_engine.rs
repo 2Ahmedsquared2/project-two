@@ -278,3 +278,94 @@ fn same_input_twice_gives_same_output() {
     };
     assert_eq!(go(), go());
 }
+
+/// One block of `(user, action)` in file order, with its bundle lengths.
+fn run_bundled(
+    e: &mut HlExecEngine,
+    acts: &[(&str, &Value)],
+    lens: &[u32],
+) -> (Vec<ActionResult>, Vec<BookDiff>) {
+    let uas: Vec<UserAction<'_>> = acts
+        .iter()
+        .map(|(u, a)| UserAction {
+            action_type: a["type"].as_str().unwrap(),
+            action: a,
+            nonce: 1,
+            user: Some(u),
+            vault_address: None,
+            expires_after: None,
+        })
+        .collect();
+    let out = e.execute_block_bundled(1_000_000_000, &uas, lens);
+    (out.results, out.book_diffs)
+}
+
+fn resting_oid(r: &ActionResult) -> u64 {
+    let ActionResult::Response(v) = r else {
+        panic!("not a response: {r:?}");
+    };
+    v["response"]["data"]["statuses"][0]["resting"]["oid"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("not resting: {v}"))
+}
+
+/// File order says the GTC takes oid 0; native's bundle order runs the ALO
+/// (class 0) first, so the ALO takes oid 0. Results stay in input order.
+#[test]
+fn bundle_order_runs_alo_before_gtc_and_answers_in_input_order() {
+    let mut e = engine();
+    let gtc = order(true, "90", "0.01", "Gtc");
+    let alo = order(true, "95", "0.01", "Alo");
+    let (r, d) = run_bundled(&mut e, &[(A, &gtc), (B, &alo)], &[2]);
+    assert_eq!(resting_oid(&r[0]), 1, "the GTC runs second");
+    assert_eq!(resting_oid(&r[1]), 0, "the ALO runs first");
+    assert_eq!(d[0].oid, 0, "diffs in execution order");
+    assert_eq!(d[1].oid, 1);
+}
+
+/// Bundles are not merged: with one action each, file order holds.
+#[test]
+fn separate_bundles_keep_file_order() {
+    let mut e = engine();
+    let gtc = order(true, "90", "0.01", "Gtc");
+    let alo = order(true, "95", "0.01", "Alo");
+    let (r, _) = run_bundled(&mut e, &[(A, &gtc), (B, &alo)], &[1, 1]);
+    assert_eq!(resting_oid(&r[0]), 0);
+    assert_eq!(resting_oid(&r[1]), 1);
+}
+
+/// Cancels (class 1) run after ALOs and before GTCs inside a bundle.
+#[test]
+fn bundle_order_runs_cancel_between_alo_and_gtc() {
+    let mut e = engine();
+    // oid 0 rests for A.
+    run(&mut e, A, &order(true, "90", "0.01", "Gtc"));
+    let gtc = order(false, "90", "0.01", "Gtc"); // would fill oid 0 if it ran before the cancel
+    let cancel = json!({"type":"cancel","cancels":[{"a":0,"o":0}]});
+    let (r, _) = run_bundled(&mut e, &[(B, &gtc), (A, &cancel)], &[2]);
+    // cancel first: the GTC then finds nothing and rests.
+    assert_eq!(resting_oid(&r[0]), 1);
+}
+
+/// An expired action stays expired in a bundle (expiry still handled).
+#[test]
+fn expiry_still_applies_in_bundles() {
+    let mut e = engine();
+    let o = order(true, "100", "0.01", "Gtc");
+    let ua = UserAction {
+        action_type: "order",
+        action: &o,
+        nonce: 1,
+        user: Some(A),
+        vault_address: None,
+        expires_after: Some(1),
+    };
+    let r = e
+        .execute_block_bundled(1_000_000_000, &[ua], &[1])
+        .results
+        .remove(0);
+    assert_eq!(
+        r,
+        ActionResult::Response(json!({"status":"err","response":"Action already expired"}))
+    );
+}
