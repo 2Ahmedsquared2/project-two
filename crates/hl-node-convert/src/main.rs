@@ -3,13 +3,16 @@
 //! ```text
 //! hl-node-convert --meta META --diffs FILE [--diffs FILE]... [--statuses FILE]...
 //!     [--seed SNAPSHOT] [--check SNAPSHOT]... [--coin COIN]... [--chain NAME]
-//!     [--source TEXT] [--no-gaps] [--strict] --out OUT
+//!     [--source TEXT] [--allow-gaps] [--max-gap N] [--strict] --out OUT
 //! ```
 //!
 //! Several `--diffs` (or `--statuses`) files are read in the order given, as
 //! one stream (pass the node's hourly files oldest first). `META` holds
 //! `{"meta": ..., "spotMeta": ...}` as for `hl-convert`. The stats are printed
-//! to stdout as JSON.
+//! to stdout as JSON, with the `mode` that ran. By default a height that is in
+//! neither stream is an error; `--allow-gaps` fills it with an empty block
+//! (counted in `gap_blocks`). A run of more than `N` missing heights (default
+//! [`DEFAULT_MAX_GAP`]) is an error, not filled; `--max-gap` changes the limit.
 //!
 //! Exit codes: 0 converted; 1 a `--strict` finding; 2 usage or conversion error.
 
@@ -20,12 +23,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use hl_dataset::convert::assets_from_meta;
-use hl_node_convert::convert::{convert, ConvertError, Options, Stats};
+use hl_node_convert::convert::{convert, ConvertError, Options, Stats, DEFAULT_MAX_GAP};
 use hl_node_convert::snapshot::L4Snapshot;
 
 const USAGE: &str = "usage: hl-node-convert --meta META --diffs FILE [--diffs FILE]... \
 [--statuses FILE]... [--seed SNAPSHOT] [--check SNAPSHOT]... [--coin COIN]... \
-[--chain NAME] [--source TEXT] [--no-gaps] [--strict] --out OUT";
+[--chain NAME] [--source TEXT] [--allow-gaps] [--max-gap N] [--strict] --out OUT";
 
 const DEFAULT_SOURCE: &str = "hl-node node_raw_book_diffs + node_order_statuses";
 
@@ -40,7 +43,8 @@ struct Args {
     chain: Option<String>,
     source: Option<String>,
     out: Option<PathBuf>,
-    no_gaps: bool,
+    allow_gaps: bool,
+    max_gap: Option<u64>,
     strict: bool,
 }
 
@@ -50,8 +54,8 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = it.next() {
         let flag = arg.to_str().unwrap_or_default().to_owned();
         match flag.as_str() {
-            "--no-gaps" => {
-                a.no_gaps = true;
+            "--allow-gaps" => {
+                a.allow_gaps = true;
                 continue;
             }
             "--strict" => {
@@ -59,7 +63,7 @@ fn parse_args() -> Result<Args, String> {
                 continue;
             }
             "--meta" | "--diffs" | "--statuses" | "--seed" | "--check" | "--coin" | "--chain"
-            | "--source" | "--out" => {}
+            | "--source" | "--out" | "--max-gap" => {}
             _ => {
                 return Err(format!(
                     "unknown argument {}\n{USAGE}",
@@ -87,6 +91,13 @@ fn parse_args() -> Result<Args, String> {
             }
             "--chain" => a.chain = Some(text()?),
             "--source" => a.source = Some(text()?),
+            "--max-gap" => {
+                a.max_gap = Some(
+                    text()?
+                        .parse()
+                        .map_err(|_| format!("--max-gap needs a whole number\n{USAGE}"))?,
+                );
+            }
             _ => a.out = Some(value.into()),
         }
     }
@@ -171,7 +182,8 @@ fn run(a: &Args) -> Result<Stats, Failure> {
             .clone()
             .unwrap_or_else(|| DEFAULT_SOURCE.to_owned()),
         coins: (!a.coins.is_empty()).then(|| a.coins.clone()),
-        allow_gaps: !a.no_gaps,
+        allow_gaps: a.allow_gaps,
+        max_gap: a.max_gap.unwrap_or(DEFAULT_MAX_GAP),
         strict: a.strict,
     };
     // A sibling temporary file keeps publication on one filesystem. Drop removes

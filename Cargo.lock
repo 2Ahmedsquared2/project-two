@@ -114,6 +114,7 @@ version = "0.1.0"
 dependencies = [
  "hl-book-ref",
  "hl-dataset",
+ "hl-exec",
  "thiserror",
 ]
 
@@ -1296,6 +1297,7 @@ dependencies = [
  "hl-exec",
  "hl-node-convert",
  "hl-warm",
+ "same-file",
  "serde",
  "serde_json",
  "thiserror",

@@ -12,7 +12,7 @@ use hl_book_ref::{Book, BookOp, Lots, Oid, Order, Px, Side};
 use hl_dataset::convert::assets_from_meta;
 use hl_dataset::decimal::format_units;
 use hl_dataset::{AssetMeta, AssetOp, Reader, Step};
-use hl_node_convert::convert::{convert, ConvertError, Options, Stats};
+use hl_node_convert::convert::{convert, ConvertError, Options, Stats, DEFAULT_MAX_GAP};
 use hl_node_convert::snapshot::L4Snapshot;
 use proptest::prelude::*;
 
@@ -83,6 +83,7 @@ fn golden_scenario_matches_the_hand_derived_dataset() {
     assert_eq!(parse(&out), parse(expected.as_bytes()));
     assert_eq!(
         Stats {
+            mode: "strict: no gaps allowed",
             first_height: 1000,
             last_height: 1003,
             blocks: 4,
@@ -355,7 +356,16 @@ fn diff_side_and_status_side_must_agree() {
 fn gaps_fill_with_empty_blocks_or_fail() {
     let diffs = batch(5, &[ev_new(1, Some("Bid"), "100.0", "1.0", None)])
         + &batch(8, &[ev_remove(1, "100.0")]);
-    let (res, out) = run(&diffs, None, None, &[], &Options::default());
+    let (res, out) = run(
+        &diffs,
+        None,
+        None,
+        &[],
+        &Options {
+            allow_gaps: true,
+            ..Options::default()
+        },
+    );
     let stats = res.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(stats.gap_blocks, 2);
     assert_eq!(
@@ -542,7 +552,10 @@ fn safety_status_tail_gap_obeys_both_gap_policies() {
         Some(&statuses),
         None,
         &[],
-        &Options::default(),
+        &Options {
+            allow_gaps: true,
+            ..Options::default()
+        },
     );
     let stats = res.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
@@ -624,7 +637,10 @@ fn safety_status_suffix_parse_and_order_errors_are_not_lost() {
             Some(&statuses),
             None,
             &[],
-            &Options::default(),
+            &Options {
+                allow_gaps: true,
+                ..Options::default()
+            },
         );
         assert!(
             matches!(
@@ -972,11 +988,126 @@ proptest! {
             statuses += &batch(height, &s);
             checks.push(L4Snapshot::from_json(&m.snapshot_json(height)).unwrap_or_else(|e| panic!("{e}")));
         }
-        let (res, out) = run(&diffs, Some(&statuses), Some(&seed), &checks, &Options { strict: true, ..Options::default() });
+        let (res, out) = run(&diffs, Some(&statuses), Some(&seed), &checks, &Options { strict: true, allow_gaps: true, ..Options::default() });
         let stats = res.unwrap_or_else(|e| panic!("{e}"));
         prop_assert_eq!(stats.last_height, height);
         prop_assert_eq!(stats.check_books, u64::try_from(checks.len()).unwrap_or(0));
         let report = book_check(&out).unwrap_or_else(|e| panic!("{e}"));
         prop_assert_eq!(report.l4_books_compared, u64::try_from(checks.len()).unwrap_or(0));
     }
+}
+
+// ---- input bounds (audit B6, B7) ----------------------------------------------
+
+#[test]
+fn b6_one_corrupt_block_number_is_a_gap_error_not_a_disk_filler() {
+    // Small limit: the default (5 million) would take a minute to hit here.
+    let opts = Options {
+        max_gap: 1000,
+        allow_gaps: true,
+        ..Options::default()
+    };
+    let diffs = batch(1, &[]) + &batch(1_000_000_000_000, &[]);
+    let (res, out) = run(&diffs, None, None, &[], &opts);
+    assert!(
+        matches!(
+            res,
+            Err(ConvertError::GapTooLarge {
+                expected: 2,
+                limit: 1000,
+                ..
+            })
+        ),
+        "{res:?}"
+    );
+    // At most max_gap empty blocks were written, not 10^12.
+    assert!(
+        out.len() < 1_000_000,
+        "wrote {} bytes before failing",
+        out.len()
+    );
+}
+
+#[test]
+fn b6_default_limit_is_about_days_not_hours() {
+    // Hyperliquid makes roughly 1.2 million blocks a day: a capture with a
+    // day-long hole must still convert by default.
+    let limit = Options::default().max_gap;
+    assert_eq!(limit, DEFAULT_MAX_GAP);
+    assert!(limit >= 2_400_000, "{limit}");
+}
+
+#[test]
+fn b6_gap_bound_is_inclusive_and_configurable() {
+    let opts = Options {
+        max_gap: 4,
+        allow_gaps: true,
+        ..Options::default()
+    };
+    // Heights 2..=5 are missing: a run of 4, exactly the limit.
+    let (res, _) = run(&(batch(1, &[]) + &batch(6, &[])), None, None, &[], &opts);
+    assert_eq!(res.unwrap_or_else(|e| panic!("{e}")).gap_blocks, 4);
+    // One more missing height is one too many.
+    let (res, _) = run(&(batch(1, &[]) + &batch(7, &[])), None, None, &[], &opts);
+    assert!(
+        matches!(
+            res,
+            Err(ConvertError::GapTooLarge {
+                expected: 2,
+                found: 7,
+                limit: 4
+            })
+        ),
+        "{res:?}"
+    );
+}
+
+#[test]
+fn b6_gap_before_trailing_status_blocks_is_bounded_too() {
+    let opts = Options {
+        max_gap: 4,
+        allow_gaps: true,
+        ..Options::default()
+    };
+    let st = ev_status(1, "B", "100.0", "open", "Gtc");
+    let statuses = batch(1, std::slice::from_ref(&st)) + &batch(100, &[st]);
+    let (res, _) = run(&batch(1, &[]), Some(&statuses), None, &[], &opts);
+    assert!(
+        matches!(res, Err(ConvertError::GapTooLarge { .. })),
+        "{res:?}"
+    );
+}
+
+#[test]
+fn b7_new_diff_with_zero_size_is_rejected_even_without_strict() {
+    for px in ["100.0", "0"] {
+        let diffs = batch(1, &[ev_new(7, Some("Bid"), px, "0", None)]);
+        let (res, _) = run(&diffs, None, None, &[], &Options::default());
+        assert!(
+            matches!(res, Err(ConvertError::ZeroSize { height: 1, oid: 7 })),
+            "px {px}: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn b7_seed_order_with_zero_size_is_rejected() {
+    let seed = L4Snapshot::from_json(
+        r#"[5,[["BTC",[[["0xa",{"coin":"BTC","side":"B","limitPx":"100.0","sz":"0.0","oid":3,"timestamp":1,"triggerCondition":"N/A","triggerPx":"0.0","children":[],"isPositionTpsl":false,"reduceOnly":false,"orderType":"Limit","cloid":null,"isTrigger":false,"origSz":"1.0","tif":"Gtc"}]],[]]]]]"#,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let (res, _) = run("", None, Some(&seed), &[], &Options::default());
+    assert!(
+        matches!(res, Err(ConvertError::ZeroSize { oid: 3, .. })),
+        "{res:?}"
+    );
+}
+
+#[test]
+fn b7_price_zero_with_positive_size_is_left_alone() {
+    // Whether price 0 can rest on Hyperliquid is an open decision (audit B15):
+    // the dataset format does not forbid it, so the converter does not either.
+    let diffs = batch(1, &[ev_new(7, Some("Bid"), "0", "1.0", None)]);
+    let (res, _) = run(&diffs, None, None, &[], &Options::default());
+    res.unwrap_or_else(|e| panic!("{e}"));
 }

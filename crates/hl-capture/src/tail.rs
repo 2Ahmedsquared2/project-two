@@ -1,4 +1,5 @@
-//! Follows the newest hourly node output file.
+//! Follows the hourly node output files, from the newest one at the start
+//! through every later one in order.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -30,38 +31,96 @@ pub fn hourly_key(path: &Path) -> Option<(u32, u8)> {
 /// is three).
 const MAX_DEPTH: usize = 4;
 
-/// The newest hourly file anywhere under `root`, by [`hourly_key`]
-/// (numeric, so hour `10` is newer than hour `9`). `Ok(None)` when none.
-pub fn newest_hourly_file(root: &Path) -> std::io::Result<Option<PathBuf>> {
-    fn walk(
-        dir: &Path,
-        depth: usize,
-        best: &mut Option<((u32, u8), PathBuf)>,
-    ) -> std::io::Result<()> {
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let ty = entry.file_type()?;
-            if ty.is_dir() {
-                if depth < MAX_DEPTH {
-                    walk(&path, depth + 1, best)?;
-                }
-            } else if ty.is_file() {
-                if let Some(key) = hourly_key(&path) {
-                    if best.as_ref().is_none_or(|(k, _)| key > *k) {
-                        *best = Some((key, path));
+/// `(date, hour)` of an hourly file, see [`hourly_key`].
+pub(crate) type Key = (u32, u8);
+
+/// Every directory a walk could not read, each once, and why.
+type Unread = Vec<(PathBuf, std::io::Error)>;
+
+/// Calls `found` for every hourly file under `dir`. A directory it cannot
+/// read does not hide the files in the others: the walk goes on, and its
+/// first error is kept in `unread`. What is not there is no error: the
+/// node has not created its output directory yet, or a directory was deleted
+/// between its listing and the look into it.
+fn walk(dir: &Path, depth: usize, found: &mut dyn FnMut(Key, PathBuf), unread: &mut Unread) {
+    let mut error = None;
+    let mut failed = |e: std::io::Error| {
+        if e.kind() != std::io::ErrorKind::NotFound && error.is_none() {
+            error = Some(e);
+        }
+    };
+    let mut dirs = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry.and_then(|e| Ok((e.file_type()?, e.path()))) {
+                    Ok((ty, path)) if ty.is_dir() => dirs.push(path),
+                    Ok((ty, path)) if ty.is_file() => {
+                        if let Some(key) = hourly_key(&path) {
+                            found(key, path);
+                        }
                     }
+                    Ok(_) => {}
+                    Err(e) => failed(e),
                 }
             }
         }
-        Ok(())
+        Err(e) => failed(e),
     }
-    let mut best = None;
-    match walk(root, 1, &mut best) {
-        Ok(()) => Ok(best.map(|(_, p)| p)),
-        // The node has not created its output directory yet.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    unread.extend(error.map(|e| (dir.to_path_buf(), e)));
+    if depth < MAX_DEPTH {
+        for sub in dirs {
+            walk(&sub, depth + 1, found, unread);
+        }
+    }
+}
+
+/// The newest hourly file anywhere under `root`, by [`hourly_key`]
+/// (numeric, so hour `10` is newer than hour `9`). `Ok(None)` when none.
+pub fn newest_hourly_file(root: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut best: Option<(Key, PathBuf)> = None;
+    let mut unread = Vec::new();
+    walk(
+        root,
+        1,
+        &mut |key, path| {
+            if best.as_ref().is_none_or(|(k, _)| key > *k) {
+                best = Some((key, path));
+            }
+        },
+        &mut unread,
+    );
+    match unread.into_iter().next() {
+        Some((_, e)) => Err(e),
+        None => Ok(best.map(|(_, p)| p)),
+    }
+}
+
+/// Every hourly file under `root` newer than `after` (all when `None`),
+/// oldest first, and every directory that could not be read.
+pub(crate) fn hourly_files_after(root: &Path, after: Option<Key>) -> (Vec<(Key, PathBuf)>, Unread) {
+    let mut files = Vec::new();
+    let mut unread = Vec::new();
+    walk(
+        root,
+        1,
+        &mut |key, path| {
+            if after.is_none_or(|a| key > a) {
+                files.push((key, path));
+            }
+        },
+        &mut unread,
+    );
+    files.sort_unstable();
+    (files, unread)
+}
+
+/// The oldest hourly file newer than `after`.
+fn next_hourly_file(root: &Path, after: Option<Key>) -> std::io::Result<Option<PathBuf>> {
+    let (files, unread) = hourly_files_after(root, after);
+    match unread.into_iter().next() {
+        Some((_, e)) => Err(e),
+        None => Ok(files.into_iter().next().map(|(_, p)| p)),
     }
 }
 
@@ -223,7 +282,8 @@ const BUF: usize = 64 * 1024;
 /// [`NodeTailer::backlogged`] is true.
 pub const MAX_READS_PER_POLL: usize = 16;
 
-/// Follows the newest hourly file under a root directory.
+/// Follows the hourly files under a root directory: from the newest one at
+/// the first poll, then every later one in order.
 #[derive(Debug)]
 pub struct NodeTailer {
     root: PathBuf,
@@ -338,8 +398,10 @@ impl NodeTailer {
     /// current file has been read to its end. When the walk finds a newer
     /// file, the old one is read to its end once more before the switch, so
     /// what the node appended to it up to the moment the new file was seen
-    /// is kept. (What it appends to the old file after that is not read:
-    /// the node is taken to finish a file before it starts the next.) Every other poll is `read` calls on the open
+    /// is kept. When several newer files exist, each look switches to the
+    /// oldest of them, so none is left out. (What the node appends to the
+    /// old file after that is not read: the node is taken to finish a file
+    /// before it starts the next.) Every other poll is `read` calls on the open
     /// file and nothing else: it does not allocate, lines being parsed in
     /// place from the read buffer or the splitter's reserved buffer.
     pub fn poll_into<S: ObservationSink + ?Sized>(
@@ -347,14 +409,20 @@ impl NodeTailer {
         clock: &mut dyn FnMut() -> u64,
         sink: &mut S,
     ) -> std::io::Result<()> {
-        self.poll_into_with(clock, sink, newest_hourly_file)
+        let start = !self.polled;
+        let after = self.current.as_ref().map(|c| c.key);
+        self.poll_into_with(clock, sink, |root| {
+            if start {
+                newest_hourly_file(root)
+            } else {
+                next_hourly_file(root, after)
+            }
+        })
     }
 
-    /// [`Self::poll_into`] with the look for the newest hourly file under
-    /// the root supplied by the caller. `find` is called at most once, and
-    /// only by a poll that rescans; [`Self::poll_into`] passes
-    /// [`newest_hourly_file`]. Tests use it to act at the exact point of the
-    /// look.
+    /// [`Self::poll_into`] with the look for the hourly file to switch to
+    /// supplied by the caller. `find` is called at most once, and only by a
+    /// poll that rescans. Tests use it to act at the exact point of the look.
     ///
     /// Not a stable part of the API: it is public only so the integration
     /// tests can reach it, and may change or go without notice.
@@ -377,7 +445,15 @@ impl NodeTailer {
             // rescan that is due stays due.
             return Ok(());
         }
-        self.finish_switch();
+        if matches!(self.switch, SwitchState::Reading(_)) {
+            // The next file may wait already, and switching to it would
+            // overwrite this report: the caller gets to take it first. A due
+            // rescan and a held file stay for the next poll, which
+            // `backlogged` asks for at once.
+            self.finish_switch();
+            self.backlogged = true;
+            return Ok(());
+        }
         let first = !self.polled;
         let walk = if self.arrivals.is_some() {
             // The scout walks; this thread only does so before it has
@@ -479,6 +555,12 @@ impl NodeTailer {
                 }
             }
         }
+        if first {
+            // Tells the scout what is history: it hands over nothing before.
+            if let Some(a) = &self.arrivals {
+                a.started(self.current.as_ref().map(|c| c.key));
+            }
+        }
         Ok(())
     }
 
@@ -537,7 +619,8 @@ impl NodeTailer {
     }
 
     /// The most recent switch to a file that was not yet reported, once the
-    /// new file has been read to its end, if any.
+    /// new file has been read to its end, if any. Call it after every poll:
+    /// the next switch overwrites a report that was not taken.
     pub fn take_switch(&mut self) -> Option<Switch> {
         let SwitchState::Ready(sw) = self.switch else {
             return None;
@@ -553,8 +636,19 @@ impl NodeTailer {
         }
     }
 
+    /// The files the scout handed over that no poll has switched to, oldest
+    /// first: at most one held here and one in the slot. For the end of a
+    /// capture, once the scout's thread has ended: they are not read any
+    /// more, see [`Scout::hand_back`](crate::Scout::hand_back).
+    pub fn take_unstarted(&mut self) -> Vec<PathBuf> {
+        let held = self.held.take().map(|c| c.path);
+        let slot = self.arrivals.as_mut().and_then(Arrivals::pop);
+        held.into_iter().chain(slot.map(|f| f.path)).collect()
+    }
+
     /// True when the last [`Self::poll`] stopped at its read budget with
-    /// data possibly still waiting: poll again without sleeping.
+    /// data possibly still waiting, or ended early so that
+    /// [`Self::take_switch`] can be called: poll again without sleeping.
     #[must_use]
     pub fn backlogged(&self) -> bool {
         self.backlogged

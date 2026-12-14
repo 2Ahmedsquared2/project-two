@@ -35,6 +35,12 @@ pub enum SignError {
     /// The ECDSA backend refused to sign.
     #[error("ecdsa: {0}")]
     Ecdsa(String),
+    /// An order with price 0.
+    #[error("order price is 0")]
+    ZeroPrice,
+    /// An order with size 0 that is not reduce-only.
+    #[error("order size is 0 and the order is not reduce-only")]
+    ZeroSize,
 }
 
 /// An Ethereum-style recoverable signature.
@@ -181,6 +187,9 @@ impl Signer {
     }
 
     /// Sign an L1 action exactly as the SDK's `sign_l1_action`.
+    ///
+    /// Refuses an order with price 0, and one with size 0 unless it is
+    /// reduce-only (there, size 0 means the whole position).
     pub fn sign_l1(
         &self,
         network: Network,
@@ -189,6 +198,14 @@ impl Signer {
         vault: Option<&[u8; 20]>,
         expires_after: Option<u64>,
     ) -> Result<SignedAction, SignError> {
+        if let Action::Order(o) = action {
+            if o.px.units() == 0 {
+                return Err(SignError::ZeroPrice);
+            }
+            if o.sz.units() == 0 && !o.reduce_only {
+                return Err(SignError::ZeroSize);
+            }
+        }
         let cid = connection_id(action, nonce, vault, expires_after)?;
         let digest = self.agent_digest(network, &cid);
         let sig = self.key.sign_recoverable(&digest)?;

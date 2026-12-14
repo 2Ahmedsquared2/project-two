@@ -14,6 +14,11 @@ order book only, with no margin, balances or account limits, and can reproduce
 at most 106 of 2,000 real blocks. A time from it is not comparable with
 native's. This page makes no speed claim.
 
+Host session 1 ([SESSION1.md](SESSION1.md)) does not change that. It records
+native and runs nothing of ours. A comparison needs both sides on one machine, so
+it is not part of that session, and a replay of the recording on another machine
+is void as a comparison (rule 2 below).
+
 The rules below are fixed before anyone measures. A change to one is a commit
 to this page with its reason, made before the run it applies to. Changing a
 rule after seeing that run's times voids the run.
@@ -88,6 +93,10 @@ A block counts only if all of these hold:
    stretch. The next one starts only at a later native snapshot our whole
    state was seeded from or found equal to.
 
+A height that native recorded twice, as it may after a restart, has no native
+sample: which of its two times is the right one cannot be told. It leaves both
+columns and is named, and it lowers the coverage.
+
 A missing native record is a mismatch, and a check that compared nothing is a
 failure. A block that does not count gets no sample in either column and is
 listed under its first cause. State checks on top of the per-block ones: the
@@ -128,27 +137,57 @@ Peak and burst can share blocks. All counted blocks together are a separate
 row.
 
 - A bin needs at least 200 counted blocks, each with a native time. Under 200,
-  or at zero, it reads "not measured". Peak is 1 % of the window, so the window
-  needs at least 20,000 blocks, and more when not all of them count.
+  or at zero, it reads "not measured". The floor counts different blocks, so
+  running the same blocks in more passes does not reach it.
+- Bin sizes round down. Peak is 1 % of the window, so the window (the blocks
+  after the warm-up) needs at least 20,000 blocks, and more when not all of
+  them count. Burst is 1 % of the seconds that hold a block: at 70 ms a second
+  holds 14 or 15 blocks, so 200 blocks need 14 or 15 such seconds and the
+  window 1,500 seconds to be sure, about 21,500 blocks. Of two seconds with
+  equal load the earlier one is taken.
 - Each row gives n, median, p90, p99, worst and mean for both columns over the
   same heights. Percentiles are nearest-rank. At n = 200 only two samples lie
   above p99, so n is always printed beside it.
 
 ### Our passes
 
-- **Headline: one paced pass.** Each counted block runs once, in a process
-  that has never run it, fed at the recorded gaps between block times (about
-  70 ms), after warm-up on blocks outside the window. Native runs each block
-  once, with idle time in between; this is the same schedule. How the thread
-  waits between blocks (spin or sleep) is stored with the run.
+- **Headline: one paced pass** (`--paced spin|sleep`), run before the prewarm
+  and the pooled passes. Each counted block runs once, in a process that has
+  never executed it, fed at the recorded gaps between block times (about
+  70 ms). Native runs each block once, with idle time in between; this is the
+  same schedule. Loading does decode every line once, to check that it lines up
+  with native's files, so the decoder has seen each block; the engine has not.
+- **Its warm-up** is the first `--window-blocks` blocks of the same pass, run
+  through the same engine on the same schedule, so the state at the first
+  counted block is right and no block runs twice. They are in no bin. The run
+  is refused with 0 warm-up blocks, or with no block left after them.
+- **Its schedule** is fixed from the first block: a late block does not move
+  the ones after it. How late each block was released is stored (`lag_ns`), and
+  the report gives the number over 1 ms late and the worst. Lateness is printed
+  beside the execution time and never added to it.
+- **Reading** the next block from its file happens between blocks, after the
+  timers stop, so the caches the engine uses can be colder than with every block
+  in memory. A read that takes longer than the gap shows as `lag_ns` of the next
+  block, not as execution time.
+- **Its wait** (spin or sleep) has no default and is printed in the report.
+- **What it counts**: a block that was reproduced, after the warm-up, with no
+  resync before it in the run, in an `hl-exec` run seeded from a native
+  snapshot with no skipped order. The tool cannot confirm the state again in
+  the middle of a run, so the first resync ends the counting, also when it
+  falls in the warm-up. Without a seed, or with `null` or `echo`, no block
+  counts.
 - **Second row: pooled passes**, always labelled as such, never the headline.
   They run the same blocks repeatedly, which warms our caches in a way native
-  never gets. The next two bullets apply to this row.
-- **Warm-up**: gate steps pin (hot thread on its own core), mlock
+  never gets. They take no sample after a resync either. The next two bullets
+  apply to this row; pin, mlock and load come before the paced pass too.
+- **Warm-up of the pooled passes**: gate steps pin (hot thread on its own core), mlock
   (`--require-mlock` on the bench host: RLIMIT_MEMLOCK must be unlimited, or
   the gate fails), load, prewarm (`--prewarm-passes`, default 2 full untimed
   passes); then `--window-blocks` blocks at the start of every counted pass
-  are warm-up.
+  are warm-up. A step passes only after it ran. A step the run did not ask for
+  (no `--core`, no `--require-mlock`, `--prewarm-passes 0`) is not a gate step:
+  `warm.txt` lists it as not requested or not required. A failed pin or
+  required mlock ends the run with exit 1 before the prewarm.
 - **Passes**: at least 5 counted passes (`--passes`, default 10), each with a
   fresh engine; worst case reported as the range of per-pass maxima. Pass
   order is fixed. Native is not alternated with ours: it ran each block once,
@@ -184,16 +223,38 @@ kept and listed with the reason.
 ### Stored per run
 
 `report.txt`, `blocks.csv` (pass, height, phase, reproduced, actions, exec_ns,
-parse_exec_ns), native's `apply_duration` per height, `warm.txt` (gate report,
+parse_exec_ns) for the pooled passes, `paced.csv` (height, block_time_ns,
+actions, counted, lag_ns, exec_ns, parse_exec_ns, native_apply_ns; the window
+only, native's column empty where it has no time), `warm.txt` (gate report,
 pin, mlock outcome), host captures, git SHA, `hl-node` binary sha256 and
 version at start and end, native's flag line, input file names and sha256.
 
 ### What the tools do not do yet
 
-`p2-node replay` today runs only the pooled passes. It has no paced pass, load
-bins, 200-sample floor, join with native's times, fills check, seed state or
-end-state check, and it still counts blocks after a resync. It prints every
-speed row as not like-for-like, which is right until these exist.
+`p2-node replay` runs the paced pass, the load bins with the 200-block floor,
+the join with native's times, the seed and the whole-book end check. Missing:
+
+- **Fills**: ours are not compared with `node_fills`, so rule 3 of "Which
+  blocks count" is not checked and the report says so.
+- **The catch-up row.**
+- **Account state**: not modelled, so not compared either.
+- **The cause list**: blocks that do not count are a number per bin, and a 0 in
+  `paced.csv`, without the first cause.
+- What `apply_duration` covers, native's build and its flags are not read by
+  the tool. The report names them as not checked.
+
+The coverage printed under the bins is blocks that count and have a native time,
+over all blocks of the window. Under 99 %, or without `--native-times`, the
+table carries "NOT a like-for-like claim". No report says "faster".
+
+The end check runs the blocks once more, untimed, from the same start and
+compares that book. It is not the book of the paced pass itself.
+
+The number of warm-up blocks for a counted run is 100 (`--window-blocks 100`),
+and the window of session 1 is sized for it: 20,100 blocks, so that 20,000 are
+left after the warm-up. Fixed on 2026-12-14, before any run it applies to.
+20,000 fill the peak bin only when nearly every block counts, and may be too few
+for the burst bin (above). Such a bin reads "not measured".
 
 ### Other latency pages measure other things
 
@@ -220,6 +281,14 @@ anyone.
 - Prewarm uses a different synthetic block set (seed 99) than the measured
   one (seed 11), so the measured blocks are never seen before; the book is
   reset after prewarm.
+- A trial prints its samples or none: a measured or prewarm set that is empty,
+  has a line that does not decode, a height with no native diffs, a diff that
+  cannot be applied (price, size, side, or refused by the book), or a block
+  time other than its diffs' ends the trial with exit 1 and no CSV line.
+  `--prewarm 0` with a configuration that prewarms is a usage error (exit 2).
+- Each file's first block is height H + 1. H is 0, as `gen` writes it, unless
+  `--snapshot-height` (measured set) or `--prewarm-snapshot-height` (prewarm
+  set) gives another.
 - Reported per configuration: event 0, events 1-9, events 0..N-1 (p50, p90,
   p99, max over all trials' samples) plus per-trial `getrusage(RUSAGE_THREAD)`
   minor/major faults and involuntary switches over the measured window.

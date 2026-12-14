@@ -3,22 +3,41 @@
 //! Translates decoded block actions into `hl-exec`'s typed legs, and its
 //! outcome back into native's response JSON and raw book diff schema.
 //!
-//! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping: "na"`),
-//! `cancel`, `cancelByCloid`, `noop`. Everything else, and any action with
-//! a leg the engine rejected or could not model, is [`ActionResult::Unsupported`]:
-//! no rejection string is guessed, so such a block never counts as reproduced.
+//! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
+//! or `{"p": N}`, no builder), `modify`, `batchModify`, `cancel`,
+//! `cancelByCloid`, `noop`. Everything else, and any action with a leg the
+//! engine rejected for a reason whose native text is not recorded, is
+//! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
+//! block never counts as reproduced. Texts and shapes come from recorded
+//! blocks 1256340001.. (counts are in the tests and the PR).
+//!
+//! Blocks run in native's in-block order: [`Engine::execute_block_bundled`]
+//! gets the bundle lengths and the engine runs three passes per bundle (ALO
+//! and modify, then cancel, then GTC/IOC). [`Engine::execute_block`] keeps the
+//! order given.
 //!
 //! Known gaps (each makes blocks Unsupported or divergent, never falsely
-//! reproduced): no in-block reordering by bundle (`execute_block_bundled`
-//! needs bundle lengths the contract does not pass), no seed book (callers
-//! resync from native diffs), no signer recovery (native's `user` is used),
-//! and translation allocates per block (timing here is not a speed claim).
+//! reproduced): without `from_snapshot` no seed book (callers resync from native diffs), no signer
+//! recovery (native's `user` is used), and translation allocates per block
+//! (timing here is not a speed claim).
+//!
+//! Two more gaps after a resync, because `Engine::resync` gets only native's
+//! raw book diffs, which carry neither fact:
+//! - No cloids: an order that native's diffs add is not found by a later
+//!   `cancelByCloid`, so that block is Unsupported.
+//! - The oid counter is one past the largest oid that came to rest. Oids
+//!   native spent on later legs that did not rest (IOC, rejects) are missing
+//!   from it, so later oids can be too low and their blocks diverge.
+//!
+//! Closing them needs the block's order statuses or responses in the contract.
 
 use hl_exec::{
-    Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, Oid, OrderRef, OrderReq,
-    OrderStatus, Px, Side, Sz, Tif, User,
+    Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, ModifyReq, Oid, OrderRef,
+    OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, User,
 };
 use hl_node_convert::node::{BookDiff, DiffKind, NodeSide};
+use hl_node_convert::snapshot::{L4Snapshot, SnapshotOrder};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde_json::{json, Value};
@@ -26,7 +45,7 @@ use serde_json::{json, Value};
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 
 /// Static price and size grid of one asset (from the public `meta`).
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetGrid {
     /// Hyperliquid asset index.
@@ -44,13 +63,20 @@ pub struct AssetGrid {
 pub struct HlExecEngine {
     inner: hl_exec::Engine,
     grids: Vec<AssetGrid>,
-    /// Native diffs `resync` could not apply (the engine state is then unspecified).
+    /// Blocks whose native diffs `resync` could not apply. The engine is then
+    /// at the start of that block, or, when a diff could not be converted
+    /// (unknown coin, off the grid, no side), as `execute_block` left it.
     pub resync_errors: u64,
+    /// A resync added orders without their cloids: a refused `cancelByCloid`
+    /// may only mean "cloid unknown", so its text is not produced.
+    cloids_lossy: bool,
 }
 
 enum Plan {
     Order(User, Vec<OrderReq>),
     Cancel(User, Vec<CancelReq>, &'static str),
+    /// `modify` (`false`) or `batchModify` (`true`).
+    Modify(User, Vec<ModifyReq>, bool),
     Noop,
     Unsupported,
 }
@@ -64,6 +90,7 @@ impl HlExecEngine {
             inner: hl_exec::Engine::new(&assets, Capacity::default(), EngineConfig::default()),
             grids: grids.to_vec(),
             resync_errors: 0,
+            cloids_lossy: false,
         }
     }
 
@@ -97,20 +124,41 @@ impl HlExecEngine {
         match a.action_type {
             "noop" => Plan::Noop,
             "order" => {
-                if v.get("grouping").and_then(Value::as_str) != Some("na") {
+                // A builder fee is not modelled (only fees; not confirmed).
+                if v.get("builder").is_some() {
                     return Plan::Unsupported;
                 }
+                let Some(priority) = priority_of(v.get("grouping")) else {
+                    return Plan::Unsupported;
+                };
                 let Some(legs) = v.get("orders").and_then(Value::as_array) else {
                     return Plan::Unsupported;
                 };
                 let mut out = Vec::with_capacity(legs.len());
                 for o in legs {
-                    match self.leg(o) {
+                    match self.leg(o, priority) {
                         Some(l) => out.push(l),
                         None => return Plan::Unsupported,
                     }
                 }
                 Plan::Order(user, out)
+            }
+            "modify" => match self.modify_leg(v) {
+                Some(m) => Plan::Modify(user, vec![m], false),
+                None => Plan::Unsupported,
+            },
+            "batchModify" => {
+                let Some(ms) = v.get("modifies").and_then(Value::as_array) else {
+                    return Plan::Unsupported;
+                };
+                let mut out = Vec::with_capacity(ms.len());
+                for m in ms {
+                    match self.modify_leg(m) {
+                        Some(l) => out.push(l),
+                        None => return Plan::Unsupported,
+                    }
+                }
+                Plan::Modify(user, out, true)
             }
             "cancel" | "cancelByCloid" => {
                 let by_cloid = a.action_type == "cancelByCloid";
@@ -145,7 +193,21 @@ impl HlExecEngine {
         }
     }
 
-    fn leg(&self, o: &Value) -> Option<OrderReq> {
+    /// `{"oid": <number or cloid string>, "order": <leg>}`; a modify carries
+    /// no grouping, so no priority fee.
+    fn modify_leg(&self, m: &Value) -> Option<ModifyReq> {
+        let target = match m.get("oid")? {
+            Value::Number(n) => OrderRef::Oid(Oid(n.as_u64()?)),
+            Value::String(c) => OrderRef::Cloid(parse_cloid(c)?),
+            _ => return None,
+        };
+        Some(ModifyReq {
+            target,
+            order: self.leg(m.get("order")?, 0)?,
+        })
+    }
+
+    fn leg(&self, o: &Value, priority: u64) -> Option<OrderReq> {
         let asset = u32::try_from(o.get("a")?.as_u64()?).ok()?;
         let g = self.grid(asset)?;
         if o.get("r")?.as_bool()? {
@@ -178,43 +240,78 @@ impl HlExecEngine {
             reduce_only: false,
             tif,
             cloid,
-            priority: 0,
+            priority,
             pre_reject: None,
             oid_hint: None,
         })
     }
 
-    fn leg_json(&self, leg: Option<&OrderReq>, asset: Asset, s: OrderStatus) -> Option<Value> {
+    /// One leg's status in native's shape. Every shape and text here was
+    /// read from recorded blocks (counts in the tests and the PR); a status
+    /// with no recorded shape is `None` (the action is then Unsupported).
+    fn leg_json(
+        &self,
+        leg: Option<&OrderReq>,
+        asset: Asset,
+        s: OrderStatus,
+        ctx: Ctx,
+    ) -> Option<Value> {
         let g = self.grid(asset)?;
         let cloid = leg.and_then(|l| l.cloid);
-        let mut v = match s {
-            OrderStatus::Placed {
-                oid,
-                filled,
-                notional,
-                rested,
-            } => {
-                if filled.0 == 0 {
-                    (rested.0 > 0).then(|| json!({"resting": {"oid": oid.0}}))
-                } else if rested.0 > 0 {
-                    None // partial fill + rest: native's shape not yet confirmed.
-                } else {
-                    let avg = u64::try_from(notional / u128::from(filled.0)).ok()?;
-                    Some(json!({"filled": {
-                        "totalSz": fmt_fixed(filled.0, g.sz_decimals, true),
-                        "avgPx": fmt_fixed(avg, g.px_decimals, true),
-                        "oid": oid.0}}))
-                }
+        let with_cloid = |mut inner: Value| {
+            if let Some(c) = cloid {
+                inner["cloid"] = json!(format!("0x{:032x}", c.0));
             }
-            OrderStatus::Cancelled => Some(json!("success")),
-            OrderStatus::Rejected(_) | OrderStatus::Unsupported => None,
-        }?;
-        if let (Some(c), Some(inner)) =
-            (cloid, v.as_object_mut().and_then(|m| m.values_mut().next()))
-        {
-            inner["cloid"] = json!(format!("0x{:032x}", c.0));
+            inner
+        };
+        match (ctx, s) {
+            // A leg that filled anything answers `filled` with the filled
+            // part, also when the rest then rests (10 of 10 recorded GTCs).
+            (
+                Ctx::Order,
+                OrderStatus::Placed {
+                    oid,
+                    filled,
+                    notional,
+                    ..
+                },
+            ) if filled.0 > 0 => {
+                let avg = u64::try_from(notional / u128::from(filled.0)).ok()?;
+                Some(json!({"filled": with_cloid(json!({
+                    "totalSz": fmt_fixed(filled.0, g.sz_decimals, true),
+                    "avgPx": fmt_fixed(avg, g.px_decimals, true),
+                    "oid": oid.0}))}))
+            }
+            // A modify leg that fills was never recorded: no guess.
+            (
+                Ctx::Order | Ctx::BatchModify,
+                OrderStatus::Placed {
+                    oid,
+                    filled,
+                    rested,
+                    ..
+                },
+            ) if filled.0 == 0 && rested.0 > 0 => {
+                Some(json!({"resting": with_cloid(json!({"oid": oid.0}))}))
+            }
+            (Ctx::Cancel, OrderStatus::Cancelled) => Some(json!("success")),
+            (Ctx::Order, OrderStatus::Rejected(RejectReason::AloWouldCross { bid, ask })) => {
+                let t = bbo_text(g, bid, ask)?;
+                Some(
+                    json!({"error": format!("Post only order would have immediately matched, bbo was {t}. asset={asset}")}),
+                )
+            }
+            (Ctx::Order, OrderStatus::Rejected(RejectReason::IocNoMatch)) => Some(json!({"error":
+                format!("Order could not immediately match against any resting orders. asset={asset}")})),
+            (Ctx::Cancel, OrderStatus::Rejected(RejectReason::UnknownOrder)) => {
+                Some(json!({"error":
+                format!("Order was never placed, already canceled, or filled. asset={asset}")}))
+            }
+            (Ctx::BatchModify, OrderStatus::Rejected(r)) => {
+                modify_refusal(g, r).map(|e| json!({"error": e}))
+            }
+            _ => None,
         }
-        Some(v)
     }
 
     fn diff_json(&self, d: &hl_exec::BookDiff) -> Option<BookDiff> {
@@ -247,8 +344,517 @@ impl HlExecEngine {
     }
 }
 
+/// The oid native assigns next, and where the number came from. Native's
+/// `l4Snapshots` does not hold the counter, so it is never guessed silently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextOid {
+    /// The counter.
+    pub oid: u64,
+    /// How it was obtained, printed in the report.
+    pub source: String,
+}
+
+impl NextOid {
+    /// An explicit input (`--seed-next-oid`).
+    #[must_use]
+    pub fn given(oid: u64) -> Self {
+        Self {
+            oid,
+            source: "given as input".into(),
+        }
+    }
+
+    /// The smallest oid native's own data shows in the first block that shows
+    /// any (a resting or filled status, or a `new` diff). Exact only when the
+    /// first oid the block spent is on one of those; oids spent on legs that
+    /// printed none (rejects) before it would make it too high, and the
+    /// report says "derived" so nobody reads it as read from the node.
+    #[must_use]
+    pub fn derive(blocks: &[crate::replay::ReplayBlock]) -> Option<Self> {
+        Self::derive_from(blocks)
+    }
+
+    /// [`NextOid::derive`] over blocks that are read one at a time; stops at
+    /// the first block that has an oid.
+    pub fn derive_from<B: std::borrow::Borrow<crate::replay::ReplayBlock>>(
+        blocks: impl IntoIterator<Item = B>,
+    ) -> Option<Self> {
+        blocks.into_iter().find_map(|b| {
+            let b = b.borrow();
+            let mut oids = Vec::new();
+            for r in b.native_responses() {
+                let st = r
+                    .pointer("/response/data/statuses")
+                    .and_then(Value::as_array);
+                for x in st.into_iter().flatten() {
+                    let o = x.get("resting").or_else(|| x.get("filled"));
+                    oids.extend(o.and_then(|o| o.get("oid")).and_then(Value::as_u64));
+                }
+            }
+            oids.extend(
+                b.native_diffs()
+                    .iter()
+                    .filter(|d| matches!(d.raw_book_diff, DiffKind::New { .. }))
+                    .map(|d| d.oid),
+            );
+            oids.into_iter().min().map(|oid| Self {
+                oid,
+                source: format!(
+                    "derived from block {} native data (smallest oid seen)",
+                    b.height()
+                ),
+            })
+        })
+    }
+}
+
+/// Native books with orders that the run does not model: no grid, and a coin
+/// outside main perps and spot. They are counted by kind and named in every
+/// verdict, never compared. A main perp or spot book with no grid is not one
+/// of these: it is a seed order we do not hold and an end difference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unmodelled {
+    /// Builder-deployed perps (`dex:COIN`), books.
+    pub builder_books: u64,
+    /// Their orders.
+    pub builder_orders: u64,
+    /// Outcome markets (`#N`), books.
+    pub outcome_books: u64,
+    /// Their orders.
+    pub outcome_orders: u64,
+}
+
+impl Unmodelled {
+    /// Counts `coin`'s book of `orders`; `false` when `coin` is a main perp
+    /// or a spot pair. Names:
+    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids>.
+    fn add(&mut self, coin: &str, orders: u64) -> bool {
+        let (b, o) = if coin.starts_with('#') {
+            (&mut self.outcome_books, &mut self.outcome_orders)
+        } else if coin.contains(':') {
+            (&mut self.builder_books, &mut self.builder_orders)
+        } else {
+            return false;
+        };
+        *b += u64::from(orders > 0);
+        *o += orders;
+        true
+    }
+
+    /// Orders of both kinds.
+    #[must_use]
+    pub fn orders(&self) -> u64 {
+        self.builder_orders + self.outcome_orders
+    }
+
+    /// The larger count of each kind, for two snapshots of one run.
+    #[must_use]
+    pub fn larger(self, o: Self) -> Self {
+        Self {
+            builder_books: self.builder_books.max(o.builder_books),
+            builder_orders: self.builder_orders.max(o.builder_orders),
+            outcome_books: self.outcome_books.max(o.outcome_books),
+            outcome_orders: self.outcome_orders.max(o.outcome_orders),
+        }
+    }
+
+    /// `"2 builder perp books with 3 orders, ..."`; `None` when there are none.
+    #[must_use]
+    pub fn to_text(&self) -> Option<String> {
+        let kinds = [
+            ("builder perp", self.builder_books, self.builder_orders),
+            ("outcome market", self.outcome_books, self.outcome_orders),
+        ];
+        let parts: Vec<String> = kinds
+            .iter()
+            .filter(|k| k.1 > 0)
+            .map(|(kind, b, o)| format!("{b} {kind} books with {o} orders"))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
+/// What loading a snapshot did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeedReport {
+    /// Snapshot height.
+    pub height: u64,
+    /// Orders loaded.
+    pub loaded: u64,
+    /// Trigger orders left out.
+    pub trigger: u64,
+    /// Reduce-only orders left out.
+    pub reduce_only: u64,
+    /// Orders of a main perp or spot pair with no grid left out.
+    pub unknown_coin: u64,
+    /// Books the run does not model, left out.
+    pub unmodelled: Unmodelled,
+    /// Orders whose price or size is off the grid or whose cloid is malformed.
+    pub unconvertible: u64,
+    /// Loaded orders with no known priority fee (ranked 0; the snapshot has none).
+    pub priority_unknown: u64,
+    /// The oid counter.
+    pub next_oid: u64,
+    /// Where it came from.
+    pub next_oid_source: String,
+}
+
+impl SeedReport {
+    /// Orders in the snapshot the engine does not hold.
+    #[must_use]
+    pub fn skipped(&self) -> u64 {
+        self.skipped_modelled() + self.unmodelled.orders()
+    }
+
+    /// Orders left out of books the run does model.
+    #[must_use]
+    pub fn skipped_modelled(&self) -> u64 {
+        self.trigger + self.reduce_only + self.unknown_coin + self.unconvertible
+    }
+
+    /// Report lines.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        format!(
+            "seed: snapshot height {}, orders loaded {}, not held {} (trigger {}, reduce-only {}, unknown coin {}, off grid {}, not modelled: {}), priority unknown {}\nseed: next oid {} ({})\n",
+            self.height, self.loaded, self.skipped(), self.trigger, self.reduce_only,
+            self.unknown_coin, self.unconvertible,
+            self.unmodelled.to_text().unwrap_or_else(|| "none".into()),
+            self.priority_unknown, self.next_oid,
+            self.next_oid_source
+        )
+    }
+}
+
+/// Result of comparing the whole book with a native snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndCheck {
+    /// Books compared (one per grid).
+    pub books: u64,
+    /// Native orders compared. 0 can pass: an empty native book was compared
+    /// with ours, which must be empty too. The count is always printed.
+    pub orders: u64,
+    /// Native books the run does not model, not compared.
+    pub unmodelled: Unmodelled,
+    /// Coins we have a grid for and native's snapshot does not list (a
+    /// delisted coin), with an empty book of ours: named, not compared, not a
+    /// failure. One with orders of ours is a difference instead.
+    pub not_in_native: Vec<String>,
+    /// The first difference, `None` when none was found.
+    pub difference: Option<String>,
+}
+
+impl EndCheck {
+    /// Passed only when at least one book was compared and none differed.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.books > 0 && self.difference.is_none()
+    }
+
+    /// What was not compared, in words; `None` when every book was.
+    #[must_use]
+    pub fn not_compared_text(&self) -> Option<String> {
+        not_compared(&self.unmodelled, &self.not_in_native)
+    }
+
+    /// Report line.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let head = format!(
+            "end check: {} books, {} orders compared",
+            self.books, self.orders
+        );
+        match (&self.difference, self.books) {
+            (None, 0) => format!("{head}; end check FAILED: no book was compared\n"),
+            (None, _) => match self.not_compared_text() {
+                None => format!("{head}; end check passed: whole book equals native's\n"),
+                Some(u) => format!(
+                    "{head}; end check passed: every compared book equals native's; NOT compared: {u}\n"
+                ),
+            },
+            (Some(d), _) => format!("{head}; end check FAILED: first difference: {d}\n"),
+        }
+    }
+}
+
+/// The books a run did not compare, named: those it does not model and the
+/// coins native's snapshot does not list. `None` when there are none.
+#[must_use]
+pub fn not_compared(unmodelled: &Unmodelled, not_in_native: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = unmodelled.to_text().into_iter().collect();
+    if !not_in_native.is_empty() {
+        parts.push(format!(
+            "not in native's snapshot: {}",
+            not_in_native.join(", ")
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// `(price ticks, oid, user, size lots)` of one order.
+type Row = (u64, u64, User, u64);
+
+impl HlExecEngine {
+    /// Starts from native's `l4Snapshots` at `snapshot_height`: every
+    /// resting order with its cloid, placement time and queue place (each
+    /// side in the listed order), and the oid counter `next`. Trigger and
+    /// reduce-only orders and orders of a coin with no grid are not held;
+    /// they are counted in the report, never dropped silently.
+    ///
+    /// # Errors
+    /// The snapshot's height is not `snapshot_height`, or the engine refuses
+    /// the load (duplicate oid, counter not above every resting oid).
+    pub fn from_snapshot(
+        grids: &[AssetGrid],
+        snap: &L4Snapshot,
+        snapshot_height: u64,
+        next: &NextOid,
+    ) -> Result<(Self, SeedReport), String> {
+        if snap.height != snapshot_height {
+            return Err(format!(
+                "seed snapshot is at height {}, --snapshot-height is {snapshot_height}",
+                snap.height
+            ));
+        }
+        let mut rep = SeedReport {
+            height: snap.height,
+            next_oid: next.oid,
+            next_oid_source: next.source.clone(),
+            ..SeedReport::default()
+        };
+        let mut orders = Vec::new();
+        for book in &snap.books {
+            let g = grids.iter().find(|g| g.coin == book.coin);
+            let n = u64::try_from(book.bids.len() + book.asks.len()).unwrap_or(u64::MAX);
+            if g.is_none() && rep.unmodelled.add(&book.coin, n) {
+                continue;
+            }
+            for (listed, list) in [(Side::Bid, &book.bids), (Side::Ask, &book.asks)] {
+                for o in list {
+                    let Some(g) = g else {
+                        rep.unknown_coin += 1;
+                        continue;
+                    };
+                    if o.is_trigger {
+                        rep.trigger += 1;
+                    } else if o.reduce_only {
+                        rep.reduce_only += 1;
+                    } else if let Some(r) = resting_of(g, o, listed) {
+                        orders.push(r);
+                    } else {
+                        rep.unconvertible += 1;
+                    }
+                }
+            }
+        }
+        rep.loaded = u64::try_from(orders.len()).unwrap_or(u64::MAX);
+        rep.priority_unknown = rep.loaded;
+        let assets: Vec<Asset> = grids.iter().map(|g| g.asset).collect();
+        let inner = hl_exec::Engine::from_l4_snapshot(
+            &assets,
+            orders,
+            Some(Oid(next.oid)),
+            Capacity::default(),
+            EngineConfig::default(),
+        )
+        .map_err(|e| format!("seed load: {e:?}"))?;
+        let e = Self {
+            inner,
+            grids: grids.to_vec(),
+            resync_errors: 0,
+            cloids_lossy: false,
+        };
+        Ok((e, rep))
+    }
+
+    /// Compares every grid's whole book, queue order included, with `snap`.
+    /// `last_height` is the last replayed height; a snapshot at another
+    /// height is a difference. A native main perp or spot book with no grid
+    /// that has orders is a difference too: it was not compared. Other books
+    /// with no grid are counted in [`EndCheck::unmodelled`].
+    #[must_use]
+    pub fn end_check(&self, snap: &L4Snapshot, last_height: Option<u64>) -> EndCheck {
+        let mut c = EndCheck::default();
+        if last_height != Some(snap.height) {
+            c.difference = Some(format!(
+                "end snapshot is at height {}, last replayed height is {last_height:?}",
+                snap.height
+            ));
+            return c;
+        }
+        for g in &self.grids {
+            let native = snap.book(&g.coin);
+            if native.is_none() {
+                // Delisted or not listed by native: we cannot compare it. An
+                // empty book of ours is named; one with orders is a difference.
+                let held: usize = self.inner.book(g.asset).map_or(0, |b| {
+                    [Side::Bid, Side::Ask]
+                        .into_iter()
+                        .flat_map(|s| b.levels(s).map(move |p| b.queue(s, p).count()))
+                        .sum()
+                });
+                if held == 0 {
+                    c.not_in_native.push(g.coin.clone());
+                } else if c.difference.is_none() {
+                    c.difference = Some(format!(
+                        "{}: not in native's snapshot, and our book holds {held} orders: cannot show they match",
+                        g.coin
+                    ));
+                }
+                continue;
+            }
+            for (side, name) in [(Side::Bid, "bid"), (Side::Ask, "ask")] {
+                let theirs: Vec<Row> = native
+                    .map(|b| if side == Side::Bid { &b.bids } else { &b.asks })
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| !o.is_trigger)
+                    .filter_map(|o| row_of(g, o))
+                    .collect();
+                let raw = native
+                    .map(|b| if side == Side::Bid { &b.bids } else { &b.asks })
+                    .map_or(0, |l| l.iter().filter(|o| !o.is_trigger).count());
+                c.orders += u64::try_from(raw).unwrap_or(u64::MAX);
+                if theirs.len() != raw && c.difference.is_none() {
+                    c.difference =
+                        Some(format!("{} {name}: a native order is off the grid", g.coin));
+                }
+                // Native's own order within each price, stable by price.
+                let mut by_px: BTreeMap<u64, Vec<Row>> = BTreeMap::new();
+                for r in theirs {
+                    by_px.entry(r.0).or_default().push(r);
+                }
+                let theirs: Vec<Row> = by_px.into_values().flatten().collect();
+                let mut ours: Vec<Row> = Vec::new();
+                if let Some(b) = self.inner.book(g.asset) {
+                    let mut pxs: Vec<Px> = b.levels(side).collect();
+                    pxs.sort_by_key(|p| p.0);
+                    for p in pxs {
+                        ours.extend(b.queue(side, p).map(|n| (n.px.0, n.oid.0, n.user, n.sz.0)));
+                    }
+                }
+                if c.difference.is_none() {
+                    c.difference = first_difference(&g.coin, name, g, &ours, &theirs);
+                }
+            }
+            c.books += 1;
+        }
+        for b in &snap.books {
+            let n = b
+                .bids
+                .iter()
+                .chain(&b.asks)
+                .filter(|o| !o.is_trigger)
+                .count();
+            if n == 0 || self.grids.iter().any(|g| g.coin == b.coin) {
+                continue;
+            }
+            let orders = u64::try_from(n).unwrap_or(u64::MAX);
+            if !c.unmodelled.add(&b.coin, orders) && c.difference.is_none() {
+                c.difference = Some(format!(
+                    "{}: {n} native orders in a book with no grid, not compared",
+                    b.coin
+                ));
+            }
+        }
+        c
+    }
+
+    /// Orders loaded or resynced in with no known priority fee.
+    #[must_use]
+    pub fn priority_unknown(&self) -> u64 {
+        self.inner.priority_unknown()
+    }
+}
+
+fn row_of(g: &AssetGrid, o: &SnapshotOrder) -> Option<Row> {
+    Some((
+        parse_fixed(&o.limit_px, g.px_decimals)?,
+        o.oid,
+        parse_user(&o.user)?,
+        parse_fixed(&o.sz, g.sz_decimals)?,
+    ))
+}
+
+fn resting_of(g: &AssetGrid, o: &SnapshotOrder, side: Side) -> Option<RestingOrder> {
+    let (px, oid, user, sz) = row_of(g, o)?;
+    let cloid = match &o.cloid {
+        None => None,
+        Some(c) => Some(parse_cloid(c)?),
+    };
+    Some(RestingOrder {
+        asset: g.asset,
+        user,
+        oid: Oid(oid),
+        side,
+        px: Px(px),
+        sz: Sz(sz),
+        cloid,
+        t_ms: o.timestamp_ms.unwrap_or(0),
+        prio: None,
+    })
+}
+
+fn first_difference(
+    coin: &str,
+    side: &str,
+    g: &AssetGrid,
+    ours: &[Row],
+    theirs: &[Row],
+) -> Option<String> {
+    let show = |r: Option<&Row>| {
+        r.map_or("none".to_owned(), |r| {
+            format!(
+                "oid {} px {} sz {} user {}",
+                r.1,
+                fmt_fixed(r.0, g.px_decimals, false),
+                fmt_fixed(r.3, g.sz_decimals, false),
+                fmt_user(r.2)
+            )
+        })
+    };
+    let i = (0..ours.len().max(theirs.len())).find(|&i| ours.get(i) != theirs.get(i))?;
+    Some(format!(
+        "{coin} {side} position {i} (of ours {}, native {}): ours {}, native {}",
+        ours.len(),
+        theirs.len(),
+        show(ours.get(i)),
+        show(theirs.get(i))
+    ))
+}
+
 impl Engine for HlExecEngine {
     fn execute_block(&mut self, block_time_ns: u64, actions: &[UserAction<'_>]) -> BlockOutcome {
+        self.run_block(block_time_ns, actions, None)
+    }
+
+    fn execute_block_bundled(
+        &mut self,
+        block_time_ns: u64,
+        actions: &[UserAction<'_>],
+        bundle_lens: &[u32],
+    ) -> BlockOutcome {
+        self.run_block(block_time_ns, actions, Some(bundle_lens))
+    }
+
+    fn resync(&mut self, _height: u64, native_diffs: &[BookDiff]) {
+        self.resync_diffs(native_diffs);
+    }
+
+    fn resync_errors(&self) -> u64 {
+        self.resync_errors
+    }
+}
+
+impl HlExecEngine {
+    /// `bundle_lens`: `None` runs the actions in the order given; `Some`
+    /// runs native's three passes inside each bundle.
+    fn run_block(
+        &mut self,
+        block_time_ns: u64,
+        actions: &[UserAction<'_>],
+        bundle_lens: Option<&[u32]>,
+    ) -> BlockOutcome {
         let plans: Vec<Plan> = actions.iter().map(|a| self.plan(a)).collect();
         let typed: Vec<hl_exec::UserAction<'_>> = plans
             .iter()
@@ -261,15 +867,21 @@ impl Engine for HlExecEngine {
                     user: *u,
                     cancels: c,
                 },
+                Plan::Modify(u, m, _) => hl_exec::UserAction::Modify {
+                    user: *u,
+                    modifies: m,
+                },
                 Plan::Noop => hl_exec::UserAction::Noop,
                 Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
             })
             .collect();
         let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
-        let out = self
-            .inner
-            .execute_block_with_expiry(block_time_ns / 1_000_000, &typed, &expiry)
-            .clone();
+        let ms = block_time_ns / 1_000_000;
+        let out = match bundle_lens {
+            None => self.inner.execute_block_with_expiry(ms, &typed, &expiry),
+            Some(l) => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
+        }
+        .clone();
         let mut results = Vec::with_capacity(actions.len());
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
@@ -277,6 +889,7 @@ impl Engine for HlExecEngine {
             let legs_n = match p {
                 Plan::Order(_, l) => l.len(),
                 Plan::Cancel(_, l, _) => l.len(),
+                Plan::Modify(_, l, _) => l.len(),
                 _ => st.len(),
             };
             let res = match p {
@@ -288,15 +901,39 @@ impl Engine for HlExecEngine {
                 Plan::Order(_, legs) => legs
                     .iter()
                     .zip(st)
-                    .map(|(l, s)| self.leg_json(Some(l), l.asset, *s))
+                    .map(|(l, s)| self.leg_json(Some(l), l.asset, *s, Ctx::Order))
                     .collect::<Option<Vec<_>>>()
                     .map(|s| json!({"status": "ok", "response": {"type": "order", "data": {"statuses": s}}})),
                 Plan::Cancel(_, legs, ty) => legs
                     .iter()
                     .zip(st)
-                    .map(|(l, s)| self.leg_json(None, l.asset, *s))
+                    .map(|(l, s)| {
+                        let lost = self.cloids_lossy && matches!(l.target, OrderRef::Cloid(_));
+                        if lost && matches!(s, OrderStatus::Rejected(_)) {
+                            return None;
+                        }
+                        self.leg_json(None, l.asset, *s, Ctx::Cancel)
+                    })
                     .collect::<Option<Vec<_>>>()
                     .map(|s| json!({"status": "ok", "response": {"type": ty, "data": {"statuses": s}}})),
+                // One leg; a success is `default` whatever it placed (2,068 of
+                // 2,087 recorded), a refusal is an action-level error.
+                Plan::Modify(_, legs, false) => match (legs.first(), st.first()) {
+                    (Some(_), Some(OrderStatus::Placed { .. })) if legs.len() == 1 => {
+                        Some(json!({"status": "ok", "response": {"type": "default"}}))
+                    }
+                    (Some(l), Some(OrderStatus::Rejected(r))) if legs.len() == 1 => self
+                        .grid(l.order.asset)
+                        .and_then(|g| modify_refusal(g, *r))
+                        .map(|e| json!({"status": "err", "response": e})),
+                    _ => None,
+                },
+                Plan::Modify(_, legs, true) => legs
+                    .iter()
+                    .zip(st)
+                    .map(|(l, s)| self.leg_json(Some(&l.order), l.order.asset, *s, Ctx::BatchModify))
+                    .collect::<Option<Vec<_>>>()
+                    .map(|s| json!({"status": "ok", "response": {"type": "order", "data": {"statuses": s}}})),
             };
             results.push(res.map_or(ActionResult::Unsupported, ActionResult::Response));
         }
@@ -307,7 +944,7 @@ impl Engine for HlExecEngine {
         }
     }
 
-    fn resync(&mut self, _height: u64, native_diffs: &[BookDiff]) {
+    fn resync_diffs(&mut self, native_diffs: &[BookDiff]) {
         let mut conv = Vec::with_capacity(native_diffs.len());
         for d in native_diffs {
             let Some(g) = self.grid_by_coin(&d.coin) else {
@@ -348,15 +985,58 @@ impl Engine for HlExecEngine {
                 px: Px(px),
                 kind,
                 cloid: None,
+                // Native's raw diffs carry no priority: the engine counts it.
+                prio: None,
             });
+        }
+        if conv.iter().any(|d| matches!(d.kind, XDiff::New { .. })) {
+            self.cloids_lossy = true;
         }
         if self.inner.resync(&conv).is_err() {
             self.resync_errors += 1;
         }
     }
+}
 
-    fn resync_errors(&self) -> u64 {
-        self.resync_errors
+/// Which action a leg belongs to: the same engine status prints differently.
+#[derive(Clone, Copy)]
+enum Ctx {
+    Order,
+    Cancel,
+    BatchModify,
+}
+
+/// `grouping`: `"na"` is no priority fee, `{"p": N}` is fee rate `N` (38,009
+/// of 74,586 recorded order actions); anything else (`normalTpsl`,
+/// `positionTpsl`, extra keys) is not modelled.
+fn priority_of(g: Option<&Value>) -> Option<u64> {
+    match g? {
+        Value::String(s) if s == "na" => Some(0),
+        Value::Object(m) if m.len() == 1 => m.get("p")?.as_u64(),
+        _ => None,
+    }
+}
+
+/// `"99@101"` (best bid at best ask), both sides needed; prices plain, no
+/// `.0` (native prints `47786@47787`, `61.252@61.253`).
+fn bbo_text(g: &AssetGrid, bid: Option<Px>, ask: Option<Px>) -> Option<String> {
+    Some(format!(
+        "{}@{}",
+        fmt_fixed(bid?.0, g.px_decimals, false),
+        fmt_fixed(ask?.0, g.px_decimals, false)
+    ))
+}
+
+/// Why native refused a modify, when the engine's reason determines the text
+/// (recorded: 10 + 12,798 missing target; 9 + 33 post-only that would cross).
+fn modify_refusal(g: &AssetGrid, r: RejectReason) -> Option<String> {
+    match r {
+        RejectReason::ModifyUnknownOrder => Some("Cannot modify canceled or filled order".into()),
+        RejectReason::AloWouldCross { bid, ask } => Some(format!(
+            "Error placing new order during modify: Post only order would have immediately matched, bbo was {}.",
+            bbo_text(g, bid, ask)?
+        )),
+        _ => None,
     }
 }
 

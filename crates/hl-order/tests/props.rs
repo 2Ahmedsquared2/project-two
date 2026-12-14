@@ -25,6 +25,13 @@ fn sig_figs(units: u64) -> u32 {
     digits - tz
 }
 
+/// The largest price (in units) that rounds to 0, an error tested in tests/zero.rs:
+/// half a tick, plus the little that 5 significant figures round down to it.
+fn max_px_rounding_to_zero(szd: u8) -> u64 {
+    let half_tick = 10u64.pow(2 + u32::from(szd)) / 2;
+    half_tick + half_tick / 100_000
+}
+
 proptest! {
     #[test]
     fn wire_round_trips(u in units()) {
@@ -39,6 +46,7 @@ proptest! {
 
     #[test]
     fn rounded_px_is_valid_and_idempotent(u in 1u64..1_000_000_000_000_000, szd in 0u8..=6) {
+        prop_assume!(u > max_px_rounding_to_zero(szd));
         let d = Decimal8::from_units(u);
         let r = d.round_px_perp(szd).expect("round");
         prop_assert!(r.is_valid_px_perp(szd), "{} -> {} szd {}", d, r, szd);
@@ -47,6 +55,7 @@ proptest! {
 
     #[test]
     fn rounding_error_is_bounded(u in 1u64..1_000_000_000_000_000, szd in 0u8..=6) {
+        prop_assume!(u > max_px_rounding_to_zero(szd));
         let d = Decimal8::from_units(u);
         let r = d.round_px_perp(szd).expect("round");
         let digits = u.ilog10() + 1;
@@ -81,11 +90,32 @@ proptest! {
     fn floor_to_lot_is_a_valid_size_below_input(u in units(), szd in 0u8..=8) {
         let d = Decimal8::from_units(u);
         let lot = 10u64.pow(8 - u32::from(szd));
+        prop_assert_eq!(d.is_valid_sz(szd), u % lot == 0);
+        if u != 0 && u < lot {
+            prop_assert_eq!(d.floor_to_lot(szd), Err(PxRuleError::BelowOneLot));
+            return Ok(());
+        }
         let f = d.floor_to_lot(szd).expect("floor");
         prop_assert!(f.units() <= u);
         prop_assert!(u - f.units() < lot);
         prop_assert!(f.is_valid_sz(szd));
-        prop_assert_eq!(d.is_valid_sz(szd), u % lot == 0);
+    }
+}
+
+#[test]
+fn the_zero_bound_is_exact() {
+    for szd in 0..=6 {
+        let u = max_px_rounding_to_zero(szd);
+        assert_eq!(
+            Decimal8::from_units(u).round_px_perp(szd),
+            Err(PxRuleError::ZeroPrice),
+            "szd {szd}"
+        );
+        assert_eq!(
+            Decimal8::from_units(u + 1).round_px_perp(szd),
+            Ok(Decimal8::from_units(10u64.pow(2 + u32::from(szd)))),
+            "szd {szd}"
+        );
     }
 }
 

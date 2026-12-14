@@ -58,7 +58,9 @@ sign, exponent or whitespace is rejected.
 10000 + spot index), `name`, `sz_decimals`, `is_spot`, `max_price_decimals`
 (must match the rule above; the reader rejects a mismatch).
 
-Any other header key is preserved verbatim (`Header::extra`).
+Any other header key is preserved verbatim (`Header::extra`). Only the header
+has this: in a `block`, `l4_book` or `l2_book` record, and in every tx, op,
+level and order inside one, a key this document does not list is an error.
 
 ### `block`
 
@@ -112,7 +114,8 @@ first. Optional: `time_ms`, level `px` (audit string), order `user`.
 Aggregated book (public `l2Book`: `px`, `sz`, `n`) of one asset anchored to
 block `height`. `depth` is how many levels per side the source returns at most
 (20 for public `l2Book`); the checker then compares only the candidate's top
-`depth` levels. Without `depth` the record is the whole book.
+`depth` levels. `depth` is at least 1 and no side may hold more levels than it.
+Without `depth` the record is the whole book.
 
 ## Structural rules (enforced on read and write)
 
@@ -137,8 +140,10 @@ scripted sink faults and checks that whatever it finishes is readable.
 5. Every op and book names an asset declared in the header.
 6. Levels are strictly best-first; audit strings match their integers.
    An `l4_book` level's order sizes must sum to at most `u64::MAX` lots.
-7. Blank lines are ignored; a malformed line or unknown `kind` is reported
-   with its 1-based line number.
+   An `l2_book`'s `depth`, when given, is at least 1 and covers the levels of
+   each side.
+7. Blank lines are ignored; a malformed line, an unknown `kind` or an unknown
+   key in a non-header record is reported with its 1-based line number.
 
 ## Converting the public-data capture (`hl-convert`)
 
@@ -162,7 +167,14 @@ zcat blocks_core.ndjson.gz | cargo run --release -p hl-dataset --bin hl-convert 
 - Every order and modify leg on a known asset is checked against the full tick
   rule (decimals and 5 significant figures, `AssetMeta::order_px_ticks`) and the
   lot rule; the counts and the first 20 violations are printed as JSON. With
-  `--strict` any violation or parse failure exits 1.
+  `--strict` any violation, parse failure or dropped L2 snapshot exits 1. The
+  output is written to a temporary file (`.hl-convert.tmp-*`) beside `--out` and
+  renamed at the end; a killed run can leave that file behind. `--out` may not be
+  one of the inputs, stdin redirected from a file included; a file piped in, as
+  with `zcat` above, cannot be recognised. An existing `--out` must be writable and
+  keeps its permissions, and a symlink is followed to the file it names. A pipe
+  or a device such as `/dev/null` is written to directly, so a failed run can
+  leave partial output there.
 
 ## Replaying raw actions (`book-check --replay`)
 
@@ -249,8 +261,13 @@ Rules:
 3. **Missing heights.** A height in the status stream but not the diff stream
    is an empty block with the status time, including after the final diff.
    Both streams are consumed to EOF; malformed status suffixes are errors.
-   A height in neither is an empty block counted as `gap_blocks`;
-   `--no-gaps` makes it an error, including gaps before trailing status blocks.
+   A height in neither is an error by default (strict mode), including gaps
+   before trailing status blocks. `--allow-gaps` (lenient mode) fills it with an
+   empty block counted as `gap_blocks`. The stats print which `mode` ran.
+   With `--allow-gaps`, a run of more than 5,000,000 missing heights (about four
+   days) is an error too, since it means a corrupt `block_number` or far-apart
+   inputs; `--max-gap N` changes the limit. A `new` diff or seed order of size 0 is an
+   error (the format needs `sz > 0`); price 0 is not checked by the converter.
 4. **Seed.** With `--seed`, every diff is emitted as written, and an op the
    reference book cannot apply is reported by `book-check` at its block.
    Without a seed the book starts empty at the first diff block, and diffs

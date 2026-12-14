@@ -11,3 +11,8 @@
 credentials
 credentials.json
 .aws/credentials
+
+# a recorded session names the host: it stays out of the repo
+/host/__pycache__/
+records.tgz
+session1-*.tar.*
