@@ -238,4 +238,57 @@ expect "361 min after boot is over, whatever start_epoch says" 3 "$rc" "STOP CON
 out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
 expect "the dry run shows the timer command" 0 $? "shutdown -h +" "$out"
 
+# ---- item 3: the tip is wall clock now minus the L1 time of the local node ----
+# curl answers as exchangeStatus does: $HOME/lag = seconds behind the clock,
+# $HOME/l1 = a fixed L1 time (seconds after boot), $HOME/answer = these bytes.
+stub curl 'u="$(cat "$HOME/up")"
+if [ -e "$HOME/answer" ]; then cat "$HOME/answer"; exit 0; fi
+if [ -e "$HOME/l1" ]; then s="$(cat "$HOME/l1")"; elif [ -e "$HOME/lag" ]; then s=$((u - $(cat "$HOME/lag"))); else exit 7; fi
+echo "{\"specialStatuses\":null,\"time\":$(((1800000000 + s) * 1000))}"'
+p="$work/tip"
+node_home tip
+mkdir "$p/session1"
+# From here a sleep moves the test clock; on_sleep lets a test change the world.
+polls='on_sleep() { :; }; sleep() { echo $(($(uptime_s) + $1)) > "$HOME/up"; on_sleep; }; step7() { echo STEP7; }; at_min 10; sched 400; '
+tip() { # tip LAG|none : wait 5 min for the tip at this constant lag
+  rm -f "$p/lag" "$p/l1" "$p/answer"
+  [ "$1" = none ] || echo "$1" > "$p/lag"
+  fn "$p" "$polls"'if wait_for_tip 5 test; then echo AT-TIP; else echo NOT-AT-TIP; fi'
+}
+for lag in 1 0 9 -1 -2; do out="$(tip "$lag")"; expect "lag $lag s is at the tip" 0 $? "^AT-TIP" "$out"; done
+for lag in 10 -3 -10; do out="$(tip "$lag")"; expect "lag $lag s is not" 0 $? "^NOT-AT-TIP" "$out"; done
+[ "$(grep -c 'lag -10 s' <<<"$out")" = 10 ] && ok "the lag is printed on each poll" || bad "the lag is printed on each poll"
+[ "$(grep -c 'WARNING.*clock' <<<"$out")" = 10 ] && ok "a large negative lag warns on each poll" || bad "a large negative lag warns on each poll"
+rm -f "$p/lag"; echo 590 > "$p/l1"
+out="$(fn "$p" "$polls"'if wait_for_tip 5 test; then echo AT-TIP; else echo NOT-AT-TIP; fi')"
+expect "a stalled node is not at the tip, though its last line looks fresh" 0 $? "^NOT-AT-TIP" "$out"
+rm "$p/l1"
+for a in '' '<html>busy</html>' '{"specialStatuses":null,"time":"soon"}' '{"time":12}' '{"specialStatuses":null}'; do
+  printf '%s' "$a" > "$p/answer"
+  out="$(fn "$p" "$polls"'tip_lag_s; wait_for_tip 1 test || echo SURVIVED')"
+  expect "survived, no lag read: '$a'" 0 $? SURVIVED "$out"
+  [ "$(head -n1 <<<"$out")" = none ] && ok "lag is none: '$a'" || bad "lag is none: '$a'"
+done
+out="$(tip none)"; expect "no info server: survived" 0 $? "^NOT-AT-TIP" "$out"
+
+faults() { # faults SECONDS RISE CHECKS : check_stops every SECONDS with RISE new major faults each time
+  fn "$p" "$polls"'echo 0 > "$HOME/mf"; native_majflt() { cat "$HOME/mf"; }
+    on_sleep() { echo $(($(cat "$HOME/mf") + '"$2"')) > "$HOME/mf"; }
+    check_stops; for ((i = 0; i < '"$3"'; i++)); do sleep '"$1"'; check_stops; done; echo CALM'
+}
+out="$(faults 30 600 6)"; expect "1200 faults per 60 s at 30 s polls stops" 3 $? "STOP CONDITION.*major faults" "$out"
+out="$(faults 30 600 5)"; expect "but not before three full minutes" 0 $? CALM "$out"
+out="$(faults 30 500 12)"; expect "1000 per 60 s does not" 0 $? CALM "$out"
+out="$(faults 60 1200 3)"; expect "1200 at 60 s polls stops too" 3 $? "STOP CONDITION.*major faults" "$out"
+out="$(faults 90 1400 6)"; expect "1400 in 90 s is 933 per 60 s: no stop" 0 $? CALM "$out"
+
+accept="$polls"'block_ms() { echo $(((1800000000 + $(cat "$HOME/block")) * 1000)); }; accept_height'
+echo 1 > "$p/lag"; echo 600 > "$p/block"
+out="$(fn "$p" "$accept")"; expect "acceptance: at the tip, fresh line" 0 $? "height 7" "$out"
+echo 400 > "$p/block"
+out="$(fn "$p" "$accept")"; expect "acceptance: the server says tip, the newest line is old" 3 $? "STOP CONDITION.*newest" "$out"
+echo 600 > "$p/block"; rm "$p/lag"; echo 500 > "$p/l1"
+out="$(fn "$p" "$accept")"; expect "acceptance: a node that stalled after the sync" 3 $? "STOP CONDITION.*tip" "$out"
+rm "$p/l1"
+
 exit "$fail"

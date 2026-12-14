@@ -30,9 +30,11 @@ MIN_FREE_GB=100         # stop condition: disk free
 START_FREE_GB=250       # preflight: disk free before the session (raw files, input copies and the archive)
 MAX_CLOCK_OFF_S=0.5     # preflight: the tip test compares the local clock with the chain's
 MIN_AVAIL_MB=4096       # stop condition: MemAvailable
-MAJFLT_PER_CHECK=1000   # native major faults between two 60 s checks that count as "rising"
-MAJFLT_STREAK_STOP=3    # this many such checks in a row stop the session
-TIP_LAG_S=10            # at the tip: begin_block_wall_time - block_time under this, 3 polls in a row
+MAJFLT_PER_MIN=1000     # native major faults per 60 s that count as "rising", whatever the poll interval
+MAJFLT_STREAK_STOP=3    # this many such stretches of 60 s or more in a row stop the session
+TIP_LAG_S=10            # at the tip: wall clock now minus the node's L1 time under this, 3 polls in a row
+TIP_EARLY_S=-2          # and not under this: clocks differ a little, more than that is a wrong clock
+LINE_LAG_S=60           # acceptance: the newest written block may be this old (native buffers its files)
 CAPTURE_A_MIN=120
 TEST_B_WINDOW_MIN=10
 TEST_A_RECORD_MIN=30
@@ -67,6 +69,7 @@ CURRENT_STEP=0
 SCHED_FILE=/run/systemd/shutdown/scheduled
 TIMER_FAILS=0
 LAST_MAJFLT=""
+LAST_MAJFLT_AT=0
 MAJ_STREAK=0
 
 usage() {
@@ -229,7 +232,7 @@ halt() { # halt REASON : stop native, pack what exists, exit 3
 
 check_stops() {
   if ((WRAPUP == 1)); then return 0; fi
-  local mins free avail mf pid
+  local mins free avail mf pid now
   keep_timer
   mins="$(elapsed_min)"
   if ((mins > TOTAL_STOP_MIN)); then halt "total time ${mins} min since boot is over ${TOTAL_STOP_MIN} min"; fi
@@ -246,14 +249,16 @@ check_stops() {
     fi
   fi
   mf="$(native_majflt)"
-  if [ -n "$mf" ]; then
-    if [ -n "$LAST_MAJFLT" ] && ((mf - LAST_MAJFLT > MAJFLT_PER_CHECK)); then
+  now="$(uptime_s)"
+  if [ -n "$mf" ] && { [ -z "$LAST_MAJFLT" ] || ((now - LAST_MAJFLT_AT >= 60)); }; then
+    if [ -n "$LAST_MAJFLT" ] && (((mf - LAST_MAJFLT) * 60 > MAJFLT_PER_MIN * (now - LAST_MAJFLT_AT))); then
       MAJ_STREAK=$((MAJ_STREAK + 1))
     else
       MAJ_STREAK=0
     fi
     LAST_MAJFLT="$mf"
-    if ((MAJ_STREAK >= MAJFLT_STREAK_STOP)); then halt "memory pressure: native major faults rising by over ${MAJFLT_PER_CHECK} per check, ${MAJ_STREAK} checks running"; fi
+    LAST_MAJFLT_AT="$now"
+    if ((MAJ_STREAK >= MAJFLT_STREAK_STOP)); then halt "memory pressure: native major faults rising by over ${MAJFLT_PER_MIN} per 60 s, ${MAJ_STREAK} times running"; fi
   fi
 }
 
@@ -282,16 +287,32 @@ last_height() {
   f="$(newest_file "$HL_HOME/data/node_fast_block_times")"
   if [ -n "$f" ]; then tail -n1 "$f" | sed -n 's/.*"height":\([0-9]*\).*/\1/p'; fi
 }
-tip_lag_s() { # seconds between block_time and begin_block_wall_time of the newest line, or "none"
-  local f line bt wt
+utc_to_ms() { date -u -d "$1" +%s%3N 2> /dev/null || true; } # empty when it does not parse
+block_ms() { # block_time in ms of the newest written line, or "none"
+  local f t=""
   f="$(newest_file "$HL_HOME/data/node_fast_block_times")"
-  if [ -z "$f" ]; then echo none; return 0; fi
-  line="$(tail -n1 "$f")"
-  bt="$(sed -n 's/.*"block_time":"\([^"]*\)".*/\1/p' <<< "$line")"
-  wt="$(sed -n 's/.*"begin_block_wall_time":"\([^"]*\)".*/\1/p' <<< "$line")"
-  if [ -z "$bt" ] || [ -z "$wt" ]; then echo none; return 0; fi
-  echo $(($(date -u -d "$wt" +%s) - $(date -u -d "$bt" +%s)))
+  if [ -n "$f" ]; then t="$(last_block_line "$f" | sed -n 's/.*"block_time":"\([^"]*\)".*/\1/p')"; fi
+  if [ -n "$t" ]; then t="$(utc_to_ms "$t")"; fi
+  echo "${t:-none}"
 }
+l1_ms() { # L1 time in ms from the local node's exchangeStatus, or "none"
+  # Node README: "exchangeStatus can be pinged periodically to compare L1 and
+  # local timestamps". The answer is {"specialStatuses":..,"time":<ms, 13 digits>}.
+  local a t
+  a="$(curl -s -m 5 -X POST "$INFO_URL" -H 'content-type: application/json' -d '{"type":"exchangeStatus"}' 2> /dev/null || true)"
+  t="$(sed -n 's/.*"time":[[:space:]]*\([0-9]\{13\}\)[^0-9].*/\1/p' <<< "$a" | head -n1)"
+  echo "${t:-none}"
+}
+behind_s() { # behind_s MS|none : whole seconds (rounded down) that this time is behind the wall clock now, or "none"
+  local d
+  if [ "$1" = none ]; then echo none; return 0; fi
+  d=$(($(now_ms) - $1))
+  echo $(((d - ((d % 1000) + 1000) % 1000) / 1000))
+}
+# Not the two times of one written line: they stay close together in an old
+# line, so a stalled node would look as if it were at the tip.
+tip_lag_s() { behind_s "$(l1_ms)"; }
+at_tip() { [ "$1" != none ] && (($1 >= TIP_EARLY_S && $1 < TIP_LAG_S)); }
 sum_apply() { # sum_apply H0 H1 : "n seconds" for heights H0 < h <= H1 over this session's files
   files_since "$HL_HOME/data/node_fast_block_times" "$SESSION_DIR/start_marker" | xargs -r cat |
     awk -v h0="$1" -v h1="$2" '{
@@ -302,15 +323,22 @@ sum_apply() { # sum_apply H0 H1 : "n seconds" for heights H0 < h <= H1 over this
       END { printf "%d %.6f\n", n, s }'
 }
 
-wait_for_tip() { # wait_for_tip LIMIT_MIN LABEL : returns 0 at the tip, 1 on the limit
-  local waited=0 good=0 lag
-  while ((waited < $1)); do
+wait_for_tip() { # wait_for_tip MINUTES LABEL : returns 0 at the tip, 1 on the limit
+  local t0 waited=0 good=0 lag warned=0
+  t0="$(uptime_s)"
+  while ((waited < $1 * 60)); do
     lag="$(tip_lag_s)"
-    if [ "$lag" != none ] && ((lag >= 0 && lag < TIP_LAG_S)); then good=$((good + 1)); else good=0; fi
-    if ((good >= 3)); then say "    at the tip after $((waited / 2)) min ($2), lag ${lag} s"; return 0; fi
+    say "    $2, $((waited / 60)) min: lag ${lag} s"
+    if at_tip "$lag"; then good=$((good + 1)); else good=0; fi
+    if [ "$lag" != none ] && ((lag < TIP_EARLY_S)); then
+      say "    WARNING: the node's L1 time is ahead of this clock by $((-lag)) s: the clock is wrong, this never counts as the tip"
+    fi
+    if ((good >= 3)); then say "    at the tip after $((waited / 60)) min ($2)"; return 0; fi
     sleep 30
-    waited=$((waited + 1)) # one unit is 30 s
-    if [ "$2" = sync ] && ((waited == SYNC_WARN_MIN * 2)); then say "    WARNING: ${SYNC_WARN_MIN} min and not at the tip; the stop is at ${SYNC_STOP_MIN} min"; fi
+    waited=$(($(uptime_s) - t0))
+    if [ "$2" = sync ] && ((warned == 0 && waited >= SYNC_WARN_MIN * 60)); then
+      warned=1; say "    WARNING: ${SYNC_WARN_MIN} min and not at the tip; the stop is at ${SYNC_STOP_MIN} min"
+    fi
     check_stops
   done
   return 1
@@ -560,7 +588,7 @@ step2() {
 wait_sync() {
   local t0 t1 mins
   t0="$(date +%s)"
-  if wait_for_tip "$((SYNC_STOP_MIN * 2))" sync; then
+  if wait_for_tip "$SYNC_STOP_MIN" sync; then
     t1="$(date +%s)"
     mins=$(((t1 - t0) / 60))
     put sync-time.txt "reached the tip after ${mins} min"
@@ -571,7 +599,7 @@ wait_sync() {
 
 step3() {
   step_begin 3 "Acceptance: heights, files growing, memory headroom, major faults" "$B3"
-  check "newest node_fast_block_times line is within the tip lag, height printed" accept_height
+  check "still at the tip (exchangeStatus), and the newest node_fast_block_times line is under ${LINE_LAG_S} s old, height printed" accept_height
   manual_height_check
   check "p2-node native-times reads a line written in this session (recorded in accept.txt; the raw file is kept either way)" accept_native_times
   check "every hourly file grows over 60 s: node_order_statuses node_raw_book_diffs node_fills misc_events node_fast_block_times" accept_growth
@@ -588,12 +616,16 @@ manual_height_check() {
 }
 
 accept_height() {
-  local h lag
+  local h lag line_lag
+  if ! wait_for_tip 5 acceptance; then halt "native is not at the tip any more at acceptance"; fi
   h="$(last_height)"
   lag="$(tip_lag_s)"
-  put accept.txt "height $h lag_s $lag $(date -u +%FT%TZ)" > /dev/null
-  say "    height $h lag ${lag} s"
-  if [ -z "$h" ] || [ "$lag" = none ]; then halt "node_fast_block_times has no readable line after sync: no apply_duration source"; fi
+  line_lag="$(behind_s "$(block_ms)")"
+  put accept.txt "height $h lag_s $lag newest_line_lag_s $line_lag $(date -u +%FT%TZ)" > /dev/null
+  say "    height $h lag ${lag} s, newest written block ${line_lag} s old"
+  if [ -z "$h" ] || [ "$line_lag" = none ]; then halt "node_fast_block_times has no readable line after sync: no apply_duration source"; fi
+  # A second witness: that exchangeStatus gives L1 time and not the server's own clock has never been seen on a host.
+  if ((line_lag > LINE_LAG_S)); then halt "exchangeStatus says tip, but the newest written block is ${line_lag} s old (over ${LINE_LAG_S} s)"; fi
 }
 
 accept_native_times() {
@@ -714,7 +746,7 @@ catchup_wait() {
   t0="$(date +%s)"
   h0="$(last_height)"
   put test-c-catchup.txt "restart-tip search started $(date -u +%FT%TZ) from height ${h0:-unknown}" > /dev/null
-  if wait_for_tip 30 catch-up; then
+  if wait_for_tip 15 catch-up; then
     h1="$(last_height)"
     put test-c-catchup.txt "tip reached after $(($(date +%s) - t0)) s at height $h1; apply_duration of heights $h0 to $h1 is the catch-up row" > /dev/null
   else
