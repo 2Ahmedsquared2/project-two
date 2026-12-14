@@ -131,10 +131,7 @@ fn generated_blocks_streamed_equals_in_memory() {
 #[test]
 fn echo_scan_keeps_native_data_only_when_asked() {
     let (b, d) = (data("three_blocks.jsonl"), data("diffs_1000.jsonl"));
-    assert!(Files::scan(&b, &d, 999, false)
-        .unwrap()
-        .natives()
-        .is_empty());
+    assert_eq!(Files::scan(&b, &d, 999, false).unwrap().natives().len(), 0);
     assert_eq!(Files::scan(&b, &d, 999, true).unwrap().natives().len(), 3);
 }
 
