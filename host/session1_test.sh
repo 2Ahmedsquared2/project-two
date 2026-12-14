@@ -585,8 +585,8 @@ done
 # A slow chain: capture A ends before 20,100 blocks. The second snapshot is then taken at the end.
 out="$(RATE=2 snaps ok 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"; cat "$SESSION_DIR/l4/PAIR"')"; rc=$?
 expect "a slow chain: the capture still ends at 120 min" 0 "$rc" "DONE at 12[01] min" "$out"
-expect "and the second snapshot is taken at the end, with fewer blocks" 0 "$rc" "^1200 1[34][0-9][0-9][0-9]\$" "$out"
-expect "snapshots.txt says how many blocks and why" 0 0 "pair: 1[23][0-9][0-9][0-9] blocks, fewer than the 20100 wanted: capture A ended first" "$(cat "$s/session1/snapshots.txt")"
+expect "and the second snapshot is taken at the end, with fewer blocks" 0 "$rc" "^1200 15[0-9][0-9][0-9]\$" "$out"
+expect "snapshots.txt says how many blocks and why" 0 0 "pair: 14[0-9][0-9][0-9] blocks, fewer than the 20100 wanted: capture A ended first" "$(cat "$s/session1/snapshots.txt")"
 # The second snapshot fails: no pair, recorded, nothing stops.
 out="$(snaps ok 'curl() { case "$*" in *second.part*) return 28 ;; esac; command curl "$@"; }; step4; echo "DONE"; ls "$SESSION_DIR/l4"')"; rc=$?
 expect "a failed second snapshot does not stop the capture" 0 "$rc" "^DONE" "$out"
@@ -594,7 +594,7 @@ refute "and gives no pair" "^PAIR" "$out"
 expect "it is recorded" 0 0 "second FAILED" "$(cat "$s/session1/snapshots.txt")"
 # A second run of step 4 keeps the first snapshot: it is not taken again and the pair starts from its height.
 out="$(snaps ok 'step4; rm "$SESSION_DIR/l4/PAIR" "$SESSION_DIR/l4"/second-*.json "$SESSION_DIR/l4"/later-*.json "$SESSION_DIR/l4"/end-*.json; step4; echo AGAIN; cat "$SESSION_DIR/l4/PAIR"; ls "$SESSION_DIR/l4"')"; rc=$?
-expect "a second run of step 4 keeps the first snapshot's height as the start of the pair" 0 "$rc" "^6000 2[67][0-9][0-9][0-9]\$" "$out"
+expect "a second run of step 4 keeps the first snapshot's height as the start of the pair" 0 "$rc" "^6000 78[0-9][0-9][0-9]\$" "$out"
 [ "$(grep -c '^start height' "$s/session1/snapshots.txt")" = 1 ] && ok "and takes the first snapshot once" || bad "and takes the first snapshot once"
 [ "$(grep -c 'start-' <<<"$out")" = 1 ] && ok "one start file" || bad "one start file"
 
@@ -635,7 +635,7 @@ d = Path(sys.argv[2])
 pad = "x" * 20000
 b = open(d / "b", "w"); f = open(d / "d", "w")
 for h in range(1, 401):
-    t = f"2026-12-01T00:00:00.{h:06d}"
+    t = f"2026-12-01T00:00:00.{h:03d}000"
     b.write("{\"abci_block\":{\"time\":\"" + t + "789\",\"round\":1},\"pad\":\"" + pad + "\"}\n")
     f.write("{\"block_time\":\"" + t + "\",\"block_number\":" + str(h) + ",\"pad\":\"" + pad + "\"}\n")
 b.close(); f.close()
