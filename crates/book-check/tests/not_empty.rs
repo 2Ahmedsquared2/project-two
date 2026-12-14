@@ -38,8 +38,9 @@ fn run(tag: &str, text: &str, extra: &[&str]) -> (i32, String, String) {
 fn without_books(text: &str) -> String {
     text.lines()
         .filter(|l| !l.contains(r#""kind":"l4_book""#) && !l.contains(r#""kind":"l2_book""#))
-        .map(|l| format!("{l}\n"))
-        .collect()
+        .map(|l| [l, "\n"].concat())
+        .collect::<Vec<_>>()
+        .concat()
 }
 
 #[test]
@@ -89,8 +90,9 @@ fn one_snapshot_removed_still_passes_but_counts_one_fewer() {
             dropped |= hit;
             !hit
         })
-        .map(|l| format!("{l}\n"))
-        .collect();
+        .map(|l| [l, "\n"].concat())
+        .collect::<Vec<_>>()
+        .concat();
     let (code, stdout, stderr) = run("onecut", &cut, &[]);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("5 L4"), "{stdout}");
