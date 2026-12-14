@@ -105,7 +105,7 @@ pub fn connection_id(
     Ok(h.finalize().into())
 }
 
-fn keccak(data: &[u8]) -> [u8; 32] {
+pub(crate) fn keccak(data: &[u8]) -> [u8; 32] {
     Keccak256::digest(data).into()
 }
 
@@ -122,6 +122,34 @@ fn domain_separator() -> [u8; 32] {
     h.update(chain);
     h.update([0u8; 32]); // verifyingContract 0x000…0, left-padded
     h.finalize().into()
+}
+
+/// The EIP-712 digest of the phantom agent `{source, connectionId}`.
+pub(crate) fn agent_digest(source: &str, connection_id: &[u8; 32]) -> [u8; 32] {
+    digest_of(
+        &domain_separator(),
+        &keccak(b"Agent(string source,bytes32 connectionId)"),
+        source,
+        connection_id,
+    )
+}
+
+fn digest_of(
+    domain: &[u8; 32],
+    agent_typehash: &[u8; 32],
+    source: &str,
+    connection_id: &[u8; 32],
+) -> [u8; 32] {
+    let mut s = Keccak256::new();
+    s.update(agent_typehash);
+    s.update(keccak(source.as_bytes()));
+    s.update(connection_id);
+    let struct_hash: [u8; 32] = s.finalize().into();
+    let mut d = Keccak256::new();
+    d.update([0x19, 0x01]);
+    d.update(domain);
+    d.update(struct_hash);
+    d.finalize().into()
 }
 
 /// A secp256k1 signing key with the EIP-712 constants precomputed.
@@ -174,16 +202,12 @@ impl Signer {
     /// The EIP-712 digest that gets signed for this connection id.
     #[must_use]
     pub fn agent_digest(&self, network: Network, connection_id: &[u8; 32]) -> [u8; 32] {
-        let mut s = Keccak256::new();
-        s.update(self.agent_typehash);
-        s.update(keccak(network.source().as_bytes()));
-        s.update(connection_id);
-        let struct_hash: [u8; 32] = s.finalize().into();
-        let mut d = Keccak256::new();
-        d.update([0x19, 0x01]);
-        d.update(self.domain);
-        d.update(struct_hash);
-        d.finalize().into()
+        digest_of(
+            &self.domain,
+            &self.agent_typehash,
+            network.source(),
+            connection_id,
+        )
     }
 
     /// Sign an L1 action exactly as the SDK's `sign_l1_action`.
