@@ -44,6 +44,7 @@ What the script expects from the aws side, and how the script checks it.
 | The Mac has 10 GB free | not checked by the script; step 1 prints the reminder |
 | The code is at the exact commit (end of this page). The repo is public, so no credential is needed | step 1 writes `git rev-parse HEAD` to `steps.log`. It does not compare it |
 | The script runs as `<NODE_USER>`, not as root | preflight looks for `hl-visor`, `visor.json`, `override_gossip_config.json` and `hl/` in the home of the user it runs as |
+| `hl-visor.asc` is next to `hl-visor`, and the key of `pub_key.asc` is imported by `<NODE_USER>` (the Install section of `docs/NODE_SETUP.md`) | preflight runs `gpg --verify hl-visor.asc hl-visor`; a missing file, a missing key or a bad signature exits 2 and names what is missing. Step 2 checks it again right before native starts; a failure there exits 2 too, native is not started and nothing is recorded. Not checked again before the restart in step 5 |
 | `<NODE_USER>` may use `sudo` without a password | `--detach` and the power-off timer need it; without it nothing starts |
 | `systemd-run` and python3 3.9 or later are there | preflight |
 | 250 GB are free on the disk that holds `<NODE_HOME>/hl` | preflight |
@@ -79,7 +80,12 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
    aws ssm get-command-invocation --command-id <COMMAND_ID> --instance-id <INSTANCE> --region <REGION>
    ```
 
-3. Fetch the code at the exact commit. The last line must print `<COMMIT>`:
+3. Before the preflight, fetch the signature and the key as in `docs/NODE_SETUP.md`
+   (Install): `hl-visor.asc` next to `hl-visor`, and `pub_key.asc` imported with
+   `gpg --import` by `<NODE_USER>`. Without them the preflight exits 2, before
+   anything is recorded. This is not repeated before the restart in step 5.
+
+   Then fetch the code at the exact commit. The last line must print `<COMMIT>`:
 
    ```
    sudo -u <NODE_USER> -H git clone <PUBLIC_REPO_URL> <REPO_DIR>
@@ -216,9 +222,13 @@ The snapshots go to `session1/l4`:
   height is reached, so the window is somewhat longer. If capture A ends first, it
   is taken then, and `snapshots.txt` says how many blocks there are.
 - A snapshot that fails is asked for again. The first, every 3 minutes for up to
-  60 minutes inside capture A (20,100 blocks still fit after it); the second,
-  likewise, but never past the longest window of 25,300 blocks. Every failure and
-  the give-up are lines in `STATUS.txt`, and a late success says after how many
+  60 minutes inside capture A (20,100 blocks still fit after it); the second is
+  asked for again at every poll while native writes blocks (a request that failed
+  after 120 seconds still leaves a pair), and only every 3 minutes while native
+  writes no block, since the request itself may be what holds it. It is asked for
+  until the height is 25,300 blocks past the first, and the end of capture A asks
+  once more at once; a failure there is the give-up. A pair over 25,300 blocks
+  gets an ATTENTION line. Every failure and the give-up are lines in `STATUS.txt`, and a late success says after how many
   tries it came and that the window starts from it.
 - `triggers`, right after the first, has the trigger orders too. The account
   answers for 20 users are asked then as well, of the local node only.
@@ -260,7 +270,9 @@ Should be there; a missing one is named and does not change the exit:
 - a window of 20,100 to 25,300 blocks;
 - misc events, native's binary, the snapshot with trigger orders. The binary is
   copied when capture A starts as `hl-node.bin`: the build that wrote the state
-  files. If native was upgraded since, the build at the end is saved apart as
+  files. It is never written over, whatever the path of native looks like
+  afterwards (a binary replaced on the disk, a restart that names the new file):
+  a file left by an earlier run is kept as `hl-node.before.bin`. If native was upgraded since, the build at the end is saved apart as
   `hl-node.end.bin`, and `RECORDING.txt` says which belongs to the state files
   (`binary-note.txt` has the same line);
 - `metaAndAssetCtxs` and `perpsAtOpenInterestCap` of every dex, the answers for
