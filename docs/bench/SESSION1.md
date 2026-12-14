@@ -20,9 +20,12 @@ It answers:
 It does not answer:
 
 - **Whether we are faster than native.** The session gives no speed figure
-  against native. Our counting stops at the first block we do not reproduce, and
-  at most 106 of 2,000 recorded blocks can match today
-  ([REPORT.md](REPORT.md), [METHOD.md](METHOD.md)).
+  against native. Our counting stops at the first block we do not reproduce
+  ([METHOD.md](METHOD.md)). On the two recorded files of 2026-12-13 (10,000
+  blocks each) no block is free of something the engine does not model yet:
+  orders placed for a sub-account, reduce-only orders, margin and balance
+  refusals, other action types. [REPORT.md](REPORT.md) counted 106 of 2,000 on
+  older data, without the first two.
 - Whether the books of builder-deployed dexes are right. `book-check` covers the
   main perps and the spot pairs only.
 
@@ -361,4 +364,10 @@ uses. Check it before the yes: `bash host/session1_test.sh` on that commit exits
 and prints no line that starts with `skip flags`. With such a line, step 6 may fail
 on the machine; the capture does not need these tools.
 
-Commit to run: `<HEAD>`
+Commit to run: `c6a5263955b51266c37a8ec799fee1aa489f1815`
+
+This page's own commit is one later and changes only this page. On the commit to
+run, `scripts/check.sh` ended `all checks passed`, and `host/session1_test.sh` with
+`SESSION1_TOOLS_SRC=<repo>/crates` ended with 372 ok, no `skip flags` line and
+exit 0 (macOS, 2026-12-14). `SESSION1_TOOLS_SRC` must name the `crates` folder:
+with the repo root the flag checks are skipped.
