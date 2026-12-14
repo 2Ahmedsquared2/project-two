@@ -1174,4 +1174,30 @@ out="$(paced 'FIRST="1f 120f 1f 120f 1f 1f 1f 1f"; SECOND=120f')"; usable "a lat
 expect "a pair over the longest window is said at once" 0 0 "ATTENTION.*25301 blocks.*longest window" "$(short 26301; cat "$work/short26301/session1/STATUS.txt" 2> /dev/null)"
 refute "one of exactly the longest is fine" "ATTENTION" "$(short 26300; cat "$work/short26300/session1/STATUS.txt" 2> /dev/null)"
 
+# Round 3, S2: the copy that belongs to the state files is never written over, whatever native's path looks like.
+gone='readlink() { echo "$HOME/run-bin (deleted)"; }; '
+b5="$work/bin5"; mkbin "$b5"
+fn "$b5" "$nb$gone"'capture_start' > /dev/null
+printf '#!/bin/sh\necho build-2\n' > "$b5/run-bin"
+fn "$b5" final_hash > /dev/null
+expect "a running binary that was replaced on the disk: its copy stays" 0 0 build-1 "$(cat "$b5/session1/hl-node.bin")"
+expect "and the note says that it is the one for the state files" 0 0 "hl-node.bin ($sum1).*when capture A started.*state files" "$(cat "$b5/session1/binary-note.txt" 2> /dev/null)"
+echo "$b5/run-bin" > "$b5/session1/hl-node.path" # a restart gives the path without the mark
+fn "$b5" final_hash > /dev/null
+expect "also when a restart named the new file: the copy stays" 0 0 build-1 "$(cat "$b5/session1/hl-node.bin")"
+expect "the new build is saved apart" 0 0 build-2 "$(cat "$b5/session1/hl-node.end.bin" 2> /dev/null)"
+expect "and the note names both" 0 0 "hl-node.bin ($sum1).*state files.*hl-node.end.bin" "$(cat "$b5/session1/binary-note.txt")"
+b6="$work/bin6"; mkbin "$b6"
+fn "$b6" "$nb"'cp() { echo half > "${!#}"; return 1; }; capture_start' > /dev/null
+[ ! -e "$b6/session1/hl-node.bin" ] && ok "half a copy is not left as the copy" || bad "half a copy is not left as the copy"
+printf '#!/bin/sh\necho build-2\n' > "$b6/run-bin"
+for i in 1 2; do # step 7 may run twice
+  fn "$b6" final_hash > /dev/null
+  expect "a copy that failed at the start: the note does not call another build the right one ($i)" 0 0 "hl-node.bin .*is NOT the build.*$sum1" "$(cat "$b6/session1/binary-note.txt")"
+done
+b7="$work/bin7"; mkbin "$b7"; echo older > "$b7/session1/hl-node.bin"
+fn "$b7" "$nb"'capture_start' > /dev/null
+expect "a copy left by a run that stopped before capture A is not taken for this one" 0 0 build-1 "$(cat "$b7/session1/hl-node.bin")"
+expect "it is kept under another name" 0 0 older "$(cat "$b7/session1/hl-node.before.bin" 2> /dev/null)"
+
 exit "$fail"

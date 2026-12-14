@@ -522,12 +522,17 @@ record_hash() { # record_hash LABEL
   { echo "== $1 $(date -u +%FT%TZ)"; "$exe" --version 2>&1 | head -n3; } >> "$SESSION_DIR/binary-version.txt" || true
 }
 
+copy_binary() { # copy_binary FROM TO : TO is whole or not there
+  cp -p "$1" "$2.part" && mv "$2.part" "$2"
+}
 save_binary() { # at the start of capture A: the running binary and its hash; the build that can read the state files this capture writes
   local pid
   pid="$(native_pid)"
   if [ -z "$pid" ]; then status "ATTENTION: no hl-node process at the start of capture A: its binary is not saved now"; return 0; fi
   record_hash capture-A
-  cp -p "$PROC/$pid/exe" "$SESSION_DIR/hl-node.bin" || status "ATTENTION: native's binary was not saved at the start of capture A"
+  # Called once for a capture. A copy that is there already is from a run that stopped before capture A: no state file belongs to it.
+  if [ -e "$SESSION_DIR/hl-node.bin" ]; then mv "$SESSION_DIR/hl-node.bin" "$SESSION_DIR/hl-node.before.bin"; fi
+  copy_binary "$PROC/$pid/exe" "$SESSION_DIR/hl-node.bin" || status "ATTENTION: native's binary was not saved at the start of capture A"
 }
 
 stop_native() {
@@ -1271,30 +1276,39 @@ mac_line() { # is records.tgz small enough for the Mac; it stays in out/ either 
   fi
 }
 
+binary_note() { # binary_note SUM EXE : the build at the end (both empty: none to read); says which copy belongs to the state files
+  # Only the build that ran when capture A started is sure to read its state files. Its copy is hl-node.bin and is never
+  # written over: what that file is, its own hash says, not the path, which may hold spaces ("... (deleted)").
+  local sum="$1" exe="$2" bin="$SESSION_DIR/hl-node.bin" capsum binsum="" note
+  capsum="$(awk '/  capture-A  [^ ]*$/ {s = $1} END {print s}' "$SESSION_DIR/binary-hash.txt" 2> /dev/null || true)"
+  if [ ! -e "$bin" ] && [ -n "$exe" ]; then copy_binary "$exe" "$bin" || true; fi
+  if [ -e "$bin" ]; then binsum="$(sha256sum "$bin" | cut -d' ' -f1)"; fi
+  if [ -z "$binsum" ]; then note="BINARY none was saved"
+  elif [ -z "$capsum" ]; then note="BINARY hl-node.bin ($binsum) was copied at the end only: the build that wrote the state files was not saved at the start of capture A"
+  elif [ "$binsum" != "$capsum" ]; then note="BINARY hl-node.bin ($binsum) is NOT the build that ran when capture A started ($capsum): that one was not saved, so it may not read the state files"
+  elif [ "$sum" = "$binsum" ]; then note="BINARY hl-node.bin ($binsum) is the build at the start of capture A and at the end, the same: it reads the state files"
+  else note="BINARY hl-node.bin ($binsum) is the build that ran when capture A started: use it for the state files"; fi
+  if [ -n "$binsum" ] && [ -n "$sum" ] && [ "$sum" != "$binsum" ]; then
+    copy_binary "$exe" "$SESSION_DIR/hl-node.end.bin" || true
+    note="$note. hl-node.end.bin ($sum) is the build at the end, a different one"
+  fi
+  printf '%s\n' "$note" > "$SESSION_DIR/binary-note.txt"
+}
+
 final_hash() {
-  local exe sum capsum note
+  local exe sum
   exe="$(cat "$SESSION_DIR/hl-node.path" 2> /dev/null || true)"
   if [ -n "$exe" ] && [ -f "$exe" ]; then
     sum="$(sha256sum "$exe" | cut -d' ' -f1)"
-    capsum="$(awk '$3 == "capture-A" {print $1; exit}' "$SESSION_DIR/binary-hash.txt" 2> /dev/null || true)"
-    # Only the build that ran when capture A started is sure to read its state files: it stays hl-node.bin.
-    if [ -z "$capsum" ]; then
-      cp -p "$exe" "$SESSION_DIR/hl-node.bin" || true
-      note="BINARY hl-node.bin ($sum) was copied at the end only: the build that wrote the state files was not saved at the start of capture A"
-    elif [ "$sum" != "$capsum" ]; then
-      cp -p "$exe" "$SESSION_DIR/hl-node.end.bin" || true
-      note="BINARY hl-node.bin ($capsum) is the build that ran when capture A started: use it for the state files. hl-node.end.bin ($sum) is the build at the end, a different one"
-    else
-      note="BINARY hl-node.bin ($sum) is the build at the start of capture A and at the end, the same: it reads the state files"
-    fi
-    printf '%s\n' "$note" > "$SESSION_DIR/binary-note.txt"
+    binary_note "$sum" "$exe"
     printf '%s  %s  end  %s\n' "$sum" "$exe" "$(date -u +%FT%TZ)" >> "$SESSION_DIR/binary-hash.txt"
     if [ "$sum" != "$(head -n1 "$SESSION_DIR/binary-hash.txt" | cut -d' ' -f1)" ]; then
       put STOPPED.txt "$(date -u +%FT%TZ) the hl-node hash at the end differs from the start: the run is void" > /dev/null
       say "    HASH CHANGED between start and end: the run is void (recorded in STOPPED.txt)"
     fi
     { echo "== end $(date -u +%FT%TZ)"; "$exe" --version 2>&1 | head -n3; } >> "$SESSION_DIR/binary-version.txt" || true
-  else
+  else # also a path that ends in " (deleted)": the file of the running binary was replaced
+    binary_note "" ""
     put STOPPED.txt "$(date -u +%FT%TZ) no hl-node binary path to hash at the end" > /dev/null
   fi
 }
