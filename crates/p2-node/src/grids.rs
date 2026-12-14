@@ -11,7 +11,7 @@
 //! - info bodies: <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals>
 //!   (`meta` with an optional `dex`, `perpDexs`) and `spotMeta`.
 //!
-//! The answers to save, POSTed to the info endpoint:
+//! The answers to save, sent as POST bodies to the info endpoint:
 //! 1. `{"type":"meta"}` (first perp dex)
 //! 2. `{"type":"spotMeta"}`
 //! 3. `{"type":"perpDexs"}` (first element `null`, then one object per dex)
