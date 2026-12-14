@@ -75,7 +75,20 @@ newest_files() {
   l="$(find "$1" -type f 2> /dev/null)"
   if [ -n "$l" ]; then ls -t $l | head -n "$2"; fi
 }
+SCHED_FILE="$HOME/scheduled"
+uptime_s() { cat "$HOME/up"; }                          # the test moves this clock
+now_ms() { echo $(((1800000000 + $(uptime_s)) * 1000)); } # booted at 1800000000
+avail_mb() { echo 9000; }
+at_min() { echo $(($1 * 60)) > "$HOME/up"; }
+left_min() { echo $((($(sed -n "s/USEC=//p" "$SCHED_FILE") / 1000000 - 1800000000) / 60)); } # minutes after boot
+sched() { printf "USEC=%s\nWARN_WALL=1\nMODE=%s\n" "$(((1800000000 + $1 * 60) * 1000000))" "${2:-poweroff}" > "$SCHED_FILE"; }
 '
+# The shutdown stub keeps its schedule where the replaced SCHED_FILE reads it.
+stub shutdown 'echo "shutdown $*" >> "$HOME/calls"
+[ -e "$HOME/timer-broken" ] && exit 1
+[ -e "$HOME/timer-silent" ] && exit 0
+m="${2#+}"
+printf "USEC=%s\nMODE=poweroff\n" "$(((1800000000 + $(cat "$HOME/up") + m * 60) * 1000000))" > "$HOME/scheduled"'
 fn() { # fn HOME CODE : run CODE in a fresh bash that has sourced the script
   HOME="$1" SESSION1_DIR="$1/session1" S1="$script" PATH="$stubs:$PATH" "$BASH" -c "$replaced$2" 2>&1
 }
@@ -168,5 +181,61 @@ HOME="$work/home" bash "$script" --preflight --dry-run >/dev/null 2>&1; rc=$?
 [ "$rc" = 2 ] && ok "--preflight with --dry-run refused" || bad "--preflight with --dry-run refused (got $rc)"
 out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
 grep -A3 '^=== STEP 1' <<<"$out" | grep -q 'CHECK: preflight' && ok "preflight comes first in step 1" || bad "preflight comes first in step 1"
+
+# ---- item 2: the auto-stop timer, and the session limit counted from boot ----
+t="$work/tm"
+node_home tm
+real='step1() { echo STEP1; }; step2() { :; }; step3() { :; }; step4() { :; }; step5() { :; }; step6() { :; }; step7() { echo STEP7; }; '
+run_main() { T_LINUX=1 fn "$t" "$real$1"; }
+out="$(run_main 'at_min 7; sched 240; main --i-have-ahmeds-yes; echo "stops at $(left_min)"')"; rc=$?
+expect "a real run sets the timer to 400 min after boot" 0 "$rc" "stops at 400" "$out"
+[ "$(cat "$t/calls")" = "shutdown -h +393" ] && ok "one shutdown call, the old timer never cancelled first" || bad "one shutdown call: $(cat "$t/calls")"
+expect "the timer is read back and logged" 0 0 "timer.*400 min after boot" "$(cat "$t/session1/steps.log" 2>/dev/null)"
+out="$(run_main 'set_timer() { echo TIMER; }; step1() { echo STEP1; exit 0; }; main --i-have-ahmeds-yes')"
+[ "$(grep -n TIMER <<<"$out" | cut -d: -f1)" = 1 ] && ok "the timer is the first action" || bad "the timer is the first action: $out"
+out="$(run_main 'echo 421 > "$HOME/up"; main --i-have-ahmeds-yes; left_min')"
+expect "a part of a minute is never rounded past 400" 0 $? "^399$" "$out"
+for how in broken silent; do
+  rm -rf "$t/session1" "$t/scheduled"; : > "$t/timer-$how"
+  out="$(run_main 'at_min 7; main --i-have-ahmeds-yes')"; rc=$?
+  expect "a timer that is $how refuses the session" 2 "$rc" "timer" "$out"
+  refute "no step runs without a timer ($how)" STEP "$out"
+  rm "$t/timer-$how"
+done
+out="$(run_main 'at_min 7; sched 240 reboot; : > "$HOME/timer-silent"; main --i-have-ahmeds-yes')"
+expect "a scheduled reboot is not a power-off timer" 2 $? "timer" "$out"
+mkdir -p "$t/session1"; echo 1 > "$t/session1/start_epoch"
+out="$(run_main 'at_min 7; main --i-have-ahmeds-yes --only 7')"
+expect "--only 7 still packs when the timer cannot be set" 0 $? "STEP7" "$out"
+rm -rf "$t/session1" "$t/timer-silent"
+out="$(T_LINUX=1 T_FREE=10 fn "$t" 'at_min 7; main --i-have-ahmeds-yes')"; rc=$?
+expect "a refused preflight exits 2 in a real run" 2 "$rc" "PREFLIGHT FAILED" "$out"
+expect "a refused session gets the short timer back" 0 0 "^240$" "$(fn "$t" left_min)"
+echo x > "$t/session1/flags-A.txt"
+out="$(T_LINUX=1 T_FREE=10 fn "$t" 'at_min 7; main --i-have-ahmeds-yes --only 1')"
+expect "the timer is not shortened once native has run" 0 0 "^400$" "$(fn "$t" left_min)"
+
+stops='step7() { echo STEP7; }; '
+out="$(fn "$t" "$stops"'at_min 100; sched 400; rm -f "$HOME/calls"; check_stops; [ ! -e "$HOME/calls" ] && echo untouched')"
+expect "a good timer is left alone" 0 $? untouched "$out"
+out="$(fn "$t" "$stops"'at_min 100; rm "$SCHED_FILE"; check_stops; left_min')"
+expect "a missing timer is set again" 0 $? "^400$" "$out"
+out="$(fn "$t" "$stops"'at_min 211; sched 240; check_stops; left_min')"
+expect "a timer with 29 min left is moved" 0 $? "^400$" "$out"
+out="$(fn "$t" "$stops"'at_min 210; sched 240; check_stops; left_min')"
+expect "a timer with 30 min left is left alone" 0 $? "^240$" "$out"
+out="$(fn "$t" "$stops"'at_min 100; sched 500; check_stops; left_min')"
+expect "a timer past boot + 400 is brought back" 0 $? "^400$" "$out"
+out="$(fn "$t" "$stops"'at_min 360; sched 380; check_stops; left_min')"
+expect "never past boot + 400" 0 $? "^400$" "$out"
+out="$(fn "$t" "$stops"': > "$HOME/timer-broken"; at_min 100; rm "$SCHED_FILE"; check_stops; check_stops; check_stops; check_stops; echo FOUR; check_stops')"; rc=$?
+expect "four failed re-sets warn" 3 "$rc" FOUR "$out"
+expect "the fifth stops the session: no timer is an unbounded bill" 3 "$rc" "STOP CONDITION.*timer" "$out"
+rm "$t/timer-broken"
+out="$(fn "$t" "$stops"'sched 400; echo 1 > "$SESSION_DIR/start_epoch"; at_min 360; check_stops; echo PAST; at_min 361; check_stops')"; rc=$?
+expect "360 min after boot is still inside the limit" 3 "$rc" PAST "$out"
+expect "361 min after boot is over, whatever start_epoch says" 3 "$rc" "STOP CONDITION: total time 361" "$out"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+expect "the dry run shows the timer command" 0 $? "shutdown -h +" "$out"
 
 exit "$fail"

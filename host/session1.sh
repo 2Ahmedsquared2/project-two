@@ -21,7 +21,11 @@ set -euo pipefail
 # ---- limits (the plan's section 4; changing one is a commit with a reason) ----
 SYNC_WARN_MIN=90        # budget for step 2
 SYNC_STOP_MIN=120       # stop condition: not at the tip after this long
-TOTAL_STOP_MIN=360      # stop condition: whole session
+TOTAL_STOP_MIN=360      # stop condition: whole session, counted from boot (the machine is billed from there)
+AUTO_STOP_MIN=400       # the machine powers itself off this long after boot: the 360 above, 20 to pack, 20 spare
+BOOT_STOP_MIN=240       # what the machine sets for itself at every boot
+TIMER_MIN_LEFT=30       # a timer with less than this left is moved to AUTO_STOP_MIN
+TIMER_FAILS_STOP=5      # this many failed re-sets in a row stop the session
 MIN_FREE_GB=100         # stop condition: disk free
 START_FREE_GB=250       # preflight: disk free before the session (raw files, input copies and the archive)
 MAX_CLOCK_OFF_S=0.5     # preflight: the tip test compares the local clock with the chain's
@@ -60,6 +64,8 @@ PF_FAILED=0
 ONLY=""
 WRAPUP=0
 CURRENT_STEP=0
+SCHED_FILE=/run/systemd/shutdown/scheduled
+TIMER_FAILS=0
 LAST_MAJFLT=""
 MAJ_STREAK=0
 
@@ -140,12 +146,55 @@ step_begin() { # step_begin N TITLE BUDGET
 }
 
 # ---- stop conditions, checked in code ----
-elapsed_min() {
-  local now start
-  now="$(date +%s)"
-  start="$(cat "$SESSION_DIR/start_epoch")"
-  echo $(((now - start) / 60))
+uptime_s() { cut -d. -f1 /proc/uptime; }
+now_ms() { date +%s%3N; }
+elapsed_min() { echo $(($(uptime_s) / 60)); } # since boot, not since the script started
+
+# ---- the auto-stop timer: without it a lost session is billed without end ----
+timer_at() { # epoch second of the scheduled power-off, or "none"
+  local u
+  u="$(sed -n 's/^USEC=\([0-9][0-9]*\)$/\1/p' "$SCHED_FILE" 2> /dev/null || true)"
+  if [ -z "$u" ] || ! grep -q '^MODE=poweroff$' "$SCHED_FILE"; then echo none; else echo $((u / 1000000)); fi
 }
+set_timer() { # set_timer MIN : power off MIN minutes after boot, read back; 1 when that did not work
+  local up in_min at due
+  up="$(uptime_s)"
+  in_min=$(($1 - (up + 59) / 60))
+  if ((in_min < 1)); then say "auto-stop timer: ${1} min after boot has passed (up $((up / 60)) min)"; return 1; fi
+  # No 'shutdown -c' first: if setting fails, the timer that was there must stand.
+  sudo -n shutdown -h "+$in_min" > /dev/null 2>&1 || true
+  at="$(timer_at)"
+  due=$(($(now_ms) / 1000 - $(uptime_s) + $1 * 60))
+  if [ "$at" = none ] || ((at > due + 5 || at < due - 120)); then
+    say "auto-stop timer: cannot be set to ${1} min after boot (read back: $at, wanted about $due)"; return 1
+  fi
+  timer_log "power-off ${1} min after boot, read back as $at (in $in_min min)"
+}
+timer_log() {
+  say "auto-stop timer: $*"
+  if [ -d "$SESSION_DIR" ]; then echo "auto-stop timer: $*" >> "$SESSION_DIR/steps.log"; fi
+}
+keep_timer() { # at every check: the timer is there, not too near and not past the limit
+  local at now limit why=""
+  at="$(timer_at)"
+  now=$(($(now_ms) / 1000))
+  limit=$((now - $(uptime_s) + AUTO_STOP_MIN * 60))
+  if [ "$at" = none ]; then why="it was missing"
+  elif ((at > limit + 60)); then why="it was later than ${AUTO_STOP_MIN} min after boot"
+  elif ((at - now < TIMER_MIN_LEFT * 60 && limit - at > 120)); then why="under ${TIMER_MIN_LEFT} min were left"; fi
+  if [ -z "$why" ]; then TIMER_FAILS=0; return 0; fi
+  timer_log "set again: $why"
+  if set_timer "$AUTO_STOP_MIN"; then TIMER_FAILS=0; return 0; fi
+  TIMER_FAILS=$((TIMER_FAILS + 1))
+  timer_log "WARNING: not set ($TIMER_FAILS of $TIMER_FAILS_STOP)"
+  if ((TIMER_FAILS >= TIMER_FAILS_STOP)); then halt "the auto-stop timer cannot be set: the machine would run, and be billed, without end"; fi
+}
+refuse_session() { # nothing worth keeping yet: exit 2, with the short timer back so that a refusal is not billed longer
+  if [ ! -e "$SESSION_DIR/flags-A.txt" ]; then set_timer "$BOOT_STOP_MIN" || true; fi
+  say "The machine is on and billed until the timer or the aws agent stops it."
+  exit 2
+}
+
 free_gb() { df -BG --output=avail "$HL_HOME" | tail -n1 | tr -dc '0-9'; }
 avail_mb() { awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo; }
 native_pid() { pgrep -x hl-node | head -n1 || true; }
@@ -181,8 +230,9 @@ halt() { # halt REASON : stop native, pack what exists, exit 3
 check_stops() {
   if ((WRAPUP == 1)); then return 0; fi
   local mins free avail mf pid
+  keep_timer
   mins="$(elapsed_min)"
-  if ((mins > TOTAL_STOP_MIN)); then halt "total time ${mins} min is over ${TOTAL_STOP_MIN} min"; fi
+  if ((mins > TOTAL_STOP_MIN)); then halt "total time ${mins} min since boot is over ${TOTAL_STOP_MIN} min"; fi
   free="$(free_gb)"
   if ((free < MIN_FREE_GB)); then halt "disk free ${free} GB is under ${MIN_FREE_GB} GB"; fi
   avail="$(avail_mb)"
@@ -454,10 +504,10 @@ pf_states() { # the newest state may be cut off by the last stop, so the one bef
 
 step1() {
   step_begin 1 "Start, disk and memory, tools, host record" "$B1"
-  check "preflight (also alone: --preflight): node files and their home, cargo, ${START_FREE_GB} GB free, clock within ${MAX_CLOCK_OFF_S} s, hl-node --version and flags, an old timing line, an old state; a failure exits 2 before anything starts" preflight
+  check "preflight (also alone: --preflight): node files and their home, cargo, ${START_FREE_GB} GB free, clock within ${MAX_CLOCK_OFF_S} s, hl-node --version and flags, an old timing line, an old state; a failure exits 2 before anything starts" step1_preflight
   manual "start the machine <INSTANCE> with profile <PROFILE> in <REGION>; re-read the list price first (the plan quotes it from 2026-11-19)"
   manual "open inbound 4001 and 4002 in the security group <SG> for the session only; nothing else, 3001 never"
-  manual "read the auto-shutdown timer (set at launch to 4 hours after each start) and set it to 6 hours"
+  note "the auto-stop timer was set before this step: power-off ${AUTO_STOP_MIN} min after boot. It is read again at every stop check"
   manual "before this script: Ahmed's sign-in works and the Mac has 10 GB free for the results"
   if ((DRY == 0)); then
     mkdir -p "$SESSION_DIR"
@@ -480,10 +530,12 @@ step1() {
   put steps.log "step 1 end"
 }
 
+step1_preflight() { if ! (preflight); then refuse_session; fi; }
+
 native_times_after_build() {
   PF_FAILED=0
   pf_native_times
-  if ((PF_FAILED == 1)); then say "native was not started. The machine is on and billed: have the aws agent stop it."; exit 2; fi
+  if ((PF_FAILED == 1)); then refuse_session; fi
 }
 
 step2() {
@@ -842,18 +894,32 @@ on_exit() {
 }
 
 main() {
+  local timer_said
   parse_args "$@"
   if ! have_cargo && [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi # not a login shell
   if ((PREFLIGHT == 1)); then preflight; exit 0; fi
   trap on_exit EXIT
   if ((DRY == 1)); then
     say "session1.sh DRY RUN: nothing is started, written or run. Repo $REPO_DIR, session directory $SESSION_DIR."
-    say "total budget ${TOTAL_BUDGET} min; hard stop at ${TOTAL_STOP_MIN} min. Stop conditions: sync over ${SYNC_STOP_MIN} min, hash changed, disk under ${MIN_FREE_GB} GB, memory pressure, total over ${TOTAL_STOP_MIN} min."
+    say "total budget ${TOTAL_BUDGET} min; hard stop at ${TOTAL_STOP_MIN} min. Stop conditions: sync over ${SYNC_STOP_MIN} min, hash changed, disk under ${MIN_FREE_GB} GB, memory pressure, no auto-stop timer, total over ${TOTAL_STOP_MIN} min since boot."
+    say "first action, before step 1: the auto-stop timer, ${AUTO_STOP_MIN} min after boot; without it the session is refused"
+    plan "sudo shutdown -h +<${AUTO_STOP_MIN} - minutes since boot>; cat $SCHED_FILE"
   else
     if [ -n "$ONLY" ] && [ "$ONLY" != 1 ] && [ ! -s "$SESSION_DIR/start_epoch" ]; then
       echo "session1.sh: --only $ONLY needs the state of an earlier run in $SESSION_DIR" >&2; exit 2
     fi
-    mkdir -p "$SESSION_DIR"
+    if timer_said="$(set_timer "$AUTO_STOP_MIN")"; then
+      say "$timer_said"
+    elif [ "$ONLY" = 7 ]; then # what was captured is still packed; stopping the machine is then up to the aws agent
+      say "$timer_said"; say "WARNING: no auto-stop timer. Step 7 goes on; the aws agent must stop the machine after it."
+    else
+      say "$timer_said"; say "session1.sh: refused, nothing was started. Without this timer a lost session is billed without end."
+      exit 2
+    fi
+    if [ ! -d "$SESSION_DIR" ]; then # else set_timer has logged it there already
+      mkdir -p "$SESSION_DIR"
+      printf '%s\n' "$timer_said" >> "$SESSION_DIR/steps.log"
+    fi
   fi
   if [ -n "$ONLY" ]; then
     "step$ONLY"
