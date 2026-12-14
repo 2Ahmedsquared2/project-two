@@ -56,6 +56,8 @@ MAX_RECORD_BYTES=50000000 # a larger file is not a small record: it stays out of
 MAX_TGZ_BYTES=500000000 # a larger records.tgz is not for the Mac: its disk is small
 SNAP_LATER_BLOCKS=10000 # a third book snapshot this long after the first
 SNAP_END_MIN=5          # and a fourth this long before the end of capture A
+SNAP_FIRST_MIN=60       # the first snapshot is asked for again this long; 20,100 blocks at 0.07 s (24 min) still fit after it
+SNAP_RETRY_MIN=3        # with this pause: a request that ran out of time may still be at work in native
 SNAP_TIMEOUT_S=120      # one snapshot request; under STALL_STOP_MIN, so that it never looks like a stall
 # Replay window. 'p2-node replay' reads its blocks as a stream, so memory no longer
 # limits it (91 MB for 20,000 blocks, measured on the Mac, not on the host); time does:
@@ -226,10 +228,14 @@ put() { # put FILE TEXT : write a record under the session directory
   printf '    -> record %s: %s\n' "$1" "$2"
   if ((DRY == 0)); then printf '%s\n' "$2" >> "$SESSION_DIR/$1"; fi
 }
+status() { # status TEXT : for the operator who polls STATUS.txt; what needs a look starts with ATTENTION
+  say "STATUS: $*"
+  if ((DRY == 0)) && [ -d "$SESSION_DIR" ]; then printf '%s %s\n' "$(date -u +%FT%TZ)" "$*" >> "$SESSION_DIR/STATUS.txt"; fi
+}
 step_begin() { # step_begin N TITLE BUDGET
   CURRENT_STEP="$1"
   printf '\n=== STEP %s: %s [budget %s min]\n' "$1" "$2" "$3"
-  if ((DRY == 0)); then put steps.log "step $1 start $(date -u +%FT%TZ)" > /dev/null; fi
+  if ((DRY == 0)); then put steps.log "step $1 start $(date -u +%FT%TZ)" > /dev/null; status "step $1 begins" > /dev/null; fi
 }
 
 # ---- stop conditions, checked in code ----
@@ -869,7 +875,7 @@ step4() {
   step_begin 4 "Capture A: flag set A, ${CAPTURE_A_MIN} min at the tip" "$B4"
   check "start the window, or continue the one an earlier run of this step started (capture-A.start is written once)" capture_start
   plan curl -X POST "$INFO_URL" -d "$(snapshot_body "$SESSION_DIR/l4/<label>.part")"
-  check "book snapshots: the first now (a second run of this step keeps the first one)" snapshot_first
+  check "book snapshots: the first now, and again every ${SNAP_RETRY_MIN} min for ${SNAP_FIRST_MIN} min until it is there; each failure is in STATUS.txt (a second run of this step keeps the first one)" snapshot_first
   note "the second ${REPLAY_BLOCKS} blocks after the first (the replay pair: ${REPLAY_COUNTED_BLOCKS} counted blocks after ${REPLAY_WARM_BLOCKS} of warm-up), taken from the minute loop below with its stop checks; if capture A ends first it is taken then, with fewer blocks, and snapshots.txt and RECORDING.txt say how many"
   note "right after the first: metaAndAssetCtxs and perpsAtOpenInterestCap per dex, answers for ${USERS_WANTED} users of the newest fills (local node only), and a snapshot with trigger orders"
   note "another ${SNAP_LATER_BLOCKS} blocks after the first and one ${SNAP_END_MIN} min before the end; all are kept, with the wall time of each in snapshots.txt, since a snapshot may slow native"
@@ -898,6 +904,7 @@ snapshot_body() { # snapshot_body OUT [true] : with trigger orders; the README's
   printf '{"type":"fileSnapshot","request":{"type":"l4Snapshots","includeUsers":true,"includeTriggerOrders":%s},"outPath":"%s","includeHeightInOutput":true}' "${2:-false}" "$1"
 }
 SNAP_H="" SNAP_LATER=0 SNAP_END=0
+SNAP_FIRST_TRIES=0 SNAP_FIRST_NEXT=0 SNAP_FIRST_UNTIL="" SNAP_FIRST_OVER=0 # times in s since boot
 take_snapshot() { # take_snapshot LABEL [true] : l4/LABEL-<height in the file>.json; sets SNAP_H, empty when it failed
   local tmp="$SESSION_DIR/l4/$1.part" t0 ms rc=0
   SNAP_H=""
@@ -920,10 +927,25 @@ first_height() { # the height IN the first snapshot's file: l4/START, written on
   if [ -s "$SESSION_DIR/l4/START" ]; then cat "$SESSION_DIR/l4/START"; fi
 }
 snapshot_first() { # the first snapshot of the replay window; l4/PAIR (two heights) is written when the second is taken
-  if [ -n "$(first_height)" ]; then return 0; fi
+  # Called again by the minute loop until it is there, so the stop checks go on and capture A gets no longer.
+  if [ -n "$(first_height)" ] || ((SNAP_FIRST_OVER == 1 || $(uptime_s) < SNAP_FIRST_NEXT)); then return 0; fi
+  if [ -z "$SNAP_FIRST_UNTIL" ]; then SNAP_FIRST_UNTIL=$(($(uptime_s) + SNAP_FIRST_MIN * 60)); fi
   take_snapshot start
-  if [ -n "$SNAP_H" ]; then echo "$SNAP_H" > "$SESSION_DIR/l4/START"; fi
-  account_state
+  SNAP_FIRST_TRIES=$((SNAP_FIRST_TRIES + 1))
+  if [ -n "$SNAP_H" ]; then
+    echo "$SNAP_H" > "$SESSION_DIR/l4/START"
+    if ((SNAP_FIRST_TRIES > 1)); then status "the first book snapshot is there after $SNAP_FIRST_TRIES tries, height $SNAP_H: the window starts from it"; fi
+    account_state
+    return 0
+  fi
+  SNAP_FIRST_NEXT=$(($(uptime_s) + SNAP_RETRY_MIN * 60))
+  if ((SNAP_FIRST_NEXT <= SNAP_FIRST_UNTIL)); then
+    status "ATTENTION: the first book snapshot failed (try $SNAP_FIRST_TRIES, snapshots.txt). Asked again every $SNAP_RETRY_MIN min, for $SNAP_FIRST_MIN min in all; the recording goes on"
+  else
+    SNAP_FIRST_OVER=1
+    status "ATTENTION: NO FIRST SNAPSHOT after $SNAP_FIRST_TRIES tries in $SNAP_FIRST_MIN min, not asked again: no replay pair. The recording goes on; a state file in abci/ may still give a start"
+    account_state
+  fi
 }
 account_state() { # what the account-state work compares with the first snapshot, right after it; a failure stops nothing
   info_dexes metaAndAssetCtxs
@@ -954,7 +976,10 @@ take_second() { # take_second WHY : the second snapshot; writes l4/PAIR and how 
   h0="$(first_height)"
   SNAP_SECOND=$((SNAP_SECOND + 1))
   take_snapshot second
-  if [ -z "$SNAP_H" ]; then return 0; fi
+  if [ -z "$SNAP_H" ]; then
+    status "ATTENTION: the second book snapshot failed (try $SNAP_SECOND of 2, snapshots.txt)$( ((SNAP_SECOND < 2)) || echo ': no replay pair'); the recording goes on"
+    return 0
+  fi
   n=$((SNAP_H - h0))
   echo "$h0 $SNAP_H" > "$SESSION_DIR/l4/PAIR"
   echo "$1" > "$SESSION_DIR/l4/PAIR.why"
@@ -966,6 +991,7 @@ take_second() { # take_second WHY : the second snapshot; writes l4/PAIR and how 
 }
 snapshot_due() { # snapshot_due NOW END [final] : the other snapshots, once each; the second of the pair when its height is reached, or at the end
   local h0 h
+  if [ "${3:-}" != final ]; then snapshot_first; fi
   h0="$(first_height)"
   h="$(last_height)"
   if ((SNAP_LATER == 0)) && [ -n "$h0" ] && ((${h:-0} >= h0 + SNAP_LATER_BLOCKS)); then SNAP_LATER=1; take_snapshot later; fi
