@@ -14,6 +14,7 @@ pub mod grids;
 pub mod hl_exec_engine;
 pub mod native_times;
 pub mod replay;
+pub mod source;
 pub mod stats;
 pub mod timing;
 pub mod warmbench;

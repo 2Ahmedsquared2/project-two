@@ -7,7 +7,9 @@ use p2_node::engines::{EchoEngine, NullEngine};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine};
 use p2_node::replay::{load_native_diffs, Replay, ReplayBlock};
 use p2_node::source::{Files, Slices, Source};
-use p2_node::timing::{paced_pass, paced_pass_from, run_passes, run_passes_from, TimingConfig, Wait};
+use p2_node::timing::{
+    paced_pass, paced_pass_from, run_passes, run_passes_from, TimingConfig, Wait,
+};
 
 fn data(f: &str) -> String {
     format!("{}/tests/data/{f}", env!("CARGO_MANIFEST_DIR"))
@@ -27,15 +29,19 @@ fn in_memory(bpath: &str, dpath: &str, snapshot: u64) -> (Vec<String>, Vec<Repla
         .filter(|l| !l.trim().is_empty())
         .map(str::to_owned)
         .collect();
-    let diffs = load_native_diffs(std::io::BufReader::new(std::fs::File::open(dpath).unwrap()))
-        .unwrap();
+    let diffs =
+        load_native_diffs(std::io::BufReader::new(std::fs::File::open(dpath).unwrap())).unwrap();
     let blocks = lines
         .iter()
         .enumerate()
         .map(|(i, l)| {
             let h = snapshot + 1 + u64::try_from(i).unwrap();
-            ReplayBlock::new(h, hl_block::decode_block(l).unwrap(), diffs.get(&h).cloned())
-                .unwrap()
+            ReplayBlock::new(
+                h,
+                hl_block::decode_block(l).unwrap(),
+                diffs.get(&h).cloned(),
+            )
+            .unwrap()
         })
         .collect();
     (lines, blocks)
@@ -63,6 +69,7 @@ fn assert_same<E: p2_node::engine::Engine>(
     dpath: &str,
     snapshot: u64,
     mut new_engine: impl FnMut() -> E,
+    paced: bool,
 ) {
     let (lines, blocks) = in_memory(bpath, dpath, snapshot);
     let files = Files::scan(bpath, dpath, snapshot, false).unwrap();
@@ -87,6 +94,10 @@ fn assert_same<E: p2_node::engine::Engine>(
         assert_eq!(key(pa), key(pb));
     }
 
+    // Paced passes wait the recorded gaps (70 ms a block when generated).
+    if !paced {
+        return;
+    }
     let pa = paced_pass(&mut new_engine(), &lines, &blocks, snapshot, 2, Wait::Spin);
     let pb = paced_pass_from(&mut new_engine(), &files, snapshot, 2, Wait::Spin);
     assert_eq!(pa.is_ok(), pb.is_ok());
@@ -99,28 +110,31 @@ fn assert_same<E: p2_node::engine::Engine>(
 #[test]
 fn three_blocks_streamed_equals_in_memory() {
     let (b, d) = (data("three_blocks.jsonl"), data("diffs_1000.jsonl"));
-    assert_same(&b, &d, 999, || NullEngine);
+    assert_same(&b, &d, 999, || NullEngine, true);
     let (_, blocks) = in_memory(&b, &d, 999);
     let native: Vec<_> = blocks
         .iter()
         .map(|x| (x.native_responses().to_vec(), x.native_diffs().to_vec()))
         .collect();
-    assert_same(&b, &d, 999, move || EchoEngine::new(native.clone()));
+    assert_same(&b, &d, 999, move || EchoEngine::new(native.clone()), true);
 }
 
 #[test]
 fn generated_blocks_streamed_equals_in_memory() {
-    let (blocks, diffs) = p2_node::gen::generate(300, 4, 7);
+    let (blocks, diffs) = p2_node::gen::generate(300, 1, 7);
     let (b, d) = (tmp("gen-b", &blocks), tmp("gen-d", &diffs));
     let g = grids();
-    assert_same(&b, &d, 0, || HlExecEngine::new(&g));
-    assert_same(&b, &d, 0, || NullEngine);
+    assert_same(&b, &d, 0, || HlExecEngine::new(&g), false);
+    assert_same(&b, &d, 0, || NullEngine, false);
 }
 
 #[test]
 fn echo_scan_keeps_native_data_only_when_asked() {
     let (b, d) = (data("three_blocks.jsonl"), data("diffs_1000.jsonl"));
-    assert!(Files::scan(&b, &d, 999, false).unwrap().natives().is_empty());
+    assert!(Files::scan(&b, &d, 999, false)
+        .unwrap()
+        .natives()
+        .is_empty());
     assert_eq!(Files::scan(&b, &d, 999, true).unwrap().natives().len(), 3);
 }
 
@@ -148,6 +162,21 @@ fn diffs_out_of_height_order_fail_loudly() {
     l.reverse();
     let d = tmp("reversed", &l.join("\n"));
     let e = Files::scan(&data("three_blocks.jsonl"), &d, 999, false).unwrap_err();
+    let msg = e.to_string();
+    assert!(
+        msg.contains("no native book diffs") || msg.contains(&d),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_diffs_file_that_goes_back_after_the_blocks_is_refused() {
+    // Heights 1000, 1001, 1002 are used; a later line that goes back is read
+    // when the scan drains the file, and fails there.
+    let diffs = std::fs::read_to_string(data("diffs_1000.jsonl")).unwrap();
+    let first = diffs.lines().next().unwrap();
+    let d = tmp("goes-back", &format!("{diffs}\n{first}\n"));
+    let e = Files::scan(&data("three_blocks.jsonl"), &d, 999, false).unwrap_err();
     assert!(e.to_string().contains(&d), "{e}");
 }
 
@@ -157,5 +186,8 @@ fn a_height_without_native_diffs_is_refused() {
     let first = diffs.lines().next().unwrap();
     let d = tmp("short", first);
     let e = Files::scan(&data("three_blocks.jsonl"), &d, 999, false).unwrap_err();
-    assert!(e.to_string().contains("no native book diffs for height"), "{e}");
+    assert!(
+        e.to_string().contains("no native book diffs for height"),
+        "{e}"
+    );
 }

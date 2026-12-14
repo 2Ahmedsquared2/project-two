@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Lines};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use hl_node_convert::node::{Batch, BlockBatches, BookDiff};
 use serde_json::Value;
@@ -40,6 +41,36 @@ pub struct Item<'a> {
     pub line: Cow<'a, str>,
     /// The block with native's responses and diffs.
     pub rb: Cow<'a, ReplayBlock>,
+}
+
+static ALIVE: AtomicUsize = AtomicUsize::new(0);
+static ALIVE_PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// Most streamed items (a raw line with its prepared block) alive at once
+/// since [`reset_alive_peak`]. The memory probe: a bounded read-ahead keeps it
+/// at a few, however long the window.
+#[must_use]
+pub fn alive_peak() -> usize {
+    ALIVE_PEAK.load(Relaxed)
+}
+
+/// Starts the peak again from the items alive now.
+pub fn reset_alive_peak() {
+    ALIVE_PEAK.store(ALIVE.load(Relaxed), Relaxed);
+}
+
+impl std::borrow::Borrow<ReplayBlock> for Item<'_> {
+    fn borrow(&self) -> &ReplayBlock {
+        &self.rb
+    }
+}
+
+impl Drop for Item<'_> {
+    fn drop(&mut self) {
+        if matches!(self.rb, Cow::Owned(_)) {
+            ALIVE.fetch_sub(1, Relaxed);
+        }
+    }
 }
 
 /// The blocks of one pass, in order.
@@ -136,7 +167,9 @@ impl Stream<'_> {
                 None => match self.diffs.next() {
                     None => return Ok(None),
                     Some(Ok(b)) => b,
-                    Some(Err(e)) => return Err(SourceError::Text(format!("{}: {e}", self.diffs_path))),
+                    Some(Err(e)) => {
+                        return Err(SourceError::Text(format!("{}: {e}", self.diffs_path)))
+                    }
                 },
             };
             match b.block_number.cmp(&height) {
@@ -177,9 +210,8 @@ impl<'a> Iterator for Stream<'a> {
         self.index += 1;
         Some((|| {
             let height = height_at(self.snapshot, i)?;
-            let block = hl_block::decode_block(&line).map_err(|e| {
-                SourceError::Text(format!("{}:{}: {e}", self.blocks_path, i + 1))
-            })?;
+            let block = hl_block::decode_block(&line)
+                .map_err(|e| SourceError::Text(format!("{}:{}: {e}", self.blocks_path, i + 1)))?;
             let diffs = self
                 .diffs_for(height)?
                 .ok_or(ReplayError::NoNativeDiffs { height })?;
@@ -189,6 +221,8 @@ impl<'a> Iterator for Stream<'a> {
                     return Err(ReplayError::DecodedHeight { height, decoded }.into());
                 }
             }
+            let now = ALIVE.fetch_add(1, Relaxed) + 1;
+            ALIVE_PEAK.fetch_max(now, Relaxed);
             Ok(Item {
                 line: Cow::Owned(line),
                 rb: Cow::Owned(rb),
@@ -220,7 +254,8 @@ impl Files {
         let mut prev: Option<u64> = None;
         let (mut ids, mut regression, mut natives) = (Vec::new(), None, Vec::new());
         for item in s.by_ref() {
-            let rb = item?.rb;
+            let item = item?;
+            let rb = &item.rb;
             let t = rb.block().time_ns;
             if regression.is_none() && prev.is_some_and(|p| t < p) {
                 regression = Some(rb.height());
