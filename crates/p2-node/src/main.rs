@@ -11,8 +11,11 @@ use hl_warm::{lock_memory, pin_current_thread, GateConfig, LockOutcome, WarmGate
 use p2_node::engine::Engine;
 use p2_node::engines::{EchoEngine, NullEngine};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid, SeedReport};
-use p2_node::replay::{height_at, load_native_diffs, Misaligned, ReplayBlock, ReplayError};
-use p2_node::timing::{paced_pass, prewarm, run_passes, Pass, Timed, TimingConfig, Wait};
+use p2_node::replay::{height_at, load_native_diffs, Misaligned, ReplayError};
+use p2_node::source::{Files, Source};
+use p2_node::timing::{
+    paced_pass_from, prewarm_from, run_passes_from, Pass, Timed, TimingConfig, Wait,
+};
 
 const USAGE: &str = "usage:
   p2-node replay --blocks <replica_cmds file> --diffs <node_raw_book_diffs batch file> --snapshot-height <H>
@@ -219,13 +222,13 @@ fn gen(a: &Args) -> ExitCode {
 /// passes only if the gate then opens.
 fn gated_passes<E: Engine>(
     new_engine: &mut impl FnMut() -> E,
-    (lines, blocks, snapshot): (&[String], &[ReplayBlock], u64),
+    (src, snapshot): (&dyn Source, u64),
     cfg: TimingConfig,
     gate: &mut WarmGate,
     t0: Instant,
 ) -> Result<Timed, String> {
     if cfg.prewarm_passes > 0 {
-        prewarm(new_engine, lines, blocks, snapshot, &cfg).map_err(|e| e.to_string())?;
+        prewarm_from(new_engine, src, snapshot, &cfg).map_err(|e| e.to_string())?;
         let _ = gate.pass("prewarm", now_ns(t0));
     }
     if gate.on_event(now_ns(t0)) != hl_warm::Phase::Measured {
@@ -235,7 +238,7 @@ fn gated_passes<E: Engine>(
         prewarm_passes: 0,
         ..cfg
     };
-    run_passes(new_engine, lines, blocks, snapshot, &counted).map_err(|e| e.to_string())
+    run_passes_from(new_engine, src, snapshot, &counted).map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -355,57 +358,20 @@ fn replay(a: &Args) -> ExitCode {
     let mut warm = String::new();
     let _ = writeln!(warm, "pin core: {core:?}");
 
-    let lines: Vec<String> = match std::fs::read_to_string(bpath) {
-        Ok(s) => s
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(str::to_owned)
-            .collect(),
+    // The window is read as a stream: one scan checks it and keeps one
+    // (height, block time) pair per block, and every pass reads the files
+    // again, so memory does not grow with the number of blocks. The echo
+    // engine replays native's own data and so alone holds all of it.
+    let files = match Files::scan(bpath, dpath, snapshot, engine == "echo") {
+        Ok(f) => f,
         Err(e) => {
-            eprintln!("{bpath}: {e}");
+            eprintln!("{e}");
             return ExitCode::from(1);
         }
     };
-    if lines.is_empty() {
+    if files.is_empty() {
         eprintln!("{bpath}: no blocks");
         return ExitCode::from(1);
-    }
-    let diffs: HashMap<u64, (u64, Vec<_>)> = match std::fs::File::open(dpath).map(BufReader::new) {
-        Ok(r) => match load_native_diffs(r) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("{dpath}: {e}");
-                return ExitCode::from(1);
-            }
-        },
-        Err(e) => {
-            eprintln!("{dpath}: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    let mut blocks = Vec::with_capacity(lines.len());
-    for (i, l) in lines.iter().enumerate() {
-        let h = match p2_node::replay::height_at(snapshot, i) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
-        };
-        let b = match hl_block::decode_block(l) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("{bpath}:{}: {e}", i + 1);
-                return ExitCode::from(1);
-            }
-        };
-        match ReplayBlock::new(h, b, diffs.get(&h).cloned()) {
-            Ok(rb) => blocks.push(rb),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(1);
-            }
-        }
     }
     let _ = gate.pass("load", now_ns(t0));
     // Locked after loading. Refused on a host without unlimited RLIMIT_MEMLOCK;
@@ -425,17 +391,15 @@ fn replay(a: &Args) -> ExitCode {
         eprintln!("warm gate closed:\n{}{not_steps}", gate.report());
         return ExitCode::from(1);
     }
-    let native: Vec<_> = blocks
-        .iter()
-        .map(|b| (b.native_responses().to_vec(), b.native_diffs().to_vec()))
-        .collect();
+    let native = files.natives();
     let cfg = TimingConfig {
         passes,
         prewarm_passes: prewarm,
         window_blocks: window,
     };
-    let input = (&lines[..], &blocks[..], snapshot);
-    let seed = match seed_setup(a, &grids, &blocks, snapshot) {
+    let src: &dyn Source = &files;
+    let input = (src, snapshot);
+    let seed = match seed_setup(a, &grids, &files, snapshot) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -463,23 +427,28 @@ fn replay(a: &Args) -> ExitCode {
     // Before any other pass: the process must not have executed these blocks.
     // (Loading decoded them, to check that they line up with native's files.)
     let paced = match wait.map(|w| {
-        let native_ns = native_column(a.get("--native-times"), &blocks)?;
+        let native_ns = native_column(a.get("--native-times"), files.ids())?;
         let pass = match engine {
-            "echo" => paced_pass(
-                &mut EchoEngine::new(native.clone()),
-                &lines,
-                &blocks,
+            "echo" => paced_pass_from(
+                &mut EchoEngine::new(native.to_vec()),
+                &files,
                 snapshot,
                 window,
                 w,
             ),
-            "hl-exec" => paced_pass(&mut new_hl(), &lines, &blocks, snapshot, window, w),
-            _ => paced_pass(&mut NullEngine, &lines, &blocks, snapshot, window, w),
+            "hl-exec" => paced_pass_from(&mut new_hl(), &files, snapshot, window, w),
+            _ => paced_pass_from(&mut NullEngine, &files, snapshot, window, w),
         };
         // Only a whole native snapshot is a confirmed state to start from.
         let confirmed = engine == "hl-exec" && seed.as_ref().is_some_and(|s| s.1.skipped() == 0);
         let pass = pass.map_err(|e| e.to_string())?;
-        Ok::<_, String>(paced_window(&pass, &blocks, &native_ns, confirmed, window))
+        Ok::<_, String>(paced_window(
+            &pass,
+            files.ids(),
+            &native_ns,
+            confirmed,
+            window,
+        ))
     }) {
         None => None,
         Some(Ok(samples)) => Some(samples),
@@ -490,7 +459,7 @@ fn replay(a: &Args) -> ExitCode {
     };
     let timed = match engine {
         "echo" => gated_passes(
-            &mut || EchoEngine::new(native.clone()),
+            &mut || EchoEngine::new(native.to_vec()),
             input,
             cfg,
             &mut gate,
@@ -520,7 +489,7 @@ fn replay(a: &Args) -> ExitCode {
         }
         if let Some(path) = a.get("--end-snapshot") {
             let mut e = new_hl();
-            if let Err(err) = p2_node::replay::Replay::run(&mut e, &blocks, snapshot) {
+            if let Err(err) = p2_node::replay::Replay::run_from(&mut e, &files, snapshot) {
                 eprintln!("{err}");
                 return ExitCode::from(1);
             }
@@ -545,7 +514,7 @@ fn replay(a: &Args) -> ExitCode {
         }
     }
     let mut report = String::new();
-    let _ = writeln!(report, "engine {engine}  blocks {}  passes {passes}  prewarm {prewarm}  window {window}  core {core:?}", blocks.len());
+    let _ = writeln!(report, "engine {engine}  blocks {}  passes {passes}  prewarm {prewarm}  window {window}  core {core:?}", files.len());
     report.push_str(&seed_text);
     report.push_str(&first.to_text());
     report.push_str(&end_text);
@@ -597,18 +566,14 @@ fn replay(a: &Args) -> ExitCode {
 }
 
 /// Native's `apply_duration` for each block, all `None` without a file.
-fn native_column(path: Option<&str>, blocks: &[ReplayBlock]) -> Result<Vec<Option<u64>>, String> {
+fn native_column(path: Option<&str>, ids: &[(u64, u64)]) -> Result<Vec<Option<u64>>, String> {
     let Some(path) = path else {
-        return Ok(vec![None; blocks.len()]);
+        return Ok(vec![None; ids.len()]);
     };
-    let ids: Vec<(u64, u64)> = blocks
-        .iter()
-        .map(|b| (b.height(), b.block().time_ns))
-        .collect();
     std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
         .and_then(|t| p2_node::native_times::by_height(&t))
-        .and_then(|m| p2_node::native_times::join(&ids, &m))
+        .and_then(|m| p2_node::native_times::join(ids, &m))
         .map_err(|e| format!("--native-times {path}: {e}"))
 }
 
@@ -616,19 +581,19 @@ fn native_column(path: Option<&str>, blocks: &[ReplayBlock]) -> Result<Vec<Optio
 /// did not start from a `confirmed` state.
 fn paced_window(
     pass: &Pass,
-    blocks: &[ReplayBlock],
+    ids: &[(u64, u64)],
     native_ns: &[Option<u64>],
     confirmed: bool,
     warmup: u64,
 ) -> Vec<p2_node::bins::Sample> {
     pass.rows
         .iter()
-        .zip(blocks)
+        .zip(ids)
         .zip(native_ns)
         .skip(usize::try_from(warmup).unwrap_or(usize::MAX))
-        .map(|((r, b), &native_ns)| p2_node::bins::Sample {
+        .map(|((r, &(_, time_ns)), &native_ns)| p2_node::bins::Sample {
             height: r.height,
-            time_ns: b.block().time_ns,
+            time_ns,
             actions: r.actions,
             counted: r.counted && confirmed,
             lag_ns: r.lag_ns,
@@ -643,7 +608,7 @@ fn paced_window(
 fn seed_setup(
     a: &Args,
     grids: &[AssetGrid],
-    blocks: &[ReplayBlock],
+    files: &Files,
     snapshot: u64,
 ) -> Result<Option<(hl_node_convert::snapshot::L4Snapshot, SeedReport)>, String> {
     let Some(path) = a.get("--seed-snapshot") else {
@@ -663,8 +628,13 @@ fn seed_setup(
             v.parse()
                 .map_err(|_| format!("--seed-next-oid: not a number: {v}"))?,
         ),
-        None => NextOid::derive(blocks)
-            .ok_or("no oid in the blocks' native data: give --seed-next-oid")?,
+        None => NextOid::derive_from(
+            files
+                .open()
+                .map_err(|e| e.to_string())?
+                .map_while(Result::ok),
+        )
+        .ok_or("no oid in the blocks' native data: give --seed-next-oid")?,
     };
     let (_, rep) = HlExecEngine::from_snapshot(grids, &snap, snapshot, &next)?;
     Ok(Some((snap, rep)))
