@@ -3,6 +3,7 @@
 # no decisions left. Page: docs/bench/SESSION1.md. Method: docs/bench/METHOD.md B1.
 #
 # Usage: host/session1.sh --dry-run               print every step, command and budget; change nothing
+#        host/session1.sh --preflight             on the host: the checks that need no synced node; only reads
 #        host/session1.sh --i-have-ahmeds-yes     the real run, on the Tokyo host, after Ahmed said yes
 #        add --only N to run one step again (1..7) after a stop or a crash
 #
@@ -22,6 +23,8 @@ SYNC_WARN_MIN=90        # budget for step 2
 SYNC_STOP_MIN=120       # stop condition: not at the tip after this long
 TOTAL_STOP_MIN=360      # stop condition: whole session
 MIN_FREE_GB=100         # stop condition: disk free
+START_FREE_GB=250       # preflight: disk free before the session (raw files, input copies and the archive)
+MAX_CLOCK_OFF_S=0.5     # preflight: the tip test compares the local clock with the chain's
 MIN_AVAIL_MB=4096       # stop condition: MemAvailable
 MAJFLT_PER_CHECK=1000   # native major faults between two 60 s checks that count as "rising"
 MAJFLT_STREAK_STOP=3    # this many such checks in a row stop the session
@@ -52,6 +55,8 @@ INFO_URL="http://localhost:3001/info"
 
 DRY=0
 REAL=0
+PREFLIGHT=0
+PF_FAILED=0
 ONLY=""
 WRAPUP=0
 CURRENT_STEP=0
@@ -61,35 +66,41 @@ MAJ_STREAK=0
 usage() {
   cat <<'EOF'
 usage: host/session1.sh --dry-run
+       host/session1.sh --preflight
        host/session1.sh --i-have-ahmeds-yes [--only N]
 --dry-run prints every step, its commands and budget and changes nothing.
+--preflight checks on the host what can be checked before native runs; it only
+reads, and exits 2 when something is missing.
 The real run starts native and needs Ahmed's yes for the paid session.
 EOF
 }
 
-while (($# > 0)); do
-  case "$1" in
-    --dry-run) DRY=1; shift ;;
-    --i-have-ahmeds-yes) REAL=1; shift ;;
-    --only)
-      if (($# < 2)); then usage >&2; exit 2; fi
-      ONLY="$2"; shift 2 ;;
-    -h | --help) usage; exit 0 ;;
-    *) echo "session1.sh: unknown argument: $1" >&2; usage >&2; exit 2 ;;
-  esac
-done
-if ((DRY == 1 && REAL == 1)); then
-  echo "session1.sh: --dry-run and --i-have-ahmeds-yes together make no sense" >&2; exit 2
-fi
-if ((DRY == 0 && REAL == 0)); then
-  echo "session1.sh: refused. Nothing runs without --dry-run or the explicit flag --i-have-ahmeds-yes." >&2
-  usage >&2
-  exit 2
-fi
-case "$ONLY" in "" | [1-7]) ;; *) echo "session1.sh: --only takes 1 to 7" >&2; exit 2 ;; esac
-if ((REAL == 1)) && [ "$(uname -s)" != Linux ]; then
-  echo "session1.sh: a real run is for the Linux host only (this is $(uname -s))" >&2; exit 2
-fi
+parse_args() {
+  while (($# > 0)); do
+    case "$1" in
+      --dry-run) DRY=1; shift ;;
+      --preflight) PREFLIGHT=1; shift ;;
+      --i-have-ahmeds-yes) REAL=1; shift ;;
+      --only)
+        if (($# < 2)); then usage >&2; exit 2; fi
+        ONLY="$2"; shift 2 ;;
+      -h | --help) usage; exit 0 ;;
+      *) echo "session1.sh: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+  done
+  if ((DRY + REAL + PREFLIGHT > 1)); then
+    echo "session1.sh: take one of --dry-run, --preflight and --i-have-ahmeds-yes" >&2; exit 2
+  fi
+  if ((DRY + REAL + PREFLIGHT == 0)); then
+    echo "session1.sh: refused. Nothing runs without --dry-run, --preflight or the explicit flag --i-have-ahmeds-yes." >&2
+    usage >&2
+    exit 2
+  fi
+  case "$ONLY" in "" | [1-7]) ;; *) echo "session1.sh: --only takes 1 to 7" >&2; exit 2 ;; esac
+  if ((DRY == 0)) && [ "$(uname -s)" != Linux ]; then
+    echo "session1.sh: a real run or a preflight is for the Linux host only (this is $(uname -s))" >&2; exit 2
+  fi
+}
 
 # ---- output helpers: one place prints, and runs only when not a dry run ----
 say() { printf '%s\n' "$*"; }
@@ -206,7 +217,13 @@ wait_min() { # wait_min MINUTES LABEL : sleep in 60 s steps, stop conditions eac
 }
 
 # ---- native data helpers ----
-newest_file() { { find "$1" -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -n1 | cut -d' ' -f2-; } || true; }
+newest_files() { # newest_files DIR N : the N files changed last, newest first
+  { find "$1" -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | awk -v n="$2" 'NR <= n' | cut -d' ' -f2-; } || true
+}
+newest_file() { newest_files "$1" 1; }
+last_block_line() { # last_block_line FILE : its newest complete line (native may be in the middle of writing one)
+  { tail -n 5 "$1" 2>/dev/null | grep '^{.*}$' | tail -n1; } || true
+}
 files_since() { # files_since DIR MARKER : files changed after MARKER, oldest hour first
   { find "$1" -type f -newer "$2" -print0 2>/dev/null | sort -zV | tr '\0' '\n'; } || true
 }
@@ -291,10 +308,153 @@ have_flag() { # have_flag BINARY FLAG : does the built tool's usage text mention
   grep -q -- "$2" <<< "$out"
 }
 
+# ================= preflight =================
+# What can be checked before native runs, so that a missing file or a changed
+# format costs minutes and not a sync. Reads only (one scratch directory, removed
+# again). A failure never reaches halt or step 7: nothing runs yet, nothing to pack.
+pf_ok() { say "    PREFLIGHT ok: $*"; }
+pf_fail() { say "    PREFLIGHT FAIL: $*"; PF_FAILED=1; }
+pf_skip() { say "    PREFLIGHT not checked: $*"; }
+
+other_homes() { echo "/home/* /root"; } # left as patterns: the caller expands them
+have_cargo() { command -v cargo > /dev/null; }
+node_bin() { # the node binary the visor left, or empty
+  local f
+  for f in "${SESSION1_HL_NODE:-}" "$HOME/hl-node" "$(dirname "$VISOR")/hl-node"; do
+    if [ -n "$f" ] && [ -x "$f" ]; then echo "$f"; return 0; fi
+  done
+}
+
+preflight() {
+  PF_FAILED=0
+  pf_files
+  pf_cargo
+  pf_disk
+  pf_clock
+  pf_binary
+  pf_native_times
+  pf_states
+  if ((PF_FAILED == 1)); then
+    say "PREFLIGHT FAILED: native was not started and there is nothing to pack. The machine is on and billed: fix the lines above, or have the aws agent stop it."
+    exit 2
+  fi
+  say "PREFLIGHT PASSED"
+}
+
+pf_files() {
+  local f h missing=""
+  for f in "$VISOR" "$HOME/visor.json" "$HOME/override_gossip_config.json" "$HL_HOME"; do
+    if [ ! -e "$f" ]; then missing="$missing $f"; fi
+  done
+  if [ -z "$missing" ]; then pf_ok "node files are in $HOME"; return 0; fi
+  pf_fail "missing:$missing (Install section of docs/NODE_SETUP.md)"
+  for h in $(other_homes); do # a home of another user may be closed to us, hence sudo
+    if [ "$h" != "$HOME" ] && { [ -e "$h/hl-visor" ] || sudo -n test -e "$h/hl-visor" 2> /dev/null; }; then
+      say "      node files are in $h but this run's HOME is $HOME: run this script as the user who owns $h"
+    fi
+  done
+}
+
+pf_cargo() {
+  if have_cargo; then pf_ok "cargo is on PATH"; else pf_fail "cargo is not on PATH and not in $HOME/.cargo/bin"; fi
+}
+
+pf_disk() {
+  local free
+  free="$(free_gb 2> /dev/null || true)"
+  case "$free" in
+    "" | *[!0-9]*) pf_fail "free disk of $HL_HOME cannot be read" ;;
+    *) if ((free >= START_FREE_GB)); then pf_ok "${free} GB free"; else
+      pf_fail "${free} GB free is under ${START_FREE_GB} GB (deleting old node data is Ahmed's decision)"; fi ;;
+  esac
+}
+
+clock_offset_s() { # seconds the system clock is off, without sign; empty when no time service says
+  local o
+  o="$({ chronyc tracking 2> /dev/null | awk '/^System time/ && $4 ~ /^[0-9.]+$/ {print $4}'; } || true)"
+  if [ -z "$o" ]; then
+    o="$({ timedatectl timesync-status 2> /dev/null | awk '$1 == "Offset:" {
+      v = $2; sub(/^[+-]/, "", v)
+      if (v ~ /^[0-9.]+us$/) printf "%.6f\n", v / 1000000
+      else if (v ~ /^[0-9.]+ms$/) printf "%.6f\n", v / 1000
+      else if (v ~ /^[0-9.]+s$/) printf "%.6f\n", v + 0 }'; } || true)"
+  fi
+  echo "$o"
+}
+
+pf_clock() {
+  local off
+  if [ "$(timedatectl show -p NTPSynchronized --value 2> /dev/null || true)" != yes ]; then
+    pf_fail "the clock is not synchronized (timedatectl); the tip test needs it"; return 0
+  fi
+  off="$(clock_offset_s)"
+  if [ -z "$off" ]; then pf_fail "the clock offset cannot be read (chronyc tracking, timedatectl timesync-status)"; return 0; fi
+  if awk -v o="$off" -v m="$MAX_CLOCK_OFF_S" 'BEGIN { exit !(o <= m) }'; then
+    pf_ok "clock synchronized, off by $off s"
+  else
+    pf_fail "the clock is off by $off s, over $MAX_CLOCK_OFF_S s: 'sudo chronyc makestep', then again"
+  fi
+}
+
+pf_binary() {
+  local n v help f missing="" seen=0
+  n="$(node_bin)"
+  if [ -z "$n" ]; then pf_skip "hl-node (no binary yet, the visor fetches it): step 2 records its hash and version, and halts when no process comes up"; return 0; fi
+  if v="$(timeout 20 "$n" --version 2>&1 < /dev/null)" && [ -n "$v" ]; then
+    pf_ok "$n --version: $(head -n1 <<< "$v")"
+  else
+    pf_fail "$n --version fails or prints nothing: $(head -n1 <<< "$v")"
+  fi
+  help="$({ timeout 20 "$n" --help; timeout 20 "$n" run-non-validator --help; } 2>&1 < /dev/null || true)"
+  for f in "${FLAGS_A[@]}"; do
+    case "$f" in --*) ;; *) continue ;; esac
+    if grep -Eq -- "(^|[^a-z-])$f([^a-z-]|\$)" <<< "$help"; then seen=1; else missing="$missing $f"; fi
+  done
+  if [ -z "$missing" ]; then pf_ok "--help names every flag of set A"
+  elif ((seen == 0)); then pf_skip "the flags of set A (--help names none of them): step 2 halts when native does not come up with them"
+  else pf_fail "--help does not name these flags of set A:$missing"; fi
+}
+
+native_times_reads() { # native_times_reads FILE : does p2-node read the newest complete line of FILE
+  local d rc=1
+  d="$(mktemp -d "${TMPDIR:-/tmp}/s1pf.XXXXXX")" || return 1
+  last_block_line "$1" > "$d/line"
+  if [ -s "$d/line" ] && timeout 60 "$BIN/p2-node" native-times "$d/line" > /dev/null 2>&1; then rc=0; fi
+  rm -rf "$d"
+  return "$rc"
+}
+
+pf_native_times() {
+  local f
+  f="$(newest_file "$HL_HOME/data/node_fast_block_times")"
+  if [ -z "$f" ]; then pf_skip "native-times (no old node_fast_block_times file): step 3 checks the first new line"
+  elif [ ! -x "$BIN/p2-node" ]; then pf_skip "native-times (p2-node is not built yet): step 1 checks it right after the build"
+  elif native_times_reads "$f"; then pf_ok "native-times reads a line of $f"
+  else pf_fail "p2-node native-times does not read the newest line of $f"; fi
+}
+
+pf_states() { # the newest state may be cut off by the last stop, so the one before it counts too
+  local n d f any=0 done_=0
+  n="$(node_bin)"
+  if [ -z "$n" ]; then pf_skip "compute-l4-snapshots (no hl-node binary yet): step 6 runs it on the new states"; return 0; fi
+  d="$(mktemp -d "${TMPDIR:-/tmp}/s1pf.XXXXXX")" || { pf_fail "no scratch directory can be made in ${TMPDIR:-/tmp}"; return 0; }
+  while IFS= read -r f; do
+    if [ -z "$f" ] || ((done_ == 1)); then continue; fi
+    any=1
+    if timeout 300 "$n" --chain "$CHAIN" compute-l4-snapshots "$f" "$d/l4.json" > /dev/null 2>&1 < /dev/null && [ -s "$d/l4.json" ]; then
+      pf_ok "compute-l4-snapshots reads $f"; done_=1
+    fi
+  done < <(newest_files "$HL_HOME/data/periodic_abci_states" 2)
+  rm -rf "$d"
+  if ((any == 0)); then pf_skip "compute-l4-snapshots (no old .rmp state): step 6 runs it on the new states"
+  elif ((done_ == 0)); then pf_fail "compute-l4-snapshots reads neither of the two newest old states"; fi
+}
+
 # ================= the seven steps =================
 
 step1() {
   step_begin 1 "Start, disk and memory, tools, host record" "$B1"
+  check "preflight (also alone: --preflight): node files and their home, cargo, ${START_FREE_GB} GB free, clock within ${MAX_CLOCK_OFF_S} s, hl-node --version and flags, an old timing line, an old state; a failure exits 2 before anything starts" preflight
   manual "start the machine <INSTANCE> with profile <PROFILE> in <REGION>; re-read the list price first (the plan quotes it from 2026-11-19)"
   manual "open inbound 4001 and 4002 in the security group <SG> for the session only; nothing else, 3001 never"
   manual "read the auto-shutdown timer (set at launch to 4 hours after each start) and set it to 6 hours"
@@ -307,27 +467,23 @@ step1() {
   else
     put start_epoch "<epoch seconds now>"
   fi
-  check "visor, its config and the gossip peers exist (install steps: docs/NODE_SETUP.md); else stop with the missing file named" \
-    require_node_files
   check "disk free is at least ${MIN_FREE_GB} GB on the data volume" check_stops
   check "MemAvailable is at least ${MIN_AVAIL_MB} MB" check_stops
   cmd free -m
   cmd df -h "$HL_HOME"
   cmd nproc
   cmd cargo build --release -j 4 --manifest-path "$REPO_DIR/Cargo.toml" -p hl-block -p hl-node-convert -p book-check -p p2-node
+  check "the built p2-node reads an old node_fast_block_times line, if there is one; else exit 2" native_times_after_build
   cmd "$here/capture-host.sh" "$SESSION_DIR/host-before"
   cmd sudo "$here/tune.sh" --hugepages 0
   note "--hugepages 0: our side runs nothing timed in this session, so no memory is taken from native (risk 5)"
   put steps.log "step 1 end"
 }
 
-require_node_files() {
-  local f
-  for f in "$VISOR" "$HOME/visor.json" "$HOME/override_gossip_config.json"; do
-    if [ ! -e "$f" ]; then halt "missing $f: see the Install section of docs/NODE_SETUP.md"; fi
-  done
-  if ! command -v cargo > /dev/null; then halt "cargo is not installed on the host"; fi
-  mkdir -p "$SESSION_DIR"
+native_times_after_build() {
+  PF_FAILED=0
+  pf_native_times
+  if ((PF_FAILED == 1)); then say "native was not started. The machine is on and billed: have the aws agent stop it."; exit 2; fi
 }
 
 step2() {
@@ -365,6 +521,7 @@ step3() {
   step_begin 3 "Acceptance: heights, files growing, memory headroom, major faults" "$B3"
   check "newest node_fast_block_times line is within the tip lag, height printed" accept_height
   manual_height_check
+  check "p2-node native-times reads a line written in this session (recorded in accept.txt; the raw file is kept either way)" accept_native_times
   check "every hourly file grows over 60 s: node_order_statuses node_raw_book_diffs node_fills misc_events node_fast_block_times" accept_growth
   unconfirmed "node_fast_block_times is written under flag set A and lives in ${HL_HOME}/data/node_fast_block_times/hourly/{date}/{hour}; check: 'ls ${HL_HOME}/data' in the first 10 minutes. The earlier node that produced the first 2000 blocks ran with --stream-with-block-info and --disable-output-file-buffering and wrote it; if it is absent here the session stops (nothing to compare with)"
   unconfirmed "the local info server answers meta and spotMeta; check: the next command. If not, the public info API is used and the file says so"
@@ -385,6 +542,13 @@ accept_height() {
   put accept.txt "height $h lag_s $lag $(date -u +%FT%TZ)" > /dev/null
   say "    height $h lag ${lag} s"
   if [ -z "$h" ] || [ "$lag" = none ]; then halt "node_fast_block_times has no readable line after sync: no apply_duration source"; fi
+}
+
+accept_native_times() {
+  local r="native-times reads a new line: yes"
+  if ! native_times_reads "$(newest_file "$HL_HOME/data/node_fast_block_times")"; then r="native-times reads a new line: NO"; fi
+  put accept.txt "$r" > /dev/null
+  say "    $r"
 }
 
 accept_growth() {
@@ -676,26 +840,33 @@ on_exit() {
     echo "session1.sh: run 'host/session1.sh --i-have-ahmeds-yes --only 7' to stop native and pack, then hand the MANUAL lines to the aws agent." >&2
   fi
 }
-trap on_exit EXIT
 
-if ((DRY == 1)); then
-  say "session1.sh DRY RUN: nothing is started, written or run. Repo $REPO_DIR, session directory $SESSION_DIR."
-  say "total budget ${TOTAL_BUDGET} min; hard stop at ${TOTAL_STOP_MIN} min. Stop conditions: sync over ${SYNC_STOP_MIN} min, hash changed, disk under ${MIN_FREE_GB} GB, memory pressure, total over ${TOTAL_STOP_MIN} min."
-else
-  mkdir -p "$SESSION_DIR"
-  if [ -n "$ONLY" ] && [ "$ONLY" != 1 ] && [ ! -s "$SESSION_DIR/start_epoch" ]; then
-    echo "session1.sh: --only $ONLY needs the state of an earlier run in $SESSION_DIR" >&2; exit 2
+main() {
+  parse_args "$@"
+  if ! have_cargo && [ -x "$HOME/.cargo/bin/cargo" ]; then PATH="$HOME/.cargo/bin:$PATH"; fi # not a login shell
+  if ((PREFLIGHT == 1)); then preflight; exit 0; fi
+  trap on_exit EXIT
+  if ((DRY == 1)); then
+    say "session1.sh DRY RUN: nothing is started, written or run. Repo $REPO_DIR, session directory $SESSION_DIR."
+    say "total budget ${TOTAL_BUDGET} min; hard stop at ${TOTAL_STOP_MIN} min. Stop conditions: sync over ${SYNC_STOP_MIN} min, hash changed, disk under ${MIN_FREE_GB} GB, memory pressure, total over ${TOTAL_STOP_MIN} min."
+  else
+    if [ -n "$ONLY" ] && [ "$ONLY" != 1 ] && [ ! -s "$SESSION_DIR/start_epoch" ]; then
+      echo "session1.sh: --only $ONLY needs the state of an earlier run in $SESSION_DIR" >&2; exit 2
+    fi
+    mkdir -p "$SESSION_DIR"
   fi
-fi
+  if [ -n "$ONLY" ]; then
+    "step$ONLY"
+  else
+    step1
+    step2
+    step3
+    step4
+    step5
+    step6
+    step7
+  fi
+}
 
-if [ -n "$ONLY" ]; then
-  "step$ONLY"
-else
-  step1
-  step2
-  step3
-  step4
-  step5
-  step6
-  step7
-fi
+# Sourced by the tests, which call one function at a time: run nothing then.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi
