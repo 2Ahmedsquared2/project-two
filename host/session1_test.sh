@@ -63,6 +63,9 @@ stub timeout 'while [ "$1" = -k ]; do shift 2; done; shift; exec "$@"'
 stub cargo 'exit 0'
 stub timedatectl '[ "$1" = show ] && echo "${T_SYNCED:-yes}"; exit 0'
 stub chronyc 'echo "System time     : ${T_OFFSET:-0.000012} seconds slow of NTP time"'
+# gpg --batch --verify FILE.asc FILE: bad when the home says so; a line in calls only when a test asks for it
+stub gpg '[ -e "$HOME/gpg-log" ] && echo "gpg $*" >> "$HOME/calls"
+[ -s "$3" ] && [ -s "$4" ] && [ ! -e "$HOME/bad-sig" ] && echo "gpg: Good signature from test" >&2'
 stub uname 'if [ -n "$T_LINUX" ]; then echo Linux; else exec /usr/bin/uname "$@"; fi'
 stub pgrep 'exit 1'
 stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ ! -e "$HOME/unit-broken" ]'
@@ -102,7 +105,7 @@ node_home() { # node_home NAME : a home with the files a machine that ran native
   local h="$work/$1" d
   mkdir -p "$h/bin"; echo 420 > "$h/up"; printf 'USEC=%s\nMODE=poweroff\n' "$(((1800000000 + 240 * 60) * 1000000))" > "$h/scheduled" # as set at boot
   mkdir -p "$h/bin" "$h/hl/data/node_fast_block_times/hourly/20261201" "$h/hl/data/periodic_abci_states/20261201"
-  for d in hl-visor visor.json override_gossip_config.json; do echo x > "$h/$d"; done
+  for d in hl-visor hl-visor.asc visor.json override_gossip_config.json; do echo x > "$h/$d"; done
   echo "--write-order-statuses --write-raw-book-diffs --write-fills --write-misc-events --batch-by-block --replica-cmds-style <S> --serve-info --disable-output-file-buffering" > "$h/help.txt"
   cat > "$h/hl-node" <<'EOF'
 #!/bin/sh
@@ -1199,5 +1202,27 @@ b7="$work/bin7"; mkbin "$b7"; echo older > "$b7/session1/hl-node.bin"
 fn "$b7" "$nb"'capture_start' > /dev/null
 expect "a copy left by a run that stopped before capture A is not taken for this one" 0 0 build-1 "$(cat "$b7/session1/hl-node.bin")"
 expect "it is kept under another name" 0 0 older "$(cat "$b7/session1/hl-node.before.bin" 2> /dev/null)"
+
+# Round 3, S4: hl-visor's signature, in the preflight and again right before it runs.
+v="$work/sig"; node_home sig; : > "$v/gpg-log"
+started() { T_LINUX=1 fn "$v" "$polls"'step1() { step_begin 1 x 1; '"$1"'; }; record_hash() { :; }; wait_sync() { :; }; native_pid() { echo 1; }; step3() { :; }; step4() { :; }; step5() { :; }; main --i-have-ahmeds-yes --port-3001-closed'; }
+out="$(started :)"; expect "a good signature: native starts" 0 $? "STEP7" "$out"
+[ "$(grep -n '^gpg --batch --verify .*/hl-visor.asc .*/hl-visor$' "$v/calls" | cut -d: -f1)" -lt "$(grep -n 'unit=visor-A' "$v/calls" | cut -d: -f1)" ] 2> /dev/null && ok "it is checked before the start" || bad "it is checked before the start: $(cat "$v/calls")"
+for how in 'echo BAD > "$HOME/bad-sig"' 'rm "$HOME/hl-visor.asc"'; do
+  rm -rf "$v/session1" "$v/calls" "$v/bad-sig"; echo x > "$v/hl-visor.asc"
+  out="$(started "$how")"; rc=$?
+  expect "a signature that fails after step 1 refuses the session ($how)" 2 "$rc" "REFUSED.*signature of .*hl-visor" "$out"
+  refute "native is not started" "unit=visor-A" "$(cat "$v/calls")"
+  refute "there is nothing to pack" "STEP7" "$out"
+  [ ! -e "$v/session1/sync.marker" ] && [ ! -e "$v/session1/flags-A.txt" ] && ok "nothing is recorded" || bad "nothing is recorded"
+  expect "STATUS.txt says it" 0 0 "ATTENTION.*REFUSED.*signature" "$(cat "$v/session1/STATUS.txt" 2> /dev/null)"
+  expect "the short timer is back" 0 0 "^240$" "$(fn "$v" left_min)"
+done
+node_home sig2; echo BAD > "$work/sig2/bad-sig"
+out="$(fn "$work/sig2" preflight)"; pf_refuses "a bad signature of hl-visor" "signature" "$out" $?
+
+node_home sig3; rm "$work/sig3/hl-visor.asc"
+out="$(fn "$work/sig3" preflight)"; pf_refuses "a missing hl-visor.asc" "signature" "$out" $?
+expect "and it says where to get it" 0 0 "docs/NODE_SETUP.md" "$out"
 
 exit "$fail"

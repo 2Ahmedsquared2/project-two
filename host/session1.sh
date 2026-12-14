@@ -111,6 +111,7 @@ TOOLS_FAILED=0
 PACK_END="" # uptime in s at which step 7 must be done
 WRAPUP=0
 NATIVE_LEFT=0 # 1 = native could not be stopped before the pack
+REFUSED=0 # 1 = ended by refuse_session: no step 7, there is nothing to pack
 STEP7_DONE=0 # 1 = step 7 came to its end, good or bad
 PROC=/proc   # the tests put their own there
 PACK_FAILED=0
@@ -289,6 +290,7 @@ keep_timer() { # at every check: the timer is there, not too near and not past t
 refuse_session() { # nothing worth keeping yet: exit 2, with the short timer back so that a refusal is not billed longer
   if [ ! -e "$SESSION_DIR/flags-A.txt" ]; then set_timer "$BOOT_STOP_MIN" || true; fi
   say "The machine is on and billed until the timer or the aws agent stops it."
+  REFUSED=1
   exit 2
 }
 
@@ -590,6 +592,7 @@ node_bin() { # the node binary the visor left, or empty
 preflight() {
   PF_FAILED=0
   pf_files
+  pf_visor
   pf_units
   pf_python
   pf_disk
@@ -606,6 +609,12 @@ preflight() {
   say "PREFLIGHT PASSED"
 }
 
+visor_signed() { LC_ALL=C timeout 20 gpg --batch --verify "$VISOR.asc" "$VISOR" 2>&1 < /dev/null; } # the check of docs/NODE_SETUP.md; prints what gpg says
+pf_visor() {
+  local said
+  if said="$(visor_signed)"; then pf_ok "signature of $VISOR: $(grep -m1 'Good signature' <<< "$said" || true)"
+  else pf_fail "signature of $VISOR against $VISOR.asc: $(tail -n1 <<< "$said") (Install section of docs/NODE_SETUP.md: hl-visor.asc next to it, pub_key.asc imported by this user)"; fi
+}
 pf_files() {
   local f h missing=""
   for f in "$VISOR" "$HOME/visor.json" "$HOME/override_gossip_config.json" "$HL_HOME"; do
@@ -772,6 +781,7 @@ step1_preflight() { if ! (preflight); then refuse_session; fi; }
 
 step2() {
   step_begin 2 "Start native (flag set A), record binary hash and version, wait for the tip" "$B2"
+  check "the signature of hl-visor again, right before it runs: gpg --verify $VISOR.asc $VISOR; a failure exits 2, native is not started and nothing is recorded" step2_signature
   cmd touch "$SESSION_DIR/sync.marker"
   cmd_bg visor-A "$VISOR" run-non-validator "${FLAGS_A[@]}"
   put flags-A.txt "${FLAGS_A[*]}"
@@ -789,6 +799,13 @@ step2() {
   check "wait for the tip: lag under ${TIP_LAG_S} s on 3 polls in a row; warn at ${SYNC_WARN_MIN} min, STOP at ${SYNC_STOP_MIN} min" wait_sync
   note "early stop: no block applied in ${SYNC_FIRST_BLOCK_MIN} min; or, every ${SYNC_WINDOW_MIN} min from the first one, a speed of 1 or less or a projection over ${SYNC_STOP_MIN} min. With new state or replica_cmds heights but no block times only the ${SYNC_STOP_MIN} min limit stops"
   put steps.log "step 2 end"
+}
+
+step2_signature() {
+  local said
+  if said="$(visor_signed)"; then put steps.log "signature of $VISOR: $(grep -m1 'Good signature' <<< "$said" || true)"; return 0; fi
+  status "ATTENTION: REFUSED: the signature of $VISOR does not verify: $(tail -n1 <<< "$said"). Native was not started and nothing is recorded"
+  refuse_session
 }
 
 wait_sync() {
@@ -1524,6 +1541,7 @@ tool_calls() { # tool_calls H0 H1 DEX_METAS BOOKS
 on_exit() {
   local rc=$? step="$CURRENT_STEP" pack=0
   if ((DRY == 1 || rc == 0)); then return 0; fi
+  if ((REFUSED == 1)); then exit "$rc"; fi
   # Died in a step, not ended by halt, a refusal or step 7 (they set STEP7_DONE or come before step 2): what
   # was recorded is still checked and packed. In a subshell behind ||, so that set -e cannot end this too.
   if ((STEP7_DONE == 0 && step >= 2)); then
