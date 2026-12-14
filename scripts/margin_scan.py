@@ -234,6 +234,7 @@ class Tally:
             self.diag[("wrong_refuse", tag)] += 1
         elif pred_refuse:
             self.masked += 1  # native refused for another reason; this rule cannot be judged
+            self.diag[("masked_by", fold(err)[:60])] += 1
         elif hit:
             self.wrong_accept += 1
             self.diag[("wrong_accept", tag)] += 1
@@ -297,7 +298,7 @@ def print_rules(name, t, unknown, out=sys.stdout):
             f"\twrong_accept={x.wrong_accept}\twrong_refuse={x.wrong_refuse}\tmasked={x.masked}",
             file=out,
         )
-        for (cat, tag), n in x.diag.most_common(8):
+        for (cat, tag), n in x.diag.most_common(12):
             print(f"    {cat}\t{tag}\tn={n}", file=out)
 
 
