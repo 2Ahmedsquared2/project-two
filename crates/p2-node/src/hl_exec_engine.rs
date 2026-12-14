@@ -16,9 +16,12 @@
 //! fills at once is never refused: native's line for those is not known, so
 //! it is Unsupported and counted by name ([`HlExecEngine::undecided_legs`]).
 //!
-//! Known wrong answer: "Builder fee has not been approved." needs the table
-//! of approvals, which the engine does not have, so it accepts such an order
-//! (61 and 62 legs in the two recorded files of 10,000 blocks).
+//! Builder fees: native refuses an order whose user did not approve the
+//! builder's fee ("Builder fee has not been approved.", 61 and 62 legs in the
+//! two recorded files of 10,000 blocks). Such an order runs only when a seeded
+//! approval ([`HlExecEngine::approve_builder`]) covers its fee; otherwise it is
+//! Unsupported and counted as `builder-approval-unknown`. Approval actions are
+//! not decoded: one only makes its user's approvals unknown again.
 //!
 //! Blocks run in native's in-block order: [`Engine::execute_block_bundled`]
 //! gets the bundle lengths and the engine runs three passes per bundle (ALO
@@ -57,7 +60,7 @@ use hl_exec::{
 };
 use hl_node_convert::node::{BookDiff, DiffKind, NodeSide};
 use hl_node_convert::snapshot::{L4Snapshot, SnapshotOrder};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use serde_json::{json, Value};
@@ -136,9 +139,15 @@ pub struct HlExecEngine {
     /// A resync added orders without their cloids: a refused `cancelByCloid`
     /// may only mean "cloid unknown", so its text is not produced.
     cloids_lossy: bool,
-    /// Legs the minimum value rule left undecided, by [`Undecided::name`].
+    /// Legs left undecided, by [`Undecided::name`] or [`BUILDER_UNKNOWN`].
     undecided: BTreeMap<&'static str, u64>,
+    /// Highest approved fee by (user, builder), in the unit of an order's `f`.
+    /// A pair that is missing is unknown, not refused.
+    approvals: HashMap<(User, User), u64>,
 }
+
+/// Legs of orders whose builder fee no known approval covers.
+const BUILDER_UNKNOWN: &str = "builder-approval-unknown";
 
 enum Plan {
     Order(User, Vec<OrderReq>),
@@ -147,6 +156,8 @@ enum Plan {
     Modify(User, Vec<ModifyReq>, bool),
     /// `SetGlobalAction`: only its reference prices are used.
     References(Vec<(Asset, Option<Sz>)>),
+    /// An `order` of this many legs, its builder's approval not known.
+    BuilderUnknown(u64),
     Noop,
     Unsupported,
 }
@@ -162,6 +173,7 @@ impl HlExecEngine {
             resync_errors: 0,
             cloids_lossy: false,
             undecided: BTreeMap::new(),
+            approvals: HashMap::new(),
         };
         e.set_rules();
         e
@@ -178,9 +190,43 @@ impl HlExecEngine {
         Ok(Self::new(grids))
     }
 
-    /// Legs left Unsupported by the minimum value rule so far: name, count.
+    /// Legs left Unsupported by the minimum value rule or for an unknown
+    /// builder approval so far: name, count.
     pub fn undecided_legs(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
         self.undecided.iter().map(|(&k, &n)| (k, n))
+    }
+
+    /// Seeds one approval: `user` lets `builder` take up to `max_fee`, in the
+    /// unit of an order's `builder.f`. It replaces the pair's earlier one.
+    /// `false`, and no change, when an address does not parse.
+    #[must_use]
+    pub fn approve_builder(&mut self, user: &str, builder: &str, max_fee: u64) -> bool {
+        let pair = parse_user(user).zip(parse_user(builder));
+        pair.map(|p| self.approvals.insert(p, max_fee)).is_some()
+    }
+
+    /// What an approval action changed is not decoded, so its user's approvals
+    /// are unknown from its block on; everyone's, when the user is not clear.
+    fn forget_approvals(&mut self, a: &UserAction<'_>) {
+        let user = match a.action_type {
+            "approveBuilderFee" => Self::owner(a),
+            "multiSig" => match a.action.pointer("/payload/action/type") {
+                Some(Value::String(t)) if t != "approveBuilderFee" => return,
+                _ => None,
+            },
+            _ => return,
+        };
+        match user {
+            Some(u) => self.approvals.retain(|(owner, _), _| *owner != u),
+            None => self.approvals.clear(),
+        }
+    }
+
+    /// Whether `user` is known to have approved the order's builder fee. A
+    /// vault never is: whose approval counts there was not looked up.
+    fn builder_approved(&self, a: &UserAction<'_>, user: User, fee: &BuilderFee) -> bool {
+        let max = self.approvals.get(&(user, fee.builder));
+        a.vault_address.is_none() && max.is_some_and(|&m| fee.fee <= m)
     }
 
     fn set_rules(&mut self) {
@@ -239,9 +285,13 @@ impl HlExecEngine {
         match a.action_type {
             "noop" => Plan::Noop,
             "order" => {
-                if !v.get("builder").is_none_or(is_builder_fee) {
-                    return Plan::Unsupported;
-                }
+                let fee = match v.get("builder") {
+                    None | Some(Value::Null) => None,
+                    Some(b) => match builder_fee(b) {
+                        Some(f) => Some(f),
+                        None => return Plan::Unsupported,
+                    },
+                };
                 let Some(priority) = priority_of(v.get("grouping")) else {
                     return Plan::Unsupported;
                 };
@@ -254,6 +304,9 @@ impl HlExecEngine {
                         Some(l) => out.push(l),
                         None => return Plan::Unsupported,
                     }
+                }
+                if fee.is_some_and(|f| !self.builder_approved(a, user, &f)) {
+                    return Plan::BuilderUnknown(u64::try_from(out.len()).unwrap_or(u64::MAX));
                 }
                 Plan::Order(user, out)
             }
@@ -719,6 +772,7 @@ impl HlExecEngine {
             resync_errors: 0,
             cloids_lossy: false,
             undecided: BTreeMap::new(),
+            approvals: HashMap::new(),
         };
         e.set_rules();
         Ok((e, rep))
@@ -895,6 +949,9 @@ impl HlExecEngine {
         actions: &[UserAction<'_>],
         bundle_lens: Option<&[u32]>,
     ) -> BlockOutcome {
+        for a in actions {
+            self.forget_approvals(a);
+        }
         let plans: Vec<Plan> = actions.iter().map(|a| self.plan(a)).collect();
         let typed: Vec<hl_exec::UserAction<'_>> = plans
             .iter()
@@ -913,7 +970,9 @@ impl HlExecEngine {
                 },
                 Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
                 Plan::Noop => hl_exec::UserAction::Noop,
-                Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
+                Plan::BuilderUnknown(_) | Plan::Unsupported => {
+                    hl_exec::UserAction::Unsupported("unsupported")
+                }
             })
             .collect();
         let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
@@ -932,6 +991,9 @@ impl HlExecEngine {
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
             let st = out.statuses_of(i);
+            if let (Plan::BuilderUnknown(legs), false) = (p, r.expired) {
+                *self.undecided.entry(BUILDER_UNKNOWN).or_default() += legs;
+            }
             let legs_n = match p {
                 Plan::Order(_, l) => l.len(),
                 Plan::Cancel(_, l, _) => l.len(),
@@ -951,7 +1013,7 @@ impl HlExecEngine {
                     None
                 }
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
-                Plan::References(_) | Plan::Unsupported => None,
+                Plan::References(_) | Plan::BuilderUnknown(_) | Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
                     .iter()
                     .zip(st)
@@ -1109,11 +1171,18 @@ fn static_refusal(r: RejectReason, asset: Asset) -> Option<String> {
     }
 }
 
-/// `{"b": <address>, "f": <fee>}`, or null for none. The fee moves balances
-/// only. Whether the user approved the builder is not known here.
-fn is_builder_fee(b: &Value) -> bool {
-    let address = b.get("b").and_then(Value::as_str).and_then(parse_user);
-    b.is_null() || address.is_some() && b.get("f").is_some_and(Value::is_u64)
+/// The `builder` of an order. The fee moves balances only, not the book.
+struct BuilderFee {
+    builder: User,
+    fee: u64,
+}
+
+/// `{"b": <address>, "f": <fee>}`; `None` for any other form.
+fn builder_fee(b: &Value) -> Option<BuilderFee> {
+    Some(BuilderFee {
+        builder: parse_user(b.get("b")?.as_str()?)?,
+        fee: b.get("f")?.as_u64()?,
+    })
 }
 
 /// `grouping`: `"na"` is no priority fee, `{"p": N}` is fee rate `N` (38,009
