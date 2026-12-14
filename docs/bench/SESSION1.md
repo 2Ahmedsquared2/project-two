@@ -128,7 +128,8 @@ sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --de
 `--only` runs that step and no later one. To go on, run the next steps the same
 way, one after the other. Wait until `session1` is not active before each.
 
-- **Step 2:** stop native first, with `systemctl stop visor-A`. If `visor-A`
+- **Step 2:** stop native first, with `systemctl stop visor-A` (`visor-B` once step 5
+  began), and wait until `pgrep -x hl-node` prints nothing. If `visor-A`
   still runs, the script takes the failed start as a stop condition, stops native
   and packs. The 120 minutes start again, and native goes on from what is on the
   disk.
