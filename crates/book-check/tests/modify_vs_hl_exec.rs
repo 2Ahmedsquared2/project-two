@@ -92,7 +92,7 @@ impl Pair {
             events_per_block: 64,
         };
         Self {
-            replay: Replayer::new(std::slice::from_ref(&meta),ReplayConfig::default()),
+            replay: Replayer::new(std::slice::from_ref(&meta), ReplayConfig::default()),
             engine: Engine::from_l4_snapshot(
                 &assets,
                 [],
