@@ -102,6 +102,9 @@ fn main() -> ExitCode {
     }
     match run(&args) {
         Ok(report) => {
+            if let Some(code) = nothing_compared(&report) {
+                return code;
+            }
             println!("{report}");
             ExitCode::SUCCESS
         }
@@ -114,6 +117,18 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// A check that compared no recorded book proves nothing: exit 1 and say so.
+fn nothing_compared(report: &book_check::Report) -> Option<ExitCode> {
+    if report.l4_books_compared + report.l2_books_compared > 0 {
+        return None;
+    }
+    eprintln!(
+        "FAIL: compared 0 books ({} blocks read): the dataset has no recorded book records, so nothing was checked",
+        report.blocks
+    );
+    Some(ExitCode::from(1))
 }
 
 fn run_replay(args: &Args) -> ExitCode {
@@ -133,6 +148,11 @@ fn run_replay(args: &Args) -> ExitCode {
     };
     match check_replay(reader, config, args.compare) {
         Ok(report) => {
+            if args.compare {
+                if let Some(code) = nothing_compared(&report.compared) {
+                    return code;
+                }
+            }
             print!("{report}");
             ExitCode::SUCCESS
         }
