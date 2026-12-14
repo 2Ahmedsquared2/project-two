@@ -988,14 +988,15 @@ user_answers() { # users-TYPE.jsonl for users of the newest fills, from the loca
   fi
   put snapshots.txt "user answers: $got for $n users at $(date -u +%FT%TZ)"
 }
-SNAP_SECOND=0
+SNAP_SECOND=0 SNAP_SECOND_NEXT=0 # SNAP_SECOND_NEXT: seconds since boot, the pause after a failed try
 take_second() { # take_second WHY : the second snapshot; writes l4/PAIR and how many blocks it holds and why
   local h0 n
   h0="$(first_height)"
   SNAP_SECOND=$((SNAP_SECOND + 1))
   take_snapshot second
   if [ -z "$SNAP_H" ]; then
-    status "ATTENTION: the second book snapshot failed (try $SNAP_SECOND of 2, snapshots.txt)$( ((SNAP_SECOND < 2)) || echo ': no replay pair'); the recording goes on"
+    SNAP_SECOND_NEXT=$(($(uptime_s) + SNAP_RETRY_MIN * 60))
+    status "ATTENTION: the second book snapshot failed (try $SNAP_SECOND, snapshots.txt). Asked again every $SNAP_RETRY_MIN min while a pair would still fit the longest window ($REPLAY_MAX_BLOCKS blocks); the recording goes on"
     return 0
   fi
   n=$((SNAP_H - h0))
@@ -1013,7 +1014,10 @@ snapshot_due() { # snapshot_due NOW END [final] : the other snapshots, once each
   h0="$(first_height)"
   h="$(last_height)"
   if ((SNAP_LATER == 0)) && [ -n "$h0" ] && ((${h:-0} >= h0 + SNAP_LATER_BLOCKS)); then SNAP_LATER=1; take_snapshot later; fi
-  if [ -n "$h0" ] && [ ! -s "$SESSION_DIR/l4/PAIR" ] && ((SNAP_SECOND < 2)); then
+  # Like the first: after a failure it is asked again with a pause (the final call asks at once), while a pair taken now
+  # would still be no longer than the replay takes. Before any failure nothing limits it: a late pair is better than none.
+  if [ -n "$h0" ] && [ ! -s "$SESSION_DIR/l4/PAIR" ] &&
+    { ((SNAP_SECOND_NEXT == 0)) || { ((${h:-0} + SNAP_TIMEOUT_S * 100 / 7 < h0 + REPLAY_MAX_BLOCKS)) && { [ "${3:-}" = final ] || (($(uptime_s) >= SNAP_SECOND_NEXT)); }; }; }; then
     if ((${h:-0} >= h0 + REPLAY_BLOCKS)); then
       take_second "reached the wanted height"
     elif [ "${3:-}" = final ]; then
