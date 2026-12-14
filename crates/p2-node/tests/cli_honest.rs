@@ -286,3 +286,36 @@ fn replay_does_not_pick_an_engine_for_you() {
     assert!(o.stderr.contains("--engine"), "{}", o.stderr);
     assert_eq!(o.stdout, "", "a run without an engine printed samples");
 }
+
+#[test]
+fn warm_trial_refuses_a_diff_it_cannot_apply() {
+    let d = Dir::new("bad-diff");
+    let good = d.read("d");
+    let lines: Vec<&str> = good.lines().collect();
+    let edit = |from: &str, to: &str| {
+        let second = lines[1].replacen(from, to, 1);
+        assert_ne!(second, lines[1], "diffs shape changed");
+        [lines[0], &second, lines[2]].join("\n")
+    };
+    let cases = [
+        // A price with more decimals than the stand-in book holds.
+        (edit("\"px\":\"1", "\"px\":\"0.1"), "price"),
+        (
+            edit("{\"new\":{\"sz\":\"0.", "{\"new\":{\"sz\":\"0.0001"),
+            "size",
+        ),
+        (edit("\"side\":", "\"was_side\":"), "side"),
+        // The book refuses it: block 1 already rests that oid.
+        (
+            edit("\"oid\":1000003", "\"oid\":1000001"),
+            "already resting",
+        ),
+    ];
+    for (text, why) in cases {
+        d.write("bad", &text);
+        refused(&d.trial("cold", ["b", "bad", "b", "d"], &[]), 1, why);
+        let o = d.trial("warm-no-pin", ["b", "d", "b", "bad"], &[]);
+        refused(&o, 1, why);
+        assert!(o.stderr.contains("height 2"), "{}", o.stderr);
+    }
+}
