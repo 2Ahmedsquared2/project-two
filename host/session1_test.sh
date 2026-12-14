@@ -648,14 +648,14 @@ out="$(snaps ok 'curl() { case "$*" in *second.part*) return 28 ;; esac; command
 expect "a failed second snapshot does not stop the capture" 0 "$rc" "^DONE" "$out"
 refute "and gives no pair" "^PAIR" "$out"
 expect "it is recorded" 0 0 "second FAILED" "$(cat "$s/session1/snapshots.txt")"
-# Round 2, N1: the second snapshot is asked for again, with a pause, as the first is: native busy for the first two polls still gives the pair (the old script tried twice, at two polls in a row, and gave up).
+# Round 2, N1: the second snapshot is asked for again: native busy for the first two polls still gives the pair (the old script tried twice, at two polls in a row, and gave up). Round 3, S1: asked again at the next poll, not after a pause (a pause used up the blocks that were left); the pause is only for a native that writes no block, tested in the S1 section.
 out="$(snaps ok 'curl() { case "$*" in *second.part*) if (($(uptime_s) < 2760)); then return 28; fi ;; esac; command curl "$@"; }; step4; echo "DONE"; cat "$SESSION_DIR/l4/PAIR"')"; rc=$?
-expect "a second snapshot that fails at the first two polls is asked for again 3 minutes later, and the pair is made" 0 "$rc" "^6000 28[0-9][0-9][0-9]\$" "$out"
-n="$(grep -c 'second FAILED' "$s/session1/snapshots.txt")"; [ "$n" = 1 ] && ok "asked again with a pause: one failure before it came" || bad "asked again with a pause: $n failures, wanted 1"
+expect "a second snapshot that fails at the first two polls is asked for again at the next poll, and the pair is made" 0 "$rc" "^6000 27[0-9][0-9][0-9]\$" "$out"
+n="$(grep -c 'second FAILED' "$s/session1/snapshots.txt")"; [ "$n" = 2 ] && ok "asked again at every poll: two failures before it came" || bad "asked again at every poll: $n failures, wanted 2"
 out="$(snaps ok 'curl() { case "$*" in *second.part*) return 28 ;; esac; command curl "$@"; }; step4; echo "DONE"')"
-n="$(grep -c 'second FAILED' "$s/session1/snapshots.txt")"; [ "$n" -ge 2 ] && [ "$n" -le 4 ] && ok "a second that never comes is asked with a pause, not at every poll ($n tries)" || bad "a second that never comes is asked with a pause, not at every poll ($n tries, wanted 2 to 4)"
+n="$(grep -c 'second FAILED' "$s/session1/snapshots.txt")"; [ "$n" -ge 8 ] && [ "$n" -le 10 ] && ok "a second that never comes is asked at every poll until the longest window is used up ($n tries)" || bad "a second that never comes is asked at every poll until the longest window is used up ($n tries, wanted 8 to 10)"
 # A second run of step 4 keeps the first snapshot: it is not taken again and the pair starts from its height.
-out="$(snaps ok 'step4; rm "$SESSION_DIR/l4/PAIR" "$SESSION_DIR/l4"/second-*.json "$SESSION_DIR/l4"/later-*.json "$SESSION_DIR/l4"/end-*.json; step4; echo AGAIN; cat "$SESSION_DIR/l4/PAIR"; ls "$SESSION_DIR/l4"')"; rc=$?
+out="$(snaps ok 'step4; rm "$SESSION_DIR/l4/PAIR" "$SESSION_DIR/l4"/second-*.json "$SESSION_DIR/l4"/later-*.json "$SESSION_DIR/l4"/end-*.json; SNAP_SECOND=0 SNAP_SECOND_NEXT=0 SNAP_SECOND_OVER=0; step4; echo AGAIN; cat "$SESSION_DIR/l4/PAIR"; ls "$SESSION_DIR/l4"')"; rc=$?
 expect "a second run of step 4 keeps the first snapshot's height as the start of the pair" 0 "$rc" "^6000 78[0-9][0-9][0-9]\$" "$out"
 [ "$(grep -c '^start height' "$s/session1/snapshots.txt")" = 1 ] && ok "and takes the first snapshot once" || bad "and takes the first snapshot once"
 [ "$(grep -c 'start-' <<<"$out")" = 1 ] && ok "one start file" || bad "one start file"
