@@ -59,11 +59,7 @@ impl ExecCandidate {
             .ok_or(ExecError::UnknownOid(oid))
     }
 
-    fn rest(
-        &mut self,
-        o: hl_book_ref::Order,
-        before: Option<Oid>,
-    ) -> Result<(), ExecError> {
+    fn rest(&mut self, o: hl_book_ref::Order, before: Option<Oid>) -> Result<(), ExecError> {
         if self.slots.contains_key(&o.oid) {
             return Err(ExecError::DuplicateOid(o.oid));
         }
