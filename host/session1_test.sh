@@ -1225,4 +1225,17 @@ node_home sig3; rm "$work/sig3/hl-visor.asc"
 out="$(fn "$work/sig3" preflight)"; pf_refuses "a missing hl-visor.asc" "signature" "$out" $?
 expect "and it says where to get it" 0 0 "docs/NODE_SETUP.md" "$out"
 
+# Round 3, S7: native's state files stay where native wrote them; abci/ only gets a second name for them.
+n7="$work/states"; node_home states; st="$n7/hl/data/periodic_abci_states/20261201"; mkdir "$n7/session1"
+touch -t 202612010000 "$st/10000.rmp"; touch -t 202612010100 "$n7/session1/capture-A.start"; echo new > "$st/20000.rmp"
+fn "$n7" 'link_state_before; link_new_states' > /dev/null
+for f in 10000 20000; do
+  [ -s "$st/$f.rmp" ] && cmp -s "$st/$f.rmp" "$n7/session1/abci/$f.rmp" && ok "state $f is in abci/ and still in native's folder" || bad "state $f is in abci/ and still in native's folder"
+done
+rm -r "$n7/session1/abci"
+fn "$n7" 'ln() { return 1; }; link_state_before; link_new_states' > /dev/null
+for f in 10000 20000; do
+  [ -s "$st/$f.rmp" ] && cmp -s "$st/$f.rmp" "$n7/session1/abci/$f.rmp" && ok "also when it has to be copied ($f)" || bad "also when it has to be copied ($f)"
+done
+
 exit "$fail"
