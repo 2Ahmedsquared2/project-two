@@ -1,0 +1,245 @@
+//! The measuring commands report only what happened: no sample for a block
+//! that was not run, no step that was not done, no option silently ignored.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Out {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(args: &[&str]) -> Out {
+    let o = Command::new(env!("CARGO_BIN_EXE_p2-node"))
+        .args(args)
+        .output()
+        .unwrap();
+    Out {
+        code: o.status.code(),
+        stdout: String::from_utf8(o.stdout).unwrap(),
+        stderr: String::from_utf8(o.stderr).unwrap(),
+    }
+}
+
+/// A fresh directory with three generated blocks (`b`) and their diffs (`d`),
+/// heights 1 to 3.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("p2n-honest-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let dir = Self(d);
+        let o = run(&[
+            "gen",
+            "--blocks",
+            "3",
+            "--actions",
+            "2",
+            "--seed",
+            "1",
+            "--out-blocks",
+            &dir.path("b"),
+            "--out-diffs",
+            &dir.path("d"),
+        ]);
+        assert_eq!(o.code, Some(0), "{}", o.stderr);
+        dir
+    }
+    fn path(&self, f: &str) -> String {
+        self.0.join(f).to_str().unwrap().to_owned()
+    }
+    fn read(&self, f: &str) -> String {
+        std::fs::read_to_string(Path::new(&self.0).join(f)).unwrap()
+    }
+    fn write(&self, f: &str, text: &str) {
+        std::fs::write(self.0.join(f), text).unwrap();
+    }
+    /// `warm-trial` with every flag `bench/warm-vs-cold.sh` passes, plus `more`.
+    fn trial(&self, config: &str, files: [&str; 4], more: &[&str]) -> Out {
+        let f = files.map(|f| self.path(f));
+        let mut v = vec!["warm-trial", "--config", config, "--blocks", &f[0]];
+        v.extend(["--diffs", &f[1], "--prewarm-blocks", &f[2]]);
+        v.extend(["--prewarm-diffs", &f[3], "--n", "10", "--core", "0"]);
+        v.extend(more);
+        run(&v)
+    }
+    fn replay(&self, blocks: &str, more: &[&str]) -> Out {
+        let (b, d) = (self.path(blocks), self.path("d"));
+        let mut v = vec!["replay", "--blocks", &b, "--diffs", &d];
+        v.extend(["--snapshot-height", "0", "--passes", "5"]);
+        v.extend(more);
+        run(&v)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Refused as a run error that says `why`, with no sample printed.
+fn refused(o: &Out, code: i32, why: &str) {
+    assert_eq!(o.code, Some(code), "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains(why), "want {why:?}: {}", o.stderr);
+    assert_eq!(o.stdout, "", "a refused run printed samples");
+}
+
+const GOOD: [&str; 4] = ["b", "d", "b", "d"];
+
+#[test]
+fn warm_trial_has_no_sample_for_a_block_that_does_not_decode() {
+    let d = Dir::new("junk");
+    let b = d.read("b");
+    let mut lines: Vec<&str> = b.lines().collect();
+    lines[1] = "junk";
+    d.write("bad", &lines.join("\n"));
+    let o = d.trial("cold", ["bad", "d", "b", "d"], &[]);
+    refused(&o, 1, "height 2");
+}
+
+#[test]
+fn warm_trial_skips_blank_lines() {
+    let d = Dir::new("blank");
+    d.write("gaps", &d.read("b").replace('\n', "\n\n"));
+    let o = d.trial("cold", ["gaps", "d", "b", "d"], &[]);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    assert_eq!(o.stdout.lines().count(), 3, "{}", o.stdout);
+}
+
+#[test]
+fn warm_trial_is_not_warm_when_the_prewarm_did_not_work() {
+    let d = Dir::new("prewarm");
+    d.write("bad", "junk\njunk\njunk\n");
+    d.write("none", "\n");
+    for config in ["warm", "warm-no-pin", "warm-no-arena"] {
+        let o = d.trial(config, ["b", "d", "bad", "d"], &[]);
+        refused(&o, 1, "height 1");
+        let o = d.trial(config, ["b", "d", "none", "d"], &[]);
+        refused(&o, 1, "no blocks");
+        let o = d.trial(config, ["b", "d", "b", "none"], &[]);
+        refused(&o, 1, "no native book diffs for height 1");
+        let o = d.trial(config, GOOD, &["--prewarm", "0"]);
+        refused(&o, 2, "--prewarm");
+    }
+}
+
+#[test]
+fn warm_trial_refuses_a_height_without_native_diffs() {
+    let d = Dir::new("no-diffs");
+    let all = d.read("d");
+    let kept: Vec<&str> = all
+        .lines()
+        .filter(|l| !l.contains("\"block_number\":2,"))
+        .collect();
+    assert_eq!(kept.len(), 2, "diffs shape changed");
+    d.write("gap", &kept.join("\n"));
+    let o = d.trial("cold", ["b", "gap", "b", "d"], &[]);
+    refused(&o, 1, "no native book diffs for height 2");
+}
+
+#[test]
+fn warm_trial_refuses_diffs_of_another_block_time() {
+    let d = Dir::new("misaligned");
+    let b = d.read("b");
+    let l: Vec<&str> = b.lines().collect();
+    d.write("swapped", &[l[1], l[0], l[2]].join("\n"));
+    let o = d.trial("cold", ["swapped", "d", "b", "d"], &[]);
+    refused(&o, 1, "block time");
+    let o = d.trial("warm-no-pin", ["b", "d", "swapped", "d"], &[]);
+    refused(&o, 1, "block time");
+}
+
+/// The last CSV column counts the actions and the book changes of the trial.
+fn work(o: &Out) -> &str {
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    o.stdout.lines().next().unwrap().rsplit(',').next().unwrap()
+}
+
+#[test]
+fn warm_trial_reads_files_that_start_above_height_1() {
+    let d = Dir::new("heights");
+    let mut high = d.read("d");
+    for h in 1..=3 {
+        let to = format!("\"block_number\":{},", 7_000_000 + h);
+        high = high.replace(&format!("\"block_number\":{h},"), &to);
+    }
+    d.write("high", &high);
+    let at = ["--snapshot-height", "7000000"];
+    let o = d.trial("cold", ["b", "high", "b", "d"], &at);
+    assert_eq!(work(&o), work(&d.trial("cold", GOOD, &[])));
+    let at = ["--prewarm-snapshot-height", "7000000"];
+    let o = d.trial("warm-no-pin", ["b", "d", "b", "high"], &at);
+    assert_eq!(work(&o), work(&d.trial("warm-no-pin", GOOD, &[])));
+    // Without the height the diffs are refused, not dropped.
+    let o = d.trial("cold", ["b", "high", "b", "d"], &[]);
+    refused(&o, 1, "no native book diffs for height 1");
+}
+
+#[test]
+fn the_warm_gate_reports_only_steps_that_happened() {
+    let d = Dir::new("gate");
+    let out = d.path("out");
+    let o = d.replay("b", &["--prewarm-passes", "0", "--out", &out]);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let warm = d.read("out/warm.txt");
+    assert!(!warm.contains("pin passed"), "{warm}");
+    assert!(warm.contains("pin not requested"), "{warm}");
+    assert!(!warm.contains("prewarm passed"), "{warm}");
+    assert!(warm.contains("prewarm not requested"), "{warm}");
+    assert!(!warm.contains("mlock passed"), "{warm}");
+    assert!(warm.contains("mlock not required"), "{warm}");
+
+    let o = d.replay("b", &["--prewarm-passes", "1", "--out", &out]);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let warm = d.read("out/warm.txt");
+    assert!(warm.contains("prewarm passed"), "{warm}");
+}
+
+#[test]
+fn unknown_flags_and_flags_without_a_value_are_errors() {
+    let d = Dir::new("flags");
+    let usage = |more: &[&str], why: &str| refused(&d.replay("b", more), 2, why);
+    usage(&["--require-mlok"], "unknown flag --require-mlok");
+    usage(&["--pases", "50"], "unknown flag --pases");
+    usage(&["--core"], "--core needs a value");
+    usage(&["--engine", "--out", "x"], "--engine needs a value");
+    usage(&["--passes", "6"], "--passes given twice");
+    usage(&["stray"], "unexpected argument stray");
+    let o = d.trial("cold", GOOD, &["--prewam", "3"]);
+    refused(&o, 2, "unknown flag --prewam");
+    let o = d.trial("cold", GOOD, &["--prewarm"]);
+    refused(&o, 2, "--prewarm needs a value");
+    let o = run(&["gen", "--blocks", "1", "--actions", "1", "--sed", "3"]);
+    refused(&o, 2, "unknown flag --sed");
+    let times = format!(
+        "{}/tests/data/fast_block_times_3.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    refused(
+        &run(&["native-times", &times, "x"]),
+        2,
+        "unexpected argument x",
+    );
+    refused(&run(&["native-times", "--all"]), 2, "unknown flag --all");
+}
+
+#[test]
+fn empty_input_is_not_a_success() {
+    let d = Dir::new("empty");
+    d.write("none", "\n");
+    refused(&d.replay("none", &[]), 1, "no blocks");
+    refused(&run(&["native-times", &d.path("none")]), 1, "no blocks");
+    let o = d.trial("cold", ["none", "d", "b", "d"], &[]);
+    refused(&o, 1, "no blocks");
+    let f = GOOD.map(|f| d.path(f));
+    let mut v = vec!["warm-trial", "--config", "cold", "--n", "0"];
+    v.extend(["--blocks", &f[0], "--diffs", &f[1]]);
+    v.extend(["--prewarm-blocks", &f[2], "--prewarm-diffs", &f[3]]);
+    refused(&run(&v), 2, "--n");
+}
