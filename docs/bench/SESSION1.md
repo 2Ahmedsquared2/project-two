@@ -258,7 +258,11 @@ Must be there, else the script exits 5:
 Should be there; a missing one is named and does not change the exit:
 
 - a window of 20,100 to 25,300 blocks;
-- misc events, native's binary, the snapshot with trigger orders;
+- misc events, native's binary, the snapshot with trigger orders. The binary is
+  copied when capture A starts as `hl-node.bin`: the build that wrote the state
+  files. If native was upgraded since, the build at the end is saved apart as
+  `hl-node.end.bin`, and `RECORDING.txt` says which belongs to the state files
+  (`binary-note.txt` has the same line);
 - `metaAndAssetCtxs` and `perpsAtOpenInterestCap` of every dex, the answers for
   users.
 
@@ -305,6 +309,9 @@ In step 7 native also gets 300 s to stop. If it does not, the pack goes on and
 
 Four other ends:
 
+- **Exit 1 in step 1.** Native was never started, so there is nothing to pack and
+  no step 7. `STATUS.txt` says so and says to stop the machine now: hand it to the
+  aws agent, because the timer would only stop it after its minutes since boot.
 - **Exit 1, the script died.** A step from 2 to 7 failed in a way no stop
   condition names. Step 7 still runs, once, and `STATUS.txt` names the step and
   says what step 7 ended with (0 = packed). If step 7 itself died half way, it
