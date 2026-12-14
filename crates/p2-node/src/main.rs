@@ -247,6 +247,17 @@ fn replay(a: &Args) -> ExitCode {
     if !matches!(engine, "null" | "echo" | "hl-exec") {
         return usage("--engine must be null, echo or hl-exec");
     }
+    if engine != "hl-exec" {
+        let only = [
+            "--grids",
+            "--seed-snapshot",
+            "--seed-next-oid",
+            "--end-snapshot",
+        ];
+        if let Some(flag) = only.iter().find(|f| a.get(f).is_some()) {
+            return usage(&format!("{flag} needs --engine hl-exec"));
+        }
+    }
     let grids: Vec<AssetGrid> = if engine == "hl-exec" {
         let Some(path) = a.get("--grids") else {
             return usage(
@@ -383,7 +394,7 @@ fn replay(a: &Args) -> ExitCode {
         window_blocks: window,
     };
     let input = (&lines[..], &blocks[..], snapshot);
-    let seed = match seed_setup(a, engine, &grids, &blocks, snapshot) {
+    let seed = match seed_setup(a, &grids, &blocks, snapshot) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("{e}");
@@ -495,7 +506,6 @@ fn replay(a: &Args) -> ExitCode {
 /// Reads `--seed-snapshot` and picks the oid counter. `None` without the flag.
 fn seed_setup(
     a: &Args,
-    engine: &str,
     grids: &[AssetGrid],
     blocks: &[ReplayBlock],
     snapshot: u64,
@@ -506,9 +516,6 @@ fn seed_setup(
         }
         return Ok(None);
     };
-    if engine != "hl-exec" {
-        return Err("--seed-snapshot needs --engine hl-exec".into());
-    }
     let snap = std::fs::read_to_string(path)
         .map_err(|e| format!("--seed-snapshot {path}: {e}"))
         .and_then(|t| {

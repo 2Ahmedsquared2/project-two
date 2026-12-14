@@ -260,7 +260,10 @@ fn parses_cloid_timestamp_and_reduce_only() {
     let text = r#"[9,[["BTC",[[["0xaa",{"coin":"BTC","side":"B","limitPx":"100.0","sz":"1.0","oid":4,"timestamp":1757313597362,"triggerCondition":"N/A","isTrigger":false,"triggerPx":"0.0","children":[],"isPositionTpsl":false,"reduceOnly":true,"orderType":"Limit","origSz":"1.0","tif":"Alo","cloid":"0x7192c49bcadb32d394e38617ea99cc09"}]],[]]]]]"#;
     let s = L4Snapshot::from_json(text).unwrap_or_else(|e| panic!("{e}"));
     let o = &s.books[0].bids[0];
-    assert_eq!(o.cloid.as_deref(), Some("0x7192c49bcadb32d394e38617ea99cc09"));
+    assert_eq!(
+        o.cloid.as_deref(),
+        Some("0x7192c49bcadb32d394e38617ea99cc09")
+    );
     assert_eq!(o.timestamp_ms, Some(1_757_313_597_362));
     assert!(o.reduce_only);
     // The plain helper's order has no cloid and is not reduce-only.

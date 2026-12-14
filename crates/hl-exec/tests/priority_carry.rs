@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, missing_docs)]
 
 use hl_exec::{
-    BookDiff, Capacity, Engine, EngineConfig, Oid, OrderReq, Px, RestingOrder, Side, Sz,
-    Tif, User, UserAction,
+    BookDiff, Capacity, Engine, EngineConfig, Oid, OrderReq, Px, RestingOrder, Side, Sz, Tif, User,
+    UserAction,
 };
 
 const CAP: Capacity = Capacity {
