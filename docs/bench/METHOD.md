@@ -156,6 +156,10 @@ row.
   the ones after it. How late each block was released is stored (`lag_ns`), and
   the report gives the number over 1 ms late and the worst. Lateness is printed
   beside the execution time and never added to it.
+- **Reading** the next block from its file happens between blocks, after the
+  timers stop, so the caches the engine uses can be colder than with every block
+  in memory. A read that takes longer than the gap shows as `lag_ns` of the next
+  block, not as execution time.
 - **Its wait** (spin or sleep) has no default and is printed in the report.
 - **What it counts**: a block that was reproduced, after the warm-up, with no
   resync before it in the run, in an `hl-exec` run seeded from a native

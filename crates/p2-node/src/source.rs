@@ -28,6 +28,15 @@ pub enum SourceError {
     /// A block that does not line up with its native diffs.
     #[error(transparent)]
     Misaligned(#[from] Misaligned),
+    /// A pass got fewer (or more) blocks than the scan counted: the file
+    /// changed in between, and a shorter result must not look complete.
+    #[error("the pass read {read} blocks, the scan {scanned}: the input changed after the scan")]
+    Changed {
+        /// Blocks this pass read.
+        read: usize,
+        /// Blocks the scan counted.
+        scanned: usize,
+    },
     /// A read or decode failure, already worded with its file and line.
     #[error("{0}")]
     Text(String),
@@ -88,6 +97,16 @@ pub trait Source {
     }
     /// Height of the first block whose time is before its predecessor's.
     fn first_time_regression(&self) -> Option<u64>;
+}
+
+/// Refuses a pass that did not read every block of `src`.
+pub(crate) fn all_read(src: &dyn Source, read: usize) -> Result<(), SourceError> {
+    let scanned = src.len();
+    if read == scanned {
+        Ok(())
+    } else {
+        Err(SourceError::Changed { read, scanned })
+    }
 }
 
 /// Lines and blocks held in memory (the original shape; kept for the library

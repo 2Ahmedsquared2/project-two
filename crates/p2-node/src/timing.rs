@@ -28,7 +28,7 @@ use hl_warm::{GateConfig, Phase, WarmGate};
 
 use crate::engine::{Engine, UserAction};
 use crate::replay::{validate, Replay, ReplayBlock, ReplayError};
-use crate::source::{Slices, Source, SourceError};
+use crate::source::{all_read, Slices, Source, SourceError};
 use crate::stats::{not_measured, Stats};
 
 /// Pass settings.
@@ -365,6 +365,7 @@ fn one_pass<E: Engine>(
         });
         i += 1;
     }
+    all_read(src, i)?;
     pass.reproduced = pass.replay.reproduced;
     Ok(pass)
 }

@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 use crate::hl_exec_engine::Unmodelled;
-use crate::source::{Source, SourceError};
+use crate::source::{all_read, Source, SourceError};
 
 /// Native `node_raw_book_diffs` (one batch per block) keyed by height.
 pub fn load_native_diffs<R: BufRead>(
@@ -447,7 +447,9 @@ impl Replay {
         snapshot: u64,
     ) -> Result<Self, SourceError> {
         let mut r = Replay::starting_at(snapshot);
+        let mut read = 0;
         for item in src.open()? {
+            read += 1;
             let item = item?;
             let b: &ReplayBlock = &item.rb;
             let acts = b.user_actions();
@@ -458,6 +460,7 @@ impl Replay {
             );
             r.record(b, &out, engine);
         }
+        all_read(src, read)?;
         Ok(r)
     }
 
