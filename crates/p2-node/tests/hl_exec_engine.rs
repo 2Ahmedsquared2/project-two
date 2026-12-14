@@ -256,7 +256,7 @@ fn another_user_cannot_cancel_a_vault_order() {
             json!({"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":NEVER}]}}})
         )
     );
-    assert!(d.is_empty());
+    assert_eq!(d.len(), 0);
 }
 
 /// Cases with no recorded answer stay Unsupported: a native `user` that is not
