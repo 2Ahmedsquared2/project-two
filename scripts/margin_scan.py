@@ -351,13 +351,18 @@ def main(argv):
     if "--limit" in argv:
         limit = int(argv[argv.index("--limit") + 1])
     if cmd == "oids":
-        tot = collections.Counter()
-        zero = 0
+        # split blocks by whether any order leg was refused: if refused legs used
+        # no order id, the blocks with none refused and the rest would have the
+        # same share of holes
+        split = {True: collections.Counter(), False: collections.Counter()}
         for b in blocks(argv[2], limit):
             g = oid_gaps(b)
-            tot.update(g)
-            zero += g["missing"] == 0
-        print(dict(tot), "blocks_with_no_hole", zero)
+            s = split[g["refused_order_legs"] > 0]
+            s.update(g)
+            s["blocks"] += 1
+            s["blocks_with_hole"] += g["missing"] > 0
+        print("blocks with no refused order leg:", dict(split[False]))
+        print("blocks with refused order legs:", dict(split[True]))
         return 0
     if cmd == "detail":
         d = Detail()
