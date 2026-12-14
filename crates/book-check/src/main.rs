@@ -64,6 +64,11 @@ fn parse_args() -> Result<Args, String> {
     if !replay && (!stp || !compare) {
         return Err(format!("--no-stp and --no-compare need --replay\n{USAGE}"));
     }
+    if candidate != "ref" {
+        return Err(format!(
+            "unknown candidate {candidate:?}; known: ref\n{USAGE}"
+        ));
+    }
     Ok(Args {
         dataset,
         candidate,
