@@ -116,7 +116,12 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
 systemctl is-active session1
 systemctl is-active visor-A visor-B
 tail -n 50 <NODE_HOME>/session1/run.log
+tail -n 20 <NODE_HOME>/session1/STATUS.txt
 ```
+
+`STATUS.txt` has one dated line for each event the operator must know of, in
+order; a line that needs a look starts with `ATTENTION`. It is written at once,
+so poll it instead of reading all of `run.log`.
 
 Look within the first minutes: a failed preflight shows only in `run.log`. When
 `session1` is not active any more, look in `run.log` for these, in this order:
@@ -124,8 +129,7 @@ Look within the first minutes: a failed preflight shows only in `run.log`. When
 - `PREFLIGHT FAILED` or `refused`: nothing was started.
 - `PACK FAILED`: see "Stop conditions", exit 4.
 - `STOP CONDITION`: it stopped early, with the reason. Step 7 ran after it, so
-  `SESSION OVER` follows. The last line then says `ended with exit 3` and
-  advises `--only 7`; that is not needed when `SESSION OVER` is there.
+  `SESSION OVER` follows. `--only 7` is not needed after it.
 - `RECORDING INCOMPLETE`: the run went to the end and is packed, but something a
   later task needs is missing. The lines under it name it.
 - `SESSION OVER` alone: the run went to the end and the recording is complete.
@@ -211,11 +215,22 @@ The snapshots go to `session1/l4`:
   to count after 100 of warm-up. The second is taken at the first minute after its
   height is reached, so the window is somewhat longer. If capture A ends first, it
   is taken then, and `snapshots.txt` says how many blocks there are.
+- A snapshot that fails is asked for again. The first, every 3 minutes for up to
+  60 minutes inside capture A (20,100 blocks still fit after it); the second,
+  likewise, but never past the longest window of 25,300 blocks. Every failure and
+  the give-up are lines in `STATUS.txt`, and a late success says after how many
+  tries it came and that the window starts from it.
 - `triggers`, right after the first, has the trigger orders too. The account
   answers for 20 users are asked then as well, of the local node only.
 - `later` is 10,000 blocks after the first, `end` 5 minutes before the end.
 
 `snapshots.txt` has how long each took, because a snapshot may slow native.
+
+The raw archive is `session1-<utc>.tar.zst`. Without `zstd` the preflight only
+warns, and the archive is `.tar.gz`, made on one core; that may not fit the 30
+minutes of step 7. Install `zstd` first. The archive holds the data written since
+the state the window starts from, the newest state file from before it, the
+states, and the snapshots; `check` and `pack` list the same files.
 
 **Step 5, tests.** (a) 30 minutes on flag set B, to compare `apply_duration` with
 capture A. (b) In 10 of those minutes, the sum of `apply_duration`, native's CPU
@@ -232,8 +247,9 @@ does not finish, it says `NOT CHECKED`, which counts as incomplete.
 
 Must be there, else the script exits 5:
 
-- the snapshots at both ends of the window;
-- diffs, blocks and native's block times for every height of the window;
+- the snapshots at both ends of the window, and a window not over 25,300 blocks;
+- diffs and blocks for every height from the state file the window starts from
+  to the window's end, and native's block times for every height of the window;
 - order statuses and fills that reach over the window;
 - a state file at or before the window's start, and one after it;
 - `perpDexs`, `meta` of every dex, `spotMeta`, and `meta.json`;
@@ -241,7 +257,7 @@ Must be there, else the script exits 5:
 
 Should be there; a missing one is named and does not change the exit:
 
-- a window of 20,100 to 23,100 blocks;
+- a window of 20,100 to 25,300 blocks;
 - misc events, native's binary, the snapshot with trigger orders;
 - `metaAndAssetCtxs` and `perpsAtOpenInterestCap` of every dex, the answers for
   users.
@@ -287,14 +303,19 @@ the speed stop do not work. Then only the 120 minutes decide.
 In step 7 native also gets 300 s to stop. If it does not, the pack goes on and
 `pack.txt` says so.
 
-Three other ends:
+Four other ends:
 
+- **Exit 1, the script died.** A step from 2 to 7 failed in a way no stop
+  condition names. Step 7 still runs, once, and `STATUS.txt` names the step and
+  says what step 7 ended with (0 = packed). If step 7 itself died half way, it
+  runs once more. Check `STATUS.txt` before you run anything again.
 - **Exit 2, refused.** A flag is missing, preflight failed, the timer could not be
   set, or `--only` found no earlier run. This run started nothing and packed
   nothing. If preflight fails before native ever ran, the script sets the timer
   back to 240 minutes after boot.
 - **Exit 4, `PACK FAILED`.** The bad archive is removed and the raw files stay.
-  Fix the cause and run step 7 again.
+  It is also the exit when the pack fails after a death in an earlier step. Fix
+  the cause and run step 7 again.
 - **Exit 5, `RECORDING INCOMPLETE`.** The pack is good and is uploaded like any
   other. The exit says that a must-have item is missing. After a stop condition
   the exit stays 3, and `RECORDING.txt` says the same.
@@ -318,8 +339,10 @@ was never measured. This is the likeliest way to end early.
 
 ## If the script itself dies
 
-Native goes on until the power-off timer, and nobody checks the stop conditions.
-The raw files stay. Either run the step it was in again and go on from there, or
+A death inside steps 2 to 7 is caught: step 7 runs and the exit is 1 (see "Stop
+conditions"). Only a death the script cannot catch (a killed process, a lost
+unit) leaves native going until the power-off timer with nobody checking the stop
+conditions. The raw files stay. Either run the step it was in again and go on from there, or
 stop native and pack:
 
 ```
@@ -391,7 +414,7 @@ The tools are `p2-node grids`, `p2-node replay`, `hl-node-convert`, `book-check`
 and `hl-block census`, and on Linux native's `compute-l4-snapshots` on the first
 state. Each has a time limit and, where `systemd-run` and `sudo` without a
 password are there, a memory cap of at most 24,000 MB. A tool that fails stops no
-other. A window over 23,100 blocks, or one with a missing block, is refused; a
+other. A window over 25,300 blocks, or one with a missing block, is refused; a
 shorter one than wanted is replayed and `replay.log` says so. `book-check` runs
 only when the convert ended well and its counts are clean. The convert leaves out
 diffs of coins that are not in `meta.json`, such as those of builder-deployed
