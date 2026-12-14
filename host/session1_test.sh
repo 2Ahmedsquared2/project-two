@@ -10,16 +10,16 @@ fail=0
 ok() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1"; fail=1; }
 
-work="$(mktemp -d)"
+work="$(mktemp -d "${TMPDIR:-/tmp}/s1test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/home"
 
 # Dry run: exit 0, every step, a budget on each, no file created anywhere we
 # point it (HOME and the session directory), and the tree stays unchanged.
-before="$(cd "$work" && find . | sort)"
+before="$(cd "$work/home" && find . | sort)"
 out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run 2>"$work/err")"
 rc=$?
-after="$(cd "$work" && find . | sort)"
+after="$(cd "$work/home" && find . | sort)"
 [ "$rc" = 0 ] && ok "dry run exits 0" || bad "dry run exits 0 (got $rc)"
 for n in 1 2 3 4 5 6 7; do
   if grep -Eq "^=== STEP $n: .*\[budget [0-9]+ min\]" <<<"$out"; then ok "step $n printed with budget"; else bad "step $n printed with budget"; fi
