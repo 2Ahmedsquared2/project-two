@@ -372,8 +372,8 @@ impl Summary {
         row(&mut s, "mean", self.exec.mean, self.parse_exec.mean);
         let _ = writeln!(
             s,
-            "{}",
-            crate::replay::verdict_label(self.outputs_matched.0, self.outputs_matched.1, None)
+            "per-block outputs matched {}/{} over the fastest pass; the verdict line above says whether the run is like-for-like",
+            self.outputs_matched.0, self.outputs_matched.1
         );
         s
     }
