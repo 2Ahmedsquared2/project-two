@@ -187,8 +187,9 @@ fn the_same_modify_gives_the_same_book_in_both_engines() {
         cloid: false,
     };
     for buy in [true, false] {
-        // "99.12345" has too many decimals and significant figures.
-        for px in ["98", "99", "100", "101", "99.12345"] {
+        // "99.12345" has too many decimals and significant figures; "0" is
+        // price zero, which the engine refuses statically.
+        for px in ["98", "99", "100", "101", "99.12345", "0"] {
             // "0.000001" is below one lot (1e-5).
             for sz in ["1", "2", "0", "0.000001"] {
                 for tif in ["Alo", "Gtc", "Ioc"] {
