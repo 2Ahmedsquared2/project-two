@@ -39,7 +39,9 @@ bin (idle, expected, peak, burst) next to native's apply_duration for the same h
 --seed-next-oid, else derived from the first block's native data, and the report says which);
 --end-snapshot compares the whole final book with a native snapshot at the last height: exit 1 on a
 difference or when no book was compared. Only a seeded run with a passing end check, no resync and
-no unsupported block is labelled like-for-like.
+no unsupported block is labelled like-for-like. Books with no grid outside main perps and spot
+(builder perps, outcome markets) are not compared: the label then says \"on the modelled books only\"
+and counts them by kind.
 engines: null = executes nothing (driver overhead, honest coverage); echo = returns native's
 answers (harness oracle). Neither is an execution engine: no speed claim comes from them.
 exit: 0 ok, 1 run error, 2 usage";
@@ -512,7 +514,10 @@ fn replay(a: &Args) -> ExitCode {
     let mut end_failed = false;
     if engine == "hl-exec" {
         first.seeded = seed.is_some();
-        first.seed_skipped = seed.as_ref().map_or(0, |s| s.1.skipped());
+        if let Some((_, rep)) = &seed {
+            first.seed_skipped = rep.skipped_modelled();
+            first.unmodelled = rep.unmodelled;
+        }
         if let Some(path) = a.get("--end-snapshot") {
             let mut e = new_hl();
             if let Err(err) = p2_node::replay::Replay::run(&mut e, &blocks, snapshot) {
@@ -527,6 +532,8 @@ fn replay(a: &Args) -> ExitCode {
                 Ok(snap) => {
                     let c = e.end_check(&snap, first.last_height);
                     first.end_state = Some(c.passed());
+                    first.compared = (c.books, c.orders);
+                    first.unmodelled = first.unmodelled.larger(c.unmodelled);
                     end_failed = !c.passed();
                     end_text = c.to_text();
                 }

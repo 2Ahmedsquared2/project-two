@@ -399,6 +399,72 @@ impl NextOid {
     }
 }
 
+/// Native books with orders that the run does not model: no grid, and a coin
+/// outside main perps and spot. They are counted by kind and named in every
+/// verdict, never compared. A main perp or spot book with no grid is not one
+/// of these: it is a seed order we do not hold and an end difference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Unmodelled {
+    /// Builder-deployed perps (`dex:COIN`), books.
+    pub builder_books: u64,
+    /// Their orders.
+    pub builder_orders: u64,
+    /// Outcome markets (`#N`), books.
+    pub outcome_books: u64,
+    /// Their orders.
+    pub outcome_orders: u64,
+}
+
+impl Unmodelled {
+    /// Counts `coin`'s book of `orders`; `false` when `coin` is a main perp
+    /// or a spot pair. Names:
+    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids>.
+    fn add(&mut self, coin: &str, orders: u64) -> bool {
+        let (b, o) = if coin.starts_with('#') {
+            (&mut self.outcome_books, &mut self.outcome_orders)
+        } else if coin.contains(':') {
+            (&mut self.builder_books, &mut self.builder_orders)
+        } else {
+            return false;
+        };
+        *b += u64::from(orders > 0);
+        *o += orders;
+        true
+    }
+
+    /// Orders of both kinds.
+    #[must_use]
+    pub fn orders(&self) -> u64 {
+        self.builder_orders + self.outcome_orders
+    }
+
+    /// The larger count of each kind, for two snapshots of one run.
+    #[must_use]
+    pub fn larger(self, o: Self) -> Self {
+        Self {
+            builder_books: self.builder_books.max(o.builder_books),
+            builder_orders: self.builder_orders.max(o.builder_orders),
+            outcome_books: self.outcome_books.max(o.outcome_books),
+            outcome_orders: self.outcome_orders.max(o.outcome_orders),
+        }
+    }
+
+    /// `"2 builder perp books with 3 orders, ..."`; `None` when there are none.
+    #[must_use]
+    pub fn to_text(&self) -> Option<String> {
+        let kinds = [
+            ("builder perp", self.builder_books, self.builder_orders),
+            ("outcome market", self.outcome_books, self.outcome_orders),
+        ];
+        let parts: Vec<String> = kinds
+            .iter()
+            .filter(|k| k.1 > 0)
+            .map(|(kind, b, o)| format!("{b} {kind} books with {o} orders"))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
 /// What loading a snapshot did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeedReport {
@@ -410,8 +476,10 @@ pub struct SeedReport {
     pub trigger: u64,
     /// Reduce-only orders left out.
     pub reduce_only: u64,
-    /// Orders of a coin with no grid left out.
+    /// Orders of a main perp or spot pair with no grid left out.
     pub unknown_coin: u64,
+    /// Books the run does not model, left out.
+    pub unmodelled: Unmodelled,
     /// Orders whose price or size is off the grid or whose cloid is malformed.
     pub unconvertible: u64,
     /// Loaded orders with no known priority fee (ranked 0; the snapshot has none).
@@ -426,6 +494,12 @@ impl SeedReport {
     /// Orders in the snapshot the engine does not hold.
     #[must_use]
     pub fn skipped(&self) -> u64 {
+        self.skipped_modelled() + self.unmodelled.orders()
+    }
+
+    /// Orders left out of books the run does model.
+    #[must_use]
+    pub fn skipped_modelled(&self) -> u64 {
         self.trigger + self.reduce_only + self.unknown_coin + self.unconvertible
     }
 
@@ -433,9 +507,11 @@ impl SeedReport {
     #[must_use]
     pub fn to_text(&self) -> String {
         format!(
-            "seed: snapshot height {}, orders loaded {}, not held {} (trigger {}, reduce-only {}, unknown coin {}, off grid {}), priority unknown {}\nseed: next oid {} ({})\n",
+            "seed: snapshot height {}, orders loaded {}, not held {} (trigger {}, reduce-only {}, unknown coin {}, off grid {}, not modelled: {}), priority unknown {}\nseed: next oid {} ({})\n",
             self.height, self.loaded, self.skipped(), self.trigger, self.reduce_only,
-            self.unknown_coin, self.unconvertible, self.priority_unknown, self.next_oid,
+            self.unknown_coin, self.unconvertible,
+            self.unmodelled.to_text().unwrap_or_else(|| "none".into()),
+            self.priority_unknown, self.next_oid,
             self.next_oid_source
         )
     }
@@ -446,8 +522,11 @@ impl SeedReport {
 pub struct EndCheck {
     /// Books compared (one per grid).
     pub books: u64,
-    /// Native orders compared.
+    /// Native orders compared. 0 can pass: an empty native book was compared
+    /// with ours, which must be empty too. The count is always printed.
     pub orders: u64,
+    /// Native books the run does not model, not compared.
+    pub unmodelled: Unmodelled,
     /// The first difference, `None` when none was found.
     pub difference: Option<String>,
 }
@@ -468,7 +547,12 @@ impl EndCheck {
         );
         match (&self.difference, self.books) {
             (None, 0) => format!("{head}; end check FAILED: no book was compared\n"),
-            (None, _) => format!("{head}; end check passed: whole book equals native's\n"),
+            (None, _) => match self.unmodelled.to_text() {
+                None => format!("{head}; end check passed: whole book equals native's\n"),
+                Some(u) => format!(
+                    "{head}; end check passed: every compared book equals native's; NOT compared: {u}\n"
+                ),
+            },
             (Some(d), _) => format!("{head}; end check FAILED: first difference: {d}\n"),
         }
     }
@@ -508,6 +592,10 @@ impl HlExecEngine {
         let mut orders = Vec::new();
         for book in &snap.books {
             let g = grids.iter().find(|g| g.coin == book.coin);
+            let n = u64::try_from(book.bids.len() + book.asks.len()).unwrap_or(u64::MAX);
+            if g.is_none() && rep.unmodelled.add(&book.coin, n) {
+                continue;
+            }
             for (listed, list) in [(Side::Bid, &book.bids), (Side::Ask, &book.asks)] {
                 for o in list {
                     let Some(g) = g else {
@@ -548,8 +636,9 @@ impl HlExecEngine {
 
     /// Compares every grid's whole book, queue order included, with `snap`.
     /// `last_height` is the last replayed height; a snapshot at another
-    /// height is a difference. A native book of a coin with no grid that has
-    /// orders is a difference too: it was not compared.
+    /// height is a difference. A native main perp or spot book with no grid
+    /// that has orders is a difference too: it was not compared. Other books
+    /// with no grid are counted in [`EndCheck::unmodelled`].
     #[must_use]
     pub fn end_check(&self, snap: &L4Snapshot, last_height: Option<u64>) -> EndCheck {
         let mut c = EndCheck::default();
@@ -612,7 +701,11 @@ impl HlExecEngine {
                 .chain(&b.asks)
                 .filter(|o| !o.is_trigger)
                 .count();
-            if n > 0 && !self.grids.iter().any(|g| g.coin == b.coin) && c.difference.is_none() {
+            if n == 0 || self.grids.iter().any(|g| g.coin == b.coin) {
+                continue;
+            }
+            let orders = u64::try_from(n).unwrap_or(u64::MAX);
+            if !c.unmodelled.add(&b.coin, orders) && c.difference.is_none() {
                 c.difference = Some(format!(
                     "{}: {n} native orders in a book with no grid, not compared",
                     b.coin

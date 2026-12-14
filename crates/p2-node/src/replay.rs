@@ -10,6 +10,7 @@ use hl_node_convert::node::{BlockBatches, BookDiff, NodeError};
 use serde_json::Value;
 
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
+use crate::hl_exec_engine::Unmodelled;
 
 /// Native `node_raw_book_diffs` (one batch per block) keyed by height.
 pub fn load_native_diffs<R: BufRead>(
@@ -195,8 +196,13 @@ pub fn validate(blocks: &[ReplayBlock], snapshot: u64) -> Result<(), ReplayError
 pub struct LabelFacts {
     /// The engine started from a native snapshot, not an empty book.
     pub seeded: bool,
-    /// Seed orders the engine cannot hold (trigger, reduce-only, unknown coin).
+    /// Seed orders of modelled books the engine cannot hold (trigger,
+    /// reduce-only, main coin with no grid).
     pub seed_skipped: u64,
+    /// Books and native orders the end check compared.
+    pub compared: (u64, u64),
+    /// Native books the run does not model: named, never compared.
+    pub unmodelled: Unmodelled,
     /// The whole-book end check: (passed, height); `None` = not run.
     pub end_state: Option<(bool, u64)>,
     /// Blocks mismatched and resynced from native's diffs.
@@ -243,23 +249,35 @@ impl LabelFacts {
 /// The one verdict label every report prints. "like-for-like" only when the
 /// run was seeded from native's snapshot with nothing left out, no block was
 /// resynced or had an unsupported action, and the whole-book end check at the
-/// last height passed. Any other case names every condition that failed. Even
+/// last height passed. When all of that holds but native also has books the
+/// run does not model, it is "like-for-like on the modelled books only" and
+/// names the rest. Any other case names every condition that failed. Even
 /// then it is per-block outputs plus the final book, not "state identical" on
 /// every block (diffs carry no TIF, trigger flag or cloid).
 #[must_use]
 pub fn verdict_label(k: u64, n: u64, facts: &LabelFacts) -> String {
     let fails = facts.failures();
-    if fails.is_empty() {
+    let rest = facts.unmodelled.to_text();
+    let mut s = if fails.is_empty() {
         let h = facts.end_state.map_or(0, |e| e.1);
+        let (books, orders) = facts.compared;
+        let scope = match rest {
+            None => "",
+            Some(_) => " on the modelled books only",
+        };
         format!(
-            "like-for-like: per-block outputs matched {k}/{n}; end state equals native's at height {h}"
+            "like-for-like{scope}: per-block outputs matched {k}/{n}; end state equals native's at height {h} ({books} books, {orders} orders compared)"
         )
     } else {
         format!(
             "NOT like-for-like ({}): per-block outputs matched {k}/{n}",
             fails.join("; ")
         )
+    };
+    if let Some(u) = rest {
+        let _ = write!(s, "; NOT compared: {u}");
     }
+    s
 }
 
 /// Why a block was not reproduced. A block counts once, under its first cause.
@@ -317,8 +335,12 @@ pub struct Replay {
     pub end_state: Option<bool>,
     /// The engine started from a native snapshot (set by the caller).
     pub seeded: bool,
-    /// Seed orders the engine could not hold (set by the caller).
+    /// Seed orders of modelled books the engine could not hold (set by the caller).
     pub seed_skipped: u64,
+    /// Books and orders the end check compared (set by the caller).
+    pub compared: (u64, u64),
+    /// Native books the run does not model (set by the caller).
+    pub unmodelled: Unmodelled,
     /// N: blocks attempted.
     pub blocks: u64,
     /// Blocks reproduced exactly.
@@ -473,6 +495,8 @@ impl Replay {
         let facts = LabelFacts {
             seeded: self.seeded,
             seed_skipped: self.seed_skipped,
+            compared: self.compared,
+            unmodelled: self.unmodelled,
             end_state: end,
             resynced: self.resynced,
             unsupported_blocks: self.blocks_with_unsupported,
@@ -495,6 +519,8 @@ impl Replay {
             "end-state check: {}",
             match self.end_state {
                 None => "not run",
+                Some(true) if self.unmodelled != Unmodelled::default() =>
+                    "every compared book equals native's",
                 Some(true) => "final book equals native's",
                 Some(false) => "final book DIFFERS from native's",
             }

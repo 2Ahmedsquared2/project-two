@@ -210,6 +210,28 @@ convert ended well and its counts are clean; else `step6.log` says
 `meta.json`, such as those of builder-deployed dexes. When its counts are clean,
 `step6.log` has how many.
 
+**The label of the replay.** The end check compares every book we have a grid
+for: main perps, spot pairs and the perps of every builder dex whose `meta` the
+node or the public API answered. `p2-node replay` prints one of three labels:
+
+- `like-for-like: ...`: every block matched with no resync, every seed order was
+  held, and every native book was compared and equal.
+- `like-for-like on the modelled books only: ...; NOT compared: 2 builder perp
+  books with 3 orders, 1 outcome market books with 1 orders`: the same, but
+  native also has books we have no grid for, counted by kind. A main perp or spot
+  book with no grid is never put there: it fails the end check.
+- `NOT like-for-like (<every condition that failed>): ...`.
+
+Each label has the number of blocks that matched; the first two also have the
+books and orders compared.
+
+**"NOT like-for-like" is the expected label for session 1**, and no sign that the
+session failed. Two things cause it: the seed holds no reduce-only or trigger
+orders, and actions the engine does not model make it resync from native's diffs.
+Outcome markets have no grid, so their books are named as not compared under any
+label. What the session gives is how many blocks matched and why the others did
+not.
+
 ## Stop conditions
 
 A stop writes `STOPPED.txt`, stops native, packs and exits 3. What is kept:

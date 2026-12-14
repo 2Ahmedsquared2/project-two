@@ -5,7 +5,7 @@
 
 use hl_block::decode_block;
 use hl_node_convert::snapshot::L4Snapshot;
-use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
+use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid, Unmodelled};
 use p2_node::replay::{load_native_diffs, verdict_label, LabelFacts, Replay, ReplayBlock};
 use std::process::Command;
 
@@ -332,10 +332,132 @@ fn orders_the_engine_cannot_hold_are_counted_and_block_the_label() {
         end_state: Some((true, H + 2)),
         resynced: 0,
         unsupported_blocks: 0,
+        ..LabelFacts::default()
     };
     let l = verdict_label(2, 2, &facts);
     assert!(!l.starts_with("like-for-like"), "{l}");
     assert!(l.contains("3 seed orders the engine cannot hold"), "{l}");
+}
+
+/// `text` with one more book that holds `n` asks.
+fn with_book(text: &str, coin: &str, n: u64) -> String {
+    let asks: Vec<String> = (0..n)
+        .map(|i| snap_order(&(9, 100 + i, None), "A", "5.0", "1.0", ("", false)))
+        .collect();
+    let asks = asks.join(",").replace("BTC", coin);
+    format!(
+        r#"{},["{coin}",[[],[{asks}]]]]]"#,
+        text.strip_suffix("]]").unwrap()
+    )
+}
+
+/// `text` with two builder perp books (3 orders) and one outcome book (1).
+fn with_unmodelled(text: &str) -> String {
+    let t = with_book(&with_book(text, "test:ABC", 2), "test:XYZ", 1);
+    with_book(&t, "#10", 1)
+}
+
+const UNMODELLED: Unmodelled = Unmodelled {
+    builder_books: 2,
+    builder_orders: 3,
+    outcome_books: 1,
+    outcome_orders: 1,
+};
+const NOT_COMPARED: &str =
+    "NOT compared: 2 builder perp books with 3 orders, 1 outcome market books with 1 orders";
+
+#[test]
+fn books_we_do_not_model_are_named_and_the_others_still_compared() {
+    let seed = L4Snapshot::from_json(&with_unmodelled(&seed_book("1.0"))).unwrap();
+    let next = NextOid::given(5);
+    let (mut e, rep) = HlExecEngine::from_snapshot(&[grid()], &seed, H, &next).unwrap();
+    assert_eq!((rep.loaded, rep.unknown_coin), (4, 0));
+    assert_eq!(rep.unmodelled, UNMODELLED);
+    assert_eq!((rep.skipped(), rep.skipped_modelled()), (4, 0));
+    assert!(rep.to_text().contains("2 builder perp books"));
+    Replay::run(&mut e, &blocks(), H).unwrap();
+    let c = end(&e, &with_unmodelled(&end_book("1.0")));
+    assert!(c.passed(), "{c:?}");
+    assert_eq!((c.books, c.orders, c.unmodelled), (1, 3, UNMODELLED));
+    let t = c.to_text();
+    assert!(t.contains(NOT_COMPARED), "{t}");
+    assert!(!t.contains("whole book"), "{t}");
+    // A difference in a book we model is still one.
+    let c = end(&e, &with_unmodelled(&end_book("2.0")));
+    assert!(!c.passed());
+    assert!(c.difference.unwrap().contains("oid 3"));
+}
+
+/// A builder perp with a grid is a book we model: it is compared.
+#[test]
+fn a_builder_perp_with_a_grid_is_compared() {
+    let abc = AssetGrid {
+        asset: 110_000,
+        coin: "test:ABC".into(),
+        ..grid()
+    };
+    let seed = L4Snapshot::from_json(&with_book(&seed_book("1.0"), "test:ABC", 2)).unwrap();
+    let (e, rep) =
+        HlExecEngine::from_snapshot(&[grid(), abc], &seed, H, &NextOid::given(500)).unwrap();
+    assert_eq!((rep.loaded, rep.unmodelled), (6, Unmodelled::default()));
+    let c = e.end_check(&seed, Some(H));
+    assert!(c.passed(), "{c:?}");
+    assert_eq!((c.books, c.orders), (2, 6));
+    let fewer = with_book(&seed_book("1.0"), "test:ABC", 1);
+    let c = e.end_check(&L4Snapshot::from_json(&fewer).unwrap(), Some(H));
+    assert!(c.difference.unwrap().contains("test:ABC ask position 1"));
+}
+
+#[test]
+fn label_says_what_was_compared() {
+    let all = LabelFacts {
+        seeded: true,
+        end_state: Some((true, 12)),
+        compared: (7, 90),
+        ..LabelFacts::default()
+    };
+    let l = verdict_label(5, 5, &all);
+    assert!(l.starts_with("like-for-like: per-block"), "{l}");
+    assert!(l.contains("7 books, 90 orders compared"), "{l}");
+    let part = LabelFacts {
+        unmodelled: UNMODELLED,
+        ..all
+    };
+    let l = verdict_label(5, 5, &part);
+    assert!(
+        l.starts_with("like-for-like on the modelled books only: "),
+        "{l}"
+    );
+    assert!(l.contains("7 books, 90 orders compared"), "{l}");
+    assert!(l.contains(NOT_COMPARED), "{l}");
+    let l = verdict_label(
+        5,
+        5,
+        &LabelFacts {
+            resynced: 1,
+            ..part
+        },
+    );
+    assert!(l.starts_with("NOT like-for-like"), "{l}");
+    assert!(l.contains(NOT_COMPARED), "{l}");
+}
+
+#[test]
+fn cli_labels_a_run_with_unmodelled_books_by_what_it_compared() {
+    let end = with_unmodelled(&end_book("1.0"));
+    // Books that are in only one of the two snapshots are named too.
+    for seed in [with_unmodelled(&seed_book("1.0")), seed_book("1.0")] {
+        let o = cli(Some(&seed), Some(&end), "10");
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{out}");
+        assert!(
+            out.contains("like-for-like on the modelled books only: per-block outputs matched 2/2"),
+            "{out}"
+        );
+        assert!(out.contains("1 books, 3 orders compared"), "{out}");
+        assert!(out.contains(NOT_COMPARED), "{out}");
+        assert!(!out.contains("final book equals native's\n"), "{out}");
+    }
 }
 
 #[test]
@@ -356,6 +478,7 @@ fn label_names_the_failed_condition() {
         end_state: Some((true, 12)),
         resynced: 0,
         unsupported_blocks: 0,
+        ..LabelFacts::default()
     };
     let l = verdict_label(5, 5, &ok);
     assert!(l.starts_with("like-for-like"), "{l}");
