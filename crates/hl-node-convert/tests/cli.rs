@@ -291,6 +291,7 @@ fn b6_max_gap_flag_bounds_a_gap_and_exits_2() {
             .arg(&diffs)
             .arg("--out")
             .arg(d.join("out"))
+            .arg("--allow-gaps")
             .args(extra)
             .output()
             .unwrap_or_else(|e| panic!("{e}"))
@@ -312,4 +313,56 @@ fn b6_max_gap_flag_bounds_a_gap_and_exits_2() {
     let r = run(&["--max-gap", "3"]);
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     fs::remove_dir_all(d).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// Two blocks with heights 1 and 5: heights 2 to 4 are in neither stream.
+fn gap_dataset(name: &str) -> (PathBuf, PathBuf) {
+    let d = disposable(name);
+    let line = |n: u64| {
+        format!(
+            r#"{{"local_time":"2026-01-01T00:00:00","block_time":"2026-01-01T00:00:00","block_number":{n},"events":[]}}"#
+        )
+    };
+    let diffs = d.join("diffs");
+    fs::write(&diffs, format!("{}\n{}\n", line(1), line(5))).unwrap_or_else(|e| panic!("{e}"));
+    (d, diffs)
+}
+
+fn convert_gaps(d: &PathBuf, diffs: &PathBuf, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_hl-node-convert"))
+        .arg("--meta")
+        .arg(golden("meta.json"))
+        .arg("--diffs")
+        .arg(diffs)
+        .arg("--out")
+        .arg(d.join("out"))
+        .args(extra)
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn a_gap_is_an_error_unless_allow_gaps_is_given() {
+    let (d, diffs) = gap_dataset("gap-default");
+    let r = convert_gaps(&d, &diffs, &[]);
+    assert_eq!(r.status.code(), Some(2), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(!d.join("out").exists());
+    fs::remove_dir_all(d).unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn the_summary_says_which_mode_ran() {
+    let (d, diffs) = gap_dataset("gap-mode");
+    let r = convert_gaps(&d, &diffs, &["--allow-gaps"]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let stats: serde_json::Value =
+        serde_json::from_slice(&r.stdout).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(stats["mode"], "lenient: gaps filled with empty blocks");
+    assert_eq!(stats["gap_blocks"], 3);
+    fs::remove_dir_all(d).unwrap_or_else(|e| panic!("{e}"));
+
+    let o = convert(&[], &out_path("golden-node-mode.jsonl"));
+    let stats: serde_json::Value =
+        serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(stats["mode"], "strict: no gaps allowed");
 }
