@@ -190,24 +190,75 @@ pub fn validate(blocks: &[ReplayBlock], snapshot: u64) -> Result<(), ReplayError
     Ok(())
 }
 
-/// The one verdict label every report prints (lead planner's rule A, Proof
-/// config `end_heal_E2`). A per-block k/N proves only that outputs matched;
-/// a passing end check at height H adds that the final books agree there. It
-/// never proves the books agreed after every block (a wrong resting order can
-/// be cancelled before H; diffs carry no TIF, trigger flag or cloid), so no
-/// path prints "state identical".
+/// What the label depends on. `Default` is "nothing established".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LabelFacts {
+    /// The engine started from a native snapshot, not an empty book.
+    pub seeded: bool,
+    /// Seed orders the engine cannot hold (trigger, reduce-only, unknown coin).
+    pub seed_skipped: u64,
+    /// The whole-book end check: (passed, height); `None` = not run.
+    pub end_state: Option<(bool, u64)>,
+    /// Blocks mismatched and resynced from native's diffs.
+    pub resynced: u64,
+    /// Blocks with an action the engine returned `Unsupported` for.
+    pub unsupported_blocks: u64,
+}
+
+impl LabelFacts {
+    /// Every condition that is not met, in words; empty = like-for-like.
+    #[must_use]
+    pub fn failures(&self) -> Vec<String> {
+        let mut f = Vec::new();
+        if !self.seeded {
+            f.push("not seeded: the engine started from an empty book".to_owned());
+        }
+        if self.seed_skipped > 0 {
+            f.push(format!(
+                "{} seed orders the engine cannot hold",
+                self.seed_skipped
+            ));
+        }
+        match self.end_state {
+            None => f.push("end-state check not run".to_owned()),
+            Some((false, h)) => f.push(format!("end state DIFFERS from native's at height {h}")),
+            Some((true, _)) => {}
+        }
+        if self.resynced > 0 {
+            f.push(format!(
+                "{} blocks resynced from native's diffs",
+                self.resynced
+            ));
+        }
+        if self.unsupported_blocks > 0 {
+            f.push(format!(
+                "{} blocks with an unsupported action",
+                self.unsupported_blocks
+            ));
+        }
+        f
+    }
+}
+
+/// The one verdict label every report prints. "like-for-like" only when the
+/// run was seeded from native's snapshot with nothing left out, no block was
+/// resynced or had an unsupported action, and the whole-book end check at the
+/// last height passed. Any other case names every condition that failed. Even
+/// then it is per-block outputs plus the final book, not "state identical" on
+/// every block (diffs carry no TIF, trigger flag or cloid).
 #[must_use]
-pub fn verdict_label(k: u64, n: u64, end_state: Option<(bool, u64)>) -> String {
-    match end_state {
-        None => format!("per-block outputs matched {k}/{n}; end-state check not run"),
-        Some((true, h)) => {
-            format!("per-block outputs matched {k}/{n}; end state equals native's at height {h}")
-        }
-        Some((false, h)) => {
-            format!(
-                "per-block outputs matched {k}/{n}; end state DIFFERS from native's at height {h}"
-            )
-        }
+pub fn verdict_label(k: u64, n: u64, facts: &LabelFacts) -> String {
+    let fails = facts.failures();
+    if fails.is_empty() {
+        let h = facts.end_state.map_or(0, |e| e.1);
+        format!(
+            "like-for-like: per-block outputs matched {k}/{n}; end state equals native's at height {h}"
+        )
+    } else {
+        format!(
+            "NOT like-for-like ({}): per-block outputs matched {k}/{n}",
+            fails.join("; ")
+        )
     }
 }
 
@@ -264,6 +315,10 @@ pub struct Replay {
     /// (set by the caller; without it the verdict is "per-block outputs
     /// matched", never "state identical").
     pub end_state: Option<bool>,
+    /// The engine started from a native snapshot (set by the caller).
+    pub seeded: bool,
+    /// Seed orders the engine could not hold (set by the caller).
+    pub seed_skipped: u64,
     /// N: blocks attempted.
     pub blocks: u64,
     /// Blocks reproduced exactly.
@@ -415,7 +470,14 @@ impl Replay {
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         let end = self.end_state.map(|ok| (ok, self.last_height.unwrap_or(0)));
-        let _ = writeln!(s, "{}", verdict_label(self.reproduced, self.blocks, end));
+        let facts = LabelFacts {
+            seeded: self.seeded,
+            seed_skipped: self.seed_skipped,
+            end_state: end,
+            resynced: self.resynced,
+            unsupported_blocks: self.blocks_with_unsupported,
+        };
+        let _ = writeln!(s, "{}", verdict_label(self.reproduced, self.blocks, &facts));
         let _ = writeln!(
             s,
             "snapshot {}, heights {}..={}",

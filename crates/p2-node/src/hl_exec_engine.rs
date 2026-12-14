@@ -27,7 +27,7 @@
 //! recorded for other users.
 //!
 //! Known gaps (each makes blocks Unsupported or divergent, never falsely
-//! reproduced): no seed book (callers resync from native diffs), no signer
+//! reproduced): without `from_snapshot` no seed book (callers resync from native diffs), no signer
 //! recovery (native's `user` is used), and translation allocates per block
 //! (timing here is not a speed claim).
 //!
@@ -43,9 +43,11 @@
 
 use hl_exec::{
     Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, ModifyReq, Oid, OrderRef,
-    OrderReq, OrderStatus, Px, RejectReason, Side, Sz, Tif, User,
+    OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, User,
 };
 use hl_node_convert::node::{BookDiff, DiffKind, NodeSide};
+use hl_node_convert::snapshot::{L4Snapshot, SnapshotOrder};
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use serde_json::{json, Value};
@@ -387,6 +389,347 @@ impl HlExecEngine {
     }
 }
 
+/// The oid native assigns next, and where the number came from. Native's
+/// `l4Snapshots` does not hold the counter, so it is never guessed silently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextOid {
+    /// The counter.
+    pub oid: u64,
+    /// How it was obtained, printed in the report.
+    pub source: String,
+}
+
+impl NextOid {
+    /// An explicit input (`--seed-next-oid`).
+    #[must_use]
+    pub fn given(oid: u64) -> Self {
+        Self {
+            oid,
+            source: "given as input".into(),
+        }
+    }
+
+    /// The smallest oid native's own data shows in the first block that shows
+    /// any (a resting or filled status, or a `new` diff). Exact only when the
+    /// first oid the block spent is on one of those; oids spent on legs that
+    /// printed none (rejects) before it would make it too high, and the
+    /// report says "derived" so nobody reads it as read from the node.
+    #[must_use]
+    pub fn derive(blocks: &[crate::replay::ReplayBlock]) -> Option<Self> {
+        blocks.iter().find_map(|b| {
+            let mut oids = Vec::new();
+            for r in b.native_responses() {
+                let st = r
+                    .pointer("/response/data/statuses")
+                    .and_then(Value::as_array);
+                for x in st.into_iter().flatten() {
+                    let o = x.get("resting").or_else(|| x.get("filled"));
+                    oids.extend(o.and_then(|o| o.get("oid")).and_then(Value::as_u64));
+                }
+            }
+            oids.extend(
+                b.native_diffs()
+                    .iter()
+                    .filter(|d| matches!(d.raw_book_diff, DiffKind::New { .. }))
+                    .map(|d| d.oid),
+            );
+            oids.into_iter().min().map(|oid| Self {
+                oid,
+                source: format!(
+                    "derived from block {} native data (smallest oid seen)",
+                    b.height()
+                ),
+            })
+        })
+    }
+}
+
+/// What loading a snapshot did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SeedReport {
+    /// Snapshot height.
+    pub height: u64,
+    /// Orders loaded.
+    pub loaded: u64,
+    /// Trigger orders left out.
+    pub trigger: u64,
+    /// Reduce-only orders left out.
+    pub reduce_only: u64,
+    /// Orders of a coin with no grid left out.
+    pub unknown_coin: u64,
+    /// Orders whose price or size is off the grid or whose cloid is malformed.
+    pub unconvertible: u64,
+    /// Loaded orders with no known priority fee (ranked 0; the snapshot has none).
+    pub priority_unknown: u64,
+    /// The oid counter.
+    pub next_oid: u64,
+    /// Where it came from.
+    pub next_oid_source: String,
+}
+
+impl SeedReport {
+    /// Orders in the snapshot the engine does not hold.
+    #[must_use]
+    pub fn skipped(&self) -> u64 {
+        self.trigger + self.reduce_only + self.unknown_coin + self.unconvertible
+    }
+
+    /// Report lines.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        format!(
+            "seed: snapshot height {}, orders loaded {}, not held {} (trigger {}, reduce-only {}, unknown coin {}, off grid {}), priority unknown {}\nseed: next oid {} ({})\n",
+            self.height, self.loaded, self.skipped(), self.trigger, self.reduce_only,
+            self.unknown_coin, self.unconvertible, self.priority_unknown, self.next_oid,
+            self.next_oid_source
+        )
+    }
+}
+
+/// Result of comparing the whole book with a native snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EndCheck {
+    /// Books compared (one per grid).
+    pub books: u64,
+    /// Native orders compared.
+    pub orders: u64,
+    /// The first difference, `None` when none was found.
+    pub difference: Option<String>,
+}
+
+impl EndCheck {
+    /// Passed only when at least one book was compared and none differed.
+    #[must_use]
+    pub fn passed(&self) -> bool {
+        self.books > 0 && self.difference.is_none()
+    }
+
+    /// Report line.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let head = format!(
+            "end check: {} books, {} orders compared",
+            self.books, self.orders
+        );
+        match (&self.difference, self.books) {
+            (None, 0) => format!("{head}; end check FAILED: no book was compared\n"),
+            (None, _) => format!("{head}; end check passed: whole book equals native's\n"),
+            (Some(d), _) => format!("{head}; end check FAILED: first difference: {d}\n"),
+        }
+    }
+}
+
+/// `(price ticks, oid, user, size lots)` of one order.
+type Row = (u64, u64, User, u64);
+
+impl HlExecEngine {
+    /// Starts from native's `l4Snapshots` at `snapshot_height`: every
+    /// resting order with its cloid, placement time and queue place (each
+    /// side in the listed order), and the oid counter `next`. Trigger and
+    /// reduce-only orders and orders of a coin with no grid are not held;
+    /// they are counted in the report, never dropped silently.
+    ///
+    /// # Errors
+    /// The snapshot's height is not `snapshot_height`, or the engine refuses
+    /// the load (duplicate oid, counter not above every resting oid).
+    pub fn from_snapshot(
+        grids: &[AssetGrid],
+        snap: &L4Snapshot,
+        snapshot_height: u64,
+        next: &NextOid,
+    ) -> Result<(Self, SeedReport), String> {
+        if snap.height != snapshot_height {
+            return Err(format!(
+                "seed snapshot is at height {}, --snapshot-height is {snapshot_height}",
+                snap.height
+            ));
+        }
+        let mut rep = SeedReport {
+            height: snap.height,
+            next_oid: next.oid,
+            next_oid_source: next.source.clone(),
+            ..SeedReport::default()
+        };
+        let mut orders = Vec::new();
+        for book in &snap.books {
+            let g = grids.iter().find(|g| g.coin == book.coin);
+            for (listed, list) in [(Side::Bid, &book.bids), (Side::Ask, &book.asks)] {
+                for o in list {
+                    let Some(g) = g else {
+                        rep.unknown_coin += 1;
+                        continue;
+                    };
+                    if o.is_trigger {
+                        rep.trigger += 1;
+                    } else if o.reduce_only {
+                        rep.reduce_only += 1;
+                    } else if let Some(r) = resting_of(g, o, listed) {
+                        orders.push(r);
+                    } else {
+                        rep.unconvertible += 1;
+                    }
+                }
+            }
+        }
+        rep.loaded = u64::try_from(orders.len()).unwrap_or(u64::MAX);
+        rep.priority_unknown = rep.loaded;
+        let assets: Vec<Asset> = grids.iter().map(|g| g.asset).collect();
+        let inner = hl_exec::Engine::from_l4_snapshot(
+            &assets,
+            orders,
+            Some(Oid(next.oid)),
+            Capacity::default(),
+            EngineConfig::default(),
+        )
+        .map_err(|e| format!("seed load: {e:?}"))?;
+        let e = Self {
+            inner,
+            grids: grids.to_vec(),
+            resync_errors: 0,
+            cloids_lossy: false,
+        };
+        Ok((e, rep))
+    }
+
+    /// Compares every grid's whole book, queue order included, with `snap`.
+    /// `last_height` is the last replayed height; a snapshot at another
+    /// height is a difference. A native book of a coin with no grid that has
+    /// orders is a difference too: it was not compared.
+    #[must_use]
+    pub fn end_check(&self, snap: &L4Snapshot, last_height: Option<u64>) -> EndCheck {
+        let mut c = EndCheck::default();
+        if last_height != Some(snap.height) {
+            c.difference = Some(format!(
+                "end snapshot is at height {}, last replayed height is {last_height:?}",
+                snap.height
+            ));
+            return c;
+        }
+        for g in &self.grids {
+            let native = snap.book(&g.coin);
+            for (side, name) in [(Side::Bid, "bid"), (Side::Ask, "ask")] {
+                let theirs: Vec<Row> = native
+                    .map(|b| if side == Side::Bid { &b.bids } else { &b.asks })
+                    .into_iter()
+                    .flatten()
+                    .filter(|o| !o.is_trigger)
+                    .filter_map(|o| row_of(g, o))
+                    .collect();
+                let raw = native
+                    .map(|b| if side == Side::Bid { &b.bids } else { &b.asks })
+                    .map_or(0, |l| l.iter().filter(|o| !o.is_trigger).count());
+                c.orders += u64::try_from(raw).unwrap_or(u64::MAX);
+                if theirs.len() != raw && c.difference.is_none() {
+                    c.difference =
+                        Some(format!("{} {name}: a native order is off the grid", g.coin));
+                }
+                // Native's own order within each price, stable by price.
+                let mut by_px: BTreeMap<u64, Vec<Row>> = BTreeMap::new();
+                for r in theirs {
+                    by_px.entry(r.0).or_default().push(r);
+                }
+                let theirs: Vec<Row> = by_px.into_values().flatten().collect();
+                let mut ours: Vec<Row> = Vec::new();
+                if let Some(b) = self.inner.book(g.asset) {
+                    let mut pxs: Vec<Px> = b.levels(side).collect();
+                    pxs.sort_by_key(|p| p.0);
+                    for p in pxs {
+                        ours.extend(b.queue(side, p).map(|n| (n.px.0, n.oid.0, n.user, n.sz.0)));
+                    }
+                }
+                if c.difference.is_none() {
+                    c.difference = first_difference(&g.coin, name, g, &ours, &theirs);
+                }
+            }
+            if native.is_some() {
+                c.books += 1;
+            } else if c.difference.is_none() {
+                c.difference = Some(format!(
+                    "{}: the snapshot has no book for this grid",
+                    g.coin
+                ));
+            }
+        }
+        for b in &snap.books {
+            let n = b
+                .bids
+                .iter()
+                .chain(&b.asks)
+                .filter(|o| !o.is_trigger)
+                .count();
+            if n > 0 && !self.grids.iter().any(|g| g.coin == b.coin) && c.difference.is_none() {
+                c.difference = Some(format!(
+                    "{}: {n} native orders in a book with no grid, not compared",
+                    b.coin
+                ));
+            }
+        }
+        c
+    }
+
+    /// Orders loaded or resynced in with no known priority fee.
+    #[must_use]
+    pub fn priority_unknown(&self) -> u64 {
+        self.inner.priority_unknown()
+    }
+}
+
+fn row_of(g: &AssetGrid, o: &SnapshotOrder) -> Option<Row> {
+    Some((
+        parse_fixed(&o.limit_px, g.px_decimals)?,
+        o.oid,
+        parse_user(&o.user)?,
+        parse_fixed(&o.sz, g.sz_decimals)?,
+    ))
+}
+
+fn resting_of(g: &AssetGrid, o: &SnapshotOrder, side: Side) -> Option<RestingOrder> {
+    let (px, oid, user, sz) = row_of(g, o)?;
+    let cloid = match &o.cloid {
+        None => None,
+        Some(c) => Some(parse_cloid(c)?),
+    };
+    Some(RestingOrder {
+        asset: g.asset,
+        user,
+        oid: Oid(oid),
+        side,
+        px: Px(px),
+        sz: Sz(sz),
+        cloid,
+        t_ms: o.timestamp_ms.unwrap_or(0),
+        prio: None,
+    })
+}
+
+fn first_difference(
+    coin: &str,
+    side: &str,
+    g: &AssetGrid,
+    ours: &[Row],
+    theirs: &[Row],
+) -> Option<String> {
+    let show = |r: Option<&Row>| {
+        r.map_or("none".to_owned(), |r| {
+            format!(
+                "oid {} px {} sz {} user {}",
+                r.1,
+                fmt_fixed(r.0, g.px_decimals, false),
+                fmt_fixed(r.3, g.sz_decimals, false),
+                fmt_user(r.2)
+            )
+        })
+    };
+    let i = (0..ours.len().max(theirs.len())).find(|&i| ours.get(i) != theirs.get(i))?;
+    Some(format!(
+        "{coin} {side} position {i} (of ours {}, native {}): ours {}, native {}",
+        ours.len(),
+        theirs.len(),
+        show(ours.get(i)),
+        show(theirs.get(i))
+    ))
+}
+
 impl Engine for HlExecEngine {
     fn execute_block(&mut self, block_time_ns: u64, actions: &[UserAction<'_>]) -> BlockOutcome {
         self.run_block(block_time_ns, actions, None)
@@ -550,6 +893,8 @@ impl HlExecEngine {
                 px: Px(px),
                 kind,
                 cloid: None,
+                // Native's raw diffs carry no priority: the engine counts it.
+                prio: None,
             });
         }
         if conv.iter().any(|d| matches!(d.kind, XDiff::New { .. })) {

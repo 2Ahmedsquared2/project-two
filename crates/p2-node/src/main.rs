@@ -10,13 +10,14 @@ use std::time::Instant;
 use hl_warm::{lock_memory, pin_current_thread, GateConfig, LockOutcome, WarmGate};
 use p2_node::engine::Engine;
 use p2_node::engines::{EchoEngine, NullEngine};
-use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine};
+use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid, SeedReport};
 use p2_node::replay::{height_at, load_native_diffs, Misaligned, ReplayBlock, ReplayError};
 use p2_node::timing::{prewarm, run_passes, Timed, TimingConfig};
 
 const USAGE: &str = "usage:
   p2-node replay --blocks <replica_cmds file> --diffs <node_raw_book_diffs batch file> --snapshot-height <H>
-                 [--engine null|echo|hl-exec --grids FILE] [--passes N>=5] [--prewarm-passes N] [--window-blocks N]
+                 [--engine null|echo|hl-exec --grids FILE [--seed-snapshot FILE [--seed-next-oid N]] [--end-snapshot FILE]]
+                 [--passes N>=5] [--prewarm-passes N] [--window-blocks N]
                  [--core C] [--require-mlock] [--out DIR]
   p2-node gen --blocks N --actions K --seed S --out-blocks F --out-diffs F
   p2-node warm-trial --config cold|warm|warm-no-pin|warm-no-arena|warm-no-prewarm
@@ -26,6 +27,11 @@ const USAGE: &str = "usage:
                  each file's first block is height H+1, H is 0 when not given)
   p2-node native-times <node_fast_block_times file>
                  (native's own apply_duration per block: median/p90/p99/max/mean, ns)
+--seed-snapshot starts hl-exec from a native l4Snapshots file at --snapshot-height (the oid counter is
+--seed-next-oid, else derived from the first block's native data, and the report says which);
+--end-snapshot compares the whole final book with a native snapshot at the last height: exit 1 on a
+difference or when no book was compared. Only a seeded run with a passing end check, no resync and
+no unsupported block is labelled like-for-like.
 engines: null = executes nothing (driver overhead, honest coverage); echo = returns native's
 answers (harness oracle). Neither is an execution engine: no speed claim comes from them.
 exit: 0 ok, 1 run error, 2 usage";
@@ -111,6 +117,9 @@ fn main() -> ExitCode {
                 "--snapshot-height",
                 "--engine",
                 "--grids",
+                "--seed-snapshot",
+                "--seed-next-oid",
+                "--end-snapshot",
                 "--passes",
                 "--prewarm-passes",
                 "--window-blocks",
@@ -374,6 +383,31 @@ fn replay(a: &Args) -> ExitCode {
         window_blocks: window,
     };
     let input = (&lines[..], &blocks[..], snapshot);
+    let seed = match seed_setup(a, engine, &grids, &blocks, snapshot) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut seed_text = String::new();
+    if let Some((_, rep)) = &seed {
+        seed_text.push_str(&rep.to_text());
+    }
+    // The seed was loaded once above, so loading it again cannot fail.
+    let new_hl = || match &seed {
+        Some((snap, rep)) => HlExecEngine::from_snapshot(
+            &grids,
+            snap,
+            snapshot,
+            &NextOid {
+                oid: rep.next_oid,
+                source: rep.next_oid_source.clone(),
+            },
+        )
+        .map_or_else(|_| HlExecEngine::new(&grids), |(e, _)| e),
+        None => HlExecEngine::new(&grids),
+    };
     let timed = match engine {
         "echo" => gated_passes(
             &mut || EchoEngine::new(native.clone()),
@@ -382,7 +416,7 @@ fn replay(a: &Args) -> ExitCode {
             &mut gate,
             t0,
         ),
-        "hl-exec" => gated_passes(&mut || HlExecEngine::new(&grids), input, cfg, &mut gate, t0),
+        "hl-exec" => gated_passes(&mut || new_hl(), input, cfg, &mut gate, t0),
         _ => gated_passes(&mut || NullEngine, input, cfg, &mut gate, t0),
     };
     let timed = match timed {
@@ -393,26 +427,49 @@ fn replay(a: &Args) -> ExitCode {
         }
     };
     let _ = write!(warm, "{}{not_steps}", gate.report());
-    let first_pass = &timed.passes[0].replay;
+    let mut first = timed.passes[0].replay.clone();
+    // One more pass, untimed, from the same start: its final book is what the
+    // end check compares (the timed passes drop their engines).
+    let mut end_text = String::new();
+    let mut end_failed = false;
+    if engine == "hl-exec" {
+        first.seeded = seed.is_some();
+        first.seed_skipped = seed.as_ref().map_or(0, |s| s.1.skipped());
+        if let Some(path) = a.get("--end-snapshot") {
+            let mut e = new_hl();
+            if let Err(err) = p2_node::replay::Replay::run(&mut e, &blocks, snapshot) {
+                eprintln!("{err}");
+                return ExitCode::from(1);
+            }
+            match std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| {
+                    hl_node_convert::snapshot::L4Snapshot::from_json(&t).map_err(|e| e.to_string())
+                }) {
+                Ok(snap) => {
+                    let c = e.end_check(&snap, first.last_height);
+                    first.end_state = Some(c.passed());
+                    end_failed = !c.passed();
+                    end_text = c.to_text();
+                }
+                Err(err) => {
+                    eprintln!("--end-snapshot {path}: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
     let mut report = String::new();
     let _ = writeln!(report, "engine {engine}  blocks {}  passes {passes}  prewarm {prewarm}  window {window}  core {core:?}", blocks.len());
-    report.push_str(&first_pass.to_text());
+    report.push_str(&seed_text);
+    report.push_str(&first.to_text());
+    report.push_str(&end_text);
     report.push_str(&timed.summary().to_text());
-    // Like-for-like also needs the end-state check, which this CLI does not
-    // run yet: until it does, every speed row stays "not like-for-like".
-    let end_state_checked = first_pass.end_state == Some(true);
-    let like_for_like = end_state_checked
-        && timed.outputs_matched.0 == timed.outputs_matched.1
-        && first_pass.actions_executed == first_pass.actions
-        && engine != "echo"
-        && engine != "null";
-    if !like_for_like {
+    if engine != "hl-exec" || timed.outputs_matched.0 != timed.outputs_matched.1 {
         let _ = writeln!(
             report,
-            "NOT a like-for-like speed claim: engine {engine}, {}, actions executed {}/{}",
-            p2_node::replay::verdict_label(timed.outputs_matched.0, timed.outputs_matched.1, None),
-            first_pass.actions_executed,
-            first_pass.actions
+            "NOT a like-for-like speed claim: engine {engine}, actions executed {}/{}",
+            first.actions_executed, first.actions
         );
     }
     print!("{report}");
@@ -429,7 +486,45 @@ fn replay(a: &Args) -> ExitCode {
     if matches!(lock, LockOutcome::Refused(_)) {
         eprintln!("note: {lock}");
     }
+    if end_failed {
+        return ExitCode::from(1);
+    }
     ExitCode::SUCCESS
+}
+
+/// Reads `--seed-snapshot` and picks the oid counter. `None` without the flag.
+fn seed_setup(
+    a: &Args,
+    engine: &str,
+    grids: &[AssetGrid],
+    blocks: &[ReplayBlock],
+    snapshot: u64,
+) -> Result<Option<(hl_node_convert::snapshot::L4Snapshot, SeedReport)>, String> {
+    let Some(path) = a.get("--seed-snapshot") else {
+        if a.get("--seed-next-oid").is_some() {
+            return Err("--seed-next-oid needs --seed-snapshot".into());
+        }
+        return Ok(None);
+    };
+    if engine != "hl-exec" {
+        return Err("--seed-snapshot needs --engine hl-exec".into());
+    }
+    let snap = std::fs::read_to_string(path)
+        .map_err(|e| format!("--seed-snapshot {path}: {e}"))
+        .and_then(|t| {
+            hl_node_convert::snapshot::L4Snapshot::from_json(&t)
+                .map_err(|e| format!("--seed-snapshot {path}: {e}"))
+        })?;
+    let next = match a.get("--seed-next-oid") {
+        Some(v) => NextOid::given(
+            v.parse()
+                .map_err(|_| format!("--seed-next-oid: not a number: {v}"))?,
+        ),
+        None => NextOid::derive(blocks)
+            .ok_or("no oid in the blocks' native data: give --seed-next-oid")?,
+    };
+    let (_, rep) = HlExecEngine::from_snapshot(grids, &snap, snapshot, &next)?;
+    Ok(Some((snap, rep)))
 }
 
 /// A blocks file with native's diffs, one entry per block in each list.
