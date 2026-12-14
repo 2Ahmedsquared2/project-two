@@ -1,0 +1,708 @@
+#!/usr/bin/env bash
+# Checks for host/session1.sh that need no host and no AWS: the dry run prints
+# all seven steps with budgets, exits 0 and creates no file; a run without the
+# explicit flag is refused; the two flags together are refused.
+# Usage: bash host/session1_test.sh        (exit 0 = all pass)
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+script="$here/session1.sh"
+fail=0
+ok() { printf 'ok   %s\n' "$1"; }
+bad() { printf 'FAIL %s\n' "$1"; fail=1; }
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/s1test.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/home"
+
+# Dry run: exit 0, every step, a budget on each, no file created anywhere we
+# point it (HOME and the session directory), and the tree stays unchanged.
+before="$(cd "$work/home" && find . | sort)"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run 2>"$work/err")"
+rc=$?
+after="$(cd "$work/home" && find . | sort)"
+[ "$rc" = 0 ] && ok "dry run exits 0" || bad "dry run exits 0 (got $rc)"
+for n in 1 2 3 4 5 6 7; do
+  if grep -Eq "^=== STEP $n: .*\[budget [0-9]+ min\]" <<<"$out"; then ok "step $n printed with budget"; else bad "step $n printed with budget"; fi
+done
+grep -q 'total budget' <<<"$out" && ok "total budget printed" || bad "total budget printed"
+grep -q 'MANUAL (aws agent)' <<<"$out" && ok "manual aws steps printed" || bad "manual aws steps printed"
+[ "$before" = "$after" ] && ok "dry run created no file" || bad "dry run created no file"
+[ -e "$work/home/session1" ] && bad "session dir not created" || ok "session dir not created"
+
+# No explicit flag: refused, nothing started.
+HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" >"$work/o2" 2>"$work/e2"
+rc=$?
+[ "$rc" = 2 ] && ok "no flag refused with exit 2" || bad "no flag refused with exit 2 (got $rc)"
+[ -e "$work/home/session1" ] && bad "refused run created nothing" || ok "refused run created nothing"
+
+# Dry run and real flag together: refused.
+HOME="$work/home" bash "$script" --dry-run --i-have-ahmeds-yes >/dev/null 2>&1
+rc=$?
+[ "$rc" = 2 ] && ok "both flags refused with exit 2" || bad "both flags refused (got $rc)"
+
+# Unknown argument: refused.
+HOME="$work/home" bash "$script" --nonsense >/dev/null 2>&1
+rc=$?
+[ "$rc" = 2 ] && ok "unknown argument refused" || bad "unknown argument refused (got $rc)"
+
+# A real run off Linux (this Mac) is refused even with the flag.
+if [ "$(uname -s)" != Linux ]; then
+  HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --i-have-ahmeds-yes >/dev/null 2>&1
+  rc=$?
+  [ "$rc" = 2 ] && [ ! -e "$work/home/session1" ] && ok "real run off Linux refused, nothing created" || bad "real run off Linux refused (got $rc)"
+fi
+
+# ---- single functions: the script is sourced (it must not run anything then),
+# programs of the host are stubs on PATH, GNU-only helpers are replaced ----
+stubs="$work/stubs"
+mkdir "$stubs"
+stub() { printf '#!/bin/sh\n%s\n' "$2" > "$stubs/$1"; chmod +x "$stubs/$1"; }
+stub sudo '[ "$1" = -n ] && shift; exec "$@"'
+stub timeout 'shift; exec "$@"'
+stub cargo 'exit 0'
+stub timedatectl '[ "$1" = show ] && echo "${T_SYNCED:-yes}"; exit 0'
+stub chronyc 'echo "System time     : ${T_OFFSET:-0.000012} seconds slow of NTP time"'
+stub uname 'if [ -n "$T_LINUX" ]; then echo Linux; else exec /usr/bin/uname "$@"; fi'
+stub pgrep 'exit 1'
+stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ ! -e "$HOME/unit-broken" ]'
+stub systemctl 'echo "systemctl $*" >> "$HOME/calls"'
+stub nice 'echo "nice $*" >> "$HOME/calls"; shift 2; exec "$@"'
+for n in free nproc pkill; do stub "$n" 'exit 0'; done
+
+replaced='
+source "$S1"
+BIN="$HOME/bin"
+free_gb() { echo "${T_FREE:-300}"; }
+other_homes() { echo "$T_OTHER"; }
+newest_files() {
+  local l
+  l="$(find "$1" -type f 2> /dev/null)"
+  if [ -n "$l" ]; then ls -t $l | head -n "$2"; fi
+}
+SCHED_FILE="$HOME/scheduled"
+uptime_s() { cat "$HOME/up"; }                          # the test moves this clock
+now_ms() { echo $(((1800000000 + $(uptime_s)) * 1000)); } # booted at 1800000000
+avail_mb() { echo 9000; }
+at_min() { echo $(($1 * 60)) > "$HOME/up"; }
+utc_at() { date -u -r "$1" +%FT%TZ 2> /dev/null || date -u -d "@$1" +%FT%TZ; }
+left_min() { echo $((($(sed -n "s/USEC=//p" "$SCHED_FILE") / 1000000 - 1800000000) / 60)); } # minutes after boot
+sched() { printf "USEC=%s\nWARN_WALL=1\nMODE=%s\n" "$(((1800000000 + $1 * 60) * 1000000))" "${2:-poweroff}" > "$SCHED_FILE"; }
+'
+# The shutdown stub keeps its schedule where the replaced SCHED_FILE reads it.
+stub shutdown 'echo "shutdown $*" >> "$HOME/calls"
+[ -e "$HOME/timer-broken" ] && exit 1
+[ -e "$HOME/timer-silent" ] && exit 0
+m="${2#+}"
+printf "USEC=%s\nMODE=poweroff\n" "$(((1800000000 + $(cat "$HOME/up") + m * 60) * 1000000))" > "$HOME/scheduled"'
+fn() { # fn HOME CODE : run CODE in a fresh bash that has sourced the script
+  HOME="$1" SESSION1_DIR="$1/session1" S1="$script" PATH="$stubs:$PATH" "$BASH" -c "$replaced$2" 2>&1
+}
+node_home() { # node_home NAME : a home with the files a machine that ran native before has
+  local h="$work/$1" d
+  mkdir -p "$h/bin" "$h/hl/data/node_fast_block_times/hourly/20261201" "$h/hl/data/periodic_abci_states/20261201"
+  for d in hl-visor visor.json override_gossip_config.json; do echo x > "$h/$d"; done
+  echo "--write-order-statuses --write-raw-book-diffs --write-fills --write-misc-events --batch-by-block --replica-cmds-style <S> --serve-info --disable-output-file-buffering" > "$h/help.txt"
+  cat > "$h/hl-node" <<'EOF'
+#!/bin/sh
+case "$*" in
+  --version) if [ -e "$HOME/no-version" ]; then exit 1; fi; echo "hl-node test build" ;;
+  *--help) cat "$HOME/help.txt" ;;
+  *compute-l4-snapshots*) grep -q good "$4" && echo '[1,[]]' > "$5" ;;
+  *) exit 9 ;;
+esac
+EOF
+  cat > "$h/bin/p2-node" <<'EOF'
+#!/bin/sh
+[ "$1" = native-times ] && grep -q apply_duration "$2"
+EOF
+  chmod +x "$h/hl-node" "$h/bin/p2-node"
+  echo '{"height":7,"block_time":"2026-12-01T00:00:00.5","begin_block_wall_time":"2026-12-01T00:00:00.6","apply_duration":0.01}' > "$h/hl/data/node_fast_block_times/hourly/20261201/5"
+  echo good > "$h/hl/data/periodic_abci_states/20261201/10000.rmp"
+}
+expect() { # expect NAME WANTED_RC RC WANTED_TEXT OUTPUT
+  if [ "$2" = "$3" ] && grep -q -- "$4" <<<"$5"; then ok "$1"; else bad "$1 (exit $3, wanted $2 and: $4)"; printf '%s\n' "$5" | tail -n 5 | sed 's/^/       | /'; fi
+}
+refute() { if grep -q -- "$2" <<<"$3"; then bad "$1"; else ok "$1"; fi; }
+
+# ---- item 1: preflight ----
+node_home pf
+out="$(fn "$work/pf" 'echo sourced')"; rc=$?
+[ "$out" = sourced ] && ok "sourcing runs nothing" || bad "sourcing runs nothing (exit $rc)"
+before="$(cd "$work/pf" && find . | sort)"
+out="$(fn "$work/pf" preflight)"; rc=$?
+expect "preflight passes on a good machine" 0 "$rc" "PREFLIGHT PASSED" "$out"
+refute "preflight on a good machine leaves nothing out" "not checked" "$out"
+[ "$before" = "$(cd "$work/pf" && find . | sort)" ] && ok "preflight writes nothing" || bad "preflight writes nothing"
+pf_refuses() { # pf_refuses NAME TEXT OUTPUT RC
+  expect "preflight refuses: $1" 2 "$4" "FAIL.*$2" "$3"
+  refute "preflight does not halt or pack: $1" "STEP 7\|STOP CONDITION" "$3"
+}
+out="$(T_FREE=249 fn "$work/pf" preflight)"; pf_refuses "249 GB free" "249 GB" "$out" $?
+out="$(T_FREE=250 fn "$work/pf" preflight)"; expect "preflight: 250 GB free is enough" 0 $? PASSED "$out"
+out="$(T_FREE=none fn "$work/pf" preflight)"; pf_refuses "free disk unreadable" "disk" "$out" $?
+out="$(T_SYNCED=no fn "$work/pf" preflight)"; pf_refuses "clock not synced" "clock" "$out" $?
+out="$(T_OFFSET=0.6 fn "$work/pf" preflight)"; pf_refuses "clock 0.6 s off" "0.6 s" "$out" $?
+out="$(T_OFFSET=0.5 fn "$work/pf" preflight)"; expect "preflight: 0.5 s off is accepted" 0 $? PASSED "$out"
+out="$(T_OFFSET=unknown fn "$work/pf" preflight)"; pf_refuses "clock offset unreadable" "clock" "$out" $?
+out="$(fn "$work/pf" 'have_cargo() { false; }; preflight')"; pf_refuses "no cargo" "cargo" "$out" $?
+stub python3 'if [ -z "$T_PY" ]; then exit 127; fi; echo "$T_PY"'
+out="$(fn "$work/pf" preflight)"; pf_refuses "no python3" "python3" "$out" $?
+for v in 2.7 3.8 garbage; do out="$(T_PY=$v fn "$work/pf" preflight)"; pf_refuses "python3 is $v" "python3.*3.9" "$out" $?; done
+for v in 3.9 3.10 4.0; do out="$(T_PY=$v fn "$work/pf" preflight)"; expect "preflight: python3 $v is enough" 0 $? "ok: python3 $v" "$out"; done
+rm "$stubs/python3"
+node_home pf2
+rm "$work/pf2/visor.json"
+out="$(T_FREE=10 fn "$work/pf2" preflight)"; rc=$?
+pf_refuses "visor.json missing" "visor.json" "$out" $rc
+expect "preflight reports every failure, not only the first" 2 "$rc" "FAIL.*10 GB" "$out"
+mkdir "$work/ssm"
+out="$(T_OTHER="$work/pf" fn "$work/ssm" preflight)"; pf_refuses "node files in another home" "hl-visor" "$out" $?
+expect "preflight names the home that has the node" 0 0 "node files are in $work/pf" "$out"
+node_home pf3
+echo "--write-fills --serve-info" > "$work/pf3/help.txt"
+out="$(fn "$work/pf3" preflight)"; pf_refuses "a flag of set A is not in --help" "--batch-by-block" "$out" $?
+echo "usage" > "$work/pf3/help.txt"
+out="$(fn "$work/pf3" preflight)"; expect "preflight: a help text with no flag at all is not a check" 0 $? "not checked.*step 2" "$out"
+: > "$work/pf3/no-version"
+out="$(fn "$work/pf3" preflight)"; pf_refuses "--version fails" "--version" "$out" $?
+node_home pf4
+echo garbage > "$work/pf4/hl/data/node_fast_block_times/hourly/20261201/5"
+echo broken > "$work/pf4/hl/data/periodic_abci_states/20261201/10000.rmp"
+out="$(fn "$work/pf4" preflight)"; rc=$?
+pf_refuses "an old timing line is not read" "native-times" "$out" $rc
+pf_refuses "an old state is not read" "compute-l4-snapshots" "$out" $rc
+echo good > "$work/pf4/hl/data/periodic_abci_states/20261201/9000.rmp"
+touch -t 202611300000 "$work/pf4/hl/data/periodic_abci_states/20261201/9000.rmp"
+out="$(fn "$work/pf4" preflight)"
+expect "preflight: the state before a cut-off newest one counts" 0 0 "ok: compute-l4-snapshots" "$out"
+node_home pf5
+rm -r "$work/pf5/hl/data" "$work/pf5/bin/p2-node" "$work/pf5/hl-node"
+out="$(fn "$work/pf5" preflight)"; rc=$?
+expect "preflight with no old file passes" 0 "$rc" "not checked: native-times.*step 3" "$out"
+expect "preflight names the later check of the state file" 0 "$rc" "not checked: compute-l4-snapshots.*step 6" "$out"
+expect "preflight names the later check of the binary" 0 "$rc" "not checked: hl-node.*step 2" "$out"
+rm "$work/pf/bin/p2-node"
+out="$(fn "$work/pf" preflight)"; expect "preflight: tool not built yet, checked after the build" 0 $? "not checked: native-times.*after the build" "$out"
+out="$(T_LINUX=1 fn "$work/pf" 'set_timer() { echo TIMER; }; step1() { echo STEP1; }; main --preflight')"
+expect "--preflight alone passes" 0 $? "PREFLIGHT PASSED" "$out"
+refute "--preflight alone starts no step and sets no timer" "STEP\|TIMER" "$out"
+[ -e "$work/pf/session1" ] && bad "--preflight creates no session directory" || ok "--preflight creates no session directory"
+HOME="$work/home" bash "$script" --preflight --dry-run >/dev/null 2>&1; rc=$?
+[ "$rc" = 2 ] && ok "--preflight with --dry-run refused" || bad "--preflight with --dry-run refused (got $rc)"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+grep -A3 '^=== STEP 1' <<<"$out" | grep -q 'CHECK: preflight' && ok "preflight comes first in step 1" || bad "preflight comes first in step 1"
+
+# ---- item 2: the auto-stop timer, and the session limit counted from boot ----
+t="$work/tm"
+node_home tm
+real='step1() { echo STEP1; }; step2() { :; }; step3() { :; }; step4() { :; }; step5() { :; }; step6() { :; }; step7() { echo STEP7; }; '
+run_main() { T_LINUX=1 fn "$t" "$real$1"; }
+out="$(run_main 'at_min 7; sched 240; main --i-have-ahmeds-yes; echo "stops at $(left_min)"')"; rc=$?
+expect "a real run sets the timer to 400 min after boot" 0 "$rc" "stops at 400" "$out"
+[ "$(cat "$t/calls")" = "shutdown -h +393" ] && ok "one shutdown call, the old timer never cancelled first" || bad "one shutdown call: $(cat "$t/calls")"
+expect "the timer is read back and logged" 0 0 "timer.*400 min after boot" "$(cat "$t/session1/steps.log" 2>/dev/null)"
+out="$(run_main 'set_timer() { echo TIMER; }; step1() { echo STEP1; exit 0; }; main --i-have-ahmeds-yes')"
+[ "$(grep -n TIMER <<<"$out" | cut -d: -f1)" = 1 ] && ok "the timer is the first action" || bad "the timer is the first action: $out"
+out="$(run_main 'echo 421 > "$HOME/up"; main --i-have-ahmeds-yes; left_min')"
+expect "a part of a minute is never rounded past 400" 0 $? "^399$" "$out"
+for how in broken silent; do
+  rm -rf "$t/session1" "$t/scheduled"; : > "$t/timer-$how"
+  out="$(run_main 'at_min 7; main --i-have-ahmeds-yes')"; rc=$?
+  expect "a timer that is $how refuses the session" 2 "$rc" "timer" "$out"
+  refute "no step runs without a timer ($how)" STEP "$out"
+  rm "$t/timer-$how"
+done
+out="$(run_main 'at_min 7; sched 240 reboot; : > "$HOME/timer-silent"; main --i-have-ahmeds-yes')"
+expect "a scheduled reboot is not a power-off timer" 2 $? "timer" "$out"
+mkdir -p "$t/session1"; echo 1 > "$t/session1/start_epoch"
+out="$(run_main 'at_min 7; main --i-have-ahmeds-yes --only 7')"
+expect "--only 7 still packs when the timer cannot be set" 0 $? "STEP7" "$out"
+rm -rf "$t/session1" "$t/timer-silent"
+out="$(T_LINUX=1 T_FREE=10 fn "$t" 'at_min 7; main --i-have-ahmeds-yes')"; rc=$?
+expect "a refused preflight exits 2 in a real run" 2 "$rc" "PREFLIGHT FAILED" "$out"
+expect "a refused session gets the short timer back" 0 0 "^240$" "$(fn "$t" left_min)"
+echo x > "$t/session1/flags-A.txt"
+out="$(T_LINUX=1 T_FREE=10 fn "$t" 'at_min 7; main --i-have-ahmeds-yes --only 1')"
+expect "the timer is not shortened once native has run" 0 0 "^400$" "$(fn "$t" left_min)"
+
+stops='step7() { echo STEP7; }; '
+out="$(fn "$t" "$stops"'at_min 100; sched 400; rm -f "$HOME/calls"; check_stops; [ ! -e "$HOME/calls" ] && echo untouched')"
+expect "a good timer is left alone" 0 $? untouched "$out"
+out="$(fn "$t" "$stops"'at_min 100; rm "$SCHED_FILE"; check_stops; left_min')"
+expect "a missing timer is set again" 0 $? "^400$" "$out"
+out="$(fn "$t" "$stops"'at_min 211; sched 240; check_stops; left_min')"
+expect "a timer with 29 min left is moved" 0 $? "^400$" "$out"
+out="$(fn "$t" "$stops"'at_min 210; sched 240; check_stops; left_min')"
+expect "a timer with 30 min left is left alone" 0 $? "^240$" "$out"
+out="$(fn "$t" "$stops"'at_min 100; sched 500; check_stops; left_min')"
+expect "a timer past boot + 400 is brought back" 0 $? "^400$" "$out"
+out="$(fn "$t" "$stops"'at_min 360; sched 380; check_stops; left_min')"
+expect "never past boot + 400" 0 $? "^400$" "$out"
+out="$(fn "$t" "$stops"': > "$HOME/timer-broken"; at_min 100; rm "$SCHED_FILE"; check_stops; check_stops; check_stops; check_stops; echo FOUR; check_stops')"; rc=$?
+expect "four failed re-sets warn" 3 "$rc" FOUR "$out"
+expect "the fifth stops the session: no timer is an unbounded bill" 3 "$rc" "STOP CONDITION.*timer" "$out"
+rm "$t/timer-broken"
+out="$(fn "$t" "$stops"'sched 400; echo 1 > "$SESSION_DIR/start_epoch"; at_min 360; check_stops; echo PAST; at_min 361; check_stops')"; rc=$?
+expect "360 min after boot is still inside the limit" 3 "$rc" PAST "$out"
+expect "361 min after boot is over, whatever start_epoch says" 3 "$rc" "STOP CONDITION: total time 361" "$out"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+expect "the dry run shows the timer command" 0 $? "shutdown -h +" "$out"
+
+# ---- item 3: the tip is wall clock now minus the L1 time of the local node ----
+# curl answers as exchangeStatus does: $HOME/lag = seconds behind the clock,
+# $HOME/l1 = a fixed L1 time (seconds after boot), $HOME/answer = these bytes.
+stub curl 'u="$(cat "$HOME/up")"
+if [ -e "$HOME/answer" ]; then cat "$HOME/answer"; exit 0; fi
+if [ -e "$HOME/l1" ]; then s="$(cat "$HOME/l1")"; elif [ -e "$HOME/lag" ]; then s=$((u - $(cat "$HOME/lag"))); else exit 7; fi
+echo "{\"specialStatuses\":null,\"time\":$(((1800000000 + s) * 1000))}"'
+p="$work/tip"
+node_home tip
+mkdir "$p/session1"
+# From here a sleep moves the test clock; on_sleep lets a test change the world.
+clock='on_sleep() { :; }; sleep() { echo $(($(uptime_s) + $1)) > "$HOME/up"; on_sleep; }; at_min 10; sched 400; '
+polls="$clock"'step7() { echo STEP7; }; '
+tip() { # tip LAG|none : wait 5 min for the tip at this constant lag
+  rm -f "$p/lag" "$p/l1" "$p/answer"
+  [ "$1" = none ] || echo "$1" > "$p/lag"
+  fn "$p" "$polls"'if wait_for_tip 5 test; then echo AT-TIP; else echo NOT-AT-TIP; fi'
+}
+for lag in 1 0 9 -1 -2; do out="$(tip "$lag")"; expect "lag $lag s is at the tip" 0 $? "^AT-TIP" "$out"; done
+for lag in 10 -3 -10; do out="$(tip "$lag")"; expect "lag $lag s is not" 0 $? "^NOT-AT-TIP" "$out"; done
+[ "$(grep -c 'lag -10 s' <<<"$out")" = 10 ] && ok "the lag is printed on each poll" || bad "the lag is printed on each poll"
+[ "$(grep -c 'WARNING.*clock' <<<"$out")" = 10 ] && ok "a large negative lag warns on each poll" || bad "a large negative lag warns on each poll"
+rm -f "$p/lag"; echo 590 > "$p/l1"
+out="$(fn "$p" "$polls"'if wait_for_tip 5 test; then echo AT-TIP; else echo NOT-AT-TIP; fi')"
+expect "a stalled node is not at the tip, though its last line looks fresh" 0 $? "^NOT-AT-TIP" "$out"
+rm "$p/l1"
+for a in '' '<html>busy</html>' '{"specialStatuses":null,"time":"soon"}' '{"time":12}' '{"specialStatuses":null}'; do
+  printf '%s' "$a" > "$p/answer"
+  out="$(fn "$p" "$polls"'tip_lag_s; wait_for_tip 1 test || echo SURVIVED')"
+  expect "survived, no lag read: '$a'" 0 $? SURVIVED "$out"
+  [ "$(head -n1 <<<"$out")" = none ] && ok "lag is none: '$a'" || bad "lag is none: '$a'"
+done
+out="$(tip none)"; expect "no info server: survived" 0 $? "^NOT-AT-TIP" "$out"
+
+faults() { # faults SECONDS RISE CHECKS : check_stops every SECONDS with RISE new major faults each time
+  fn "$p" "$polls"'echo 0 > "$HOME/mf"; native_majflt() { cat "$HOME/mf"; }
+    on_sleep() { echo $(($(cat "$HOME/mf") + '"$2"')) > "$HOME/mf"; }
+    check_stops; for ((i = 0; i < '"$3"'; i++)); do sleep '"$1"'; check_stops; done; echo CALM'
+}
+out="$(faults 30 600 6)"; expect "1200 faults per 60 s at 30 s polls stops" 3 $? "STOP CONDITION.*major faults" "$out"
+out="$(faults 30 600 5)"; expect "but not before three full minutes" 0 $? CALM "$out"
+out="$(faults 30 500 12)"; expect "1000 per 60 s does not" 0 $? CALM "$out"
+out="$(faults 60 1200 3)"; expect "1200 at 60 s polls stops too" 3 $? "STOP CONDITION.*major faults" "$out"
+out="$(faults 90 1400 6)"; expect "1400 in 90 s is 933 per 60 s: no stop" 0 $? CALM "$out"
+
+accept="$polls"'block_ms() { echo $(((1800000000 + $(cat "$HOME/block")) * 1000)); }; accept_height'
+echo 1 > "$p/lag"; echo 600 > "$p/block"
+out="$(fn "$p" "$accept")"; expect "acceptance: at the tip, fresh line" 0 $? "height 7" "$out"
+echo 400 > "$p/block"
+out="$(fn "$p" "$accept")"; expect "acceptance: the server says tip, the newest line is old" 3 $? "STOP CONDITION.*newest" "$out"
+echo 600 > "$p/block"; rm "$p/lag"; echo 500 > "$p/l1"
+out="$(fn "$p" "$accept")"; expect "acceptance: a node that stalled after the sync" 3 $? "STOP CONDITION.*tip" "$out"
+rm "$p/l1"
+
+# ---- item 4: the early sync stop. The speed comes from the block time of blocks
+# applied since native started, never from exchangeStatus (it may be server time). ----
+verdict() { fn "$p" "if sync_verdict $1; then echo GO-ON; else echo STOP; fi"; } # GAINED_S WALL_S LAG_S ELAPSED_S
+out="$(verdict "600 600 100 900")"; expect "speed exactly 1 stops" 0 $? "^STOP" "$out"
+expect "the speed is printed" 0 0 "speed 1.00" "$out"
+out="$(verdict "0 600 100 900")"; expect "speed 0 stops" 0 $? "^STOP" "$out"
+out="$(verdict "-900 600 100 900")"; expect "block time going back stops" 0 $? "^STOP" "$out"
+out="$(verdict "606 600 60 900")"; expect "just over 1 goes on when the lag is small" 0 $? "^GO-ON" "$out"
+out="$(verdict "606 600 100 900")"; expect "just over 1 stops when the lag is not" 0 $? "^STOP" "$out"
+out="$(verdict "1200 600 6600 600")"; expect "a projection of exactly 120 min goes on" 0 $? "^GO-ON" "$out"
+expect "the minutes left are printed" 0 0 "110 min left" "$out"
+out="$(verdict "1200 600 6601 600")"; expect "one second over 120 min stops" 0 $? "^STOP" "$out"
+out="$(verdict "1200 600 6660 600")"; expect "121 min stops" 0 $? "^STOP" "$out"
+
+q="$work/sync"
+node_home sync
+blocks="$q/hl/data/node_fast_block_times/hourly/20261201"
+touch -t 202611300000 "$blocks/5" "$q/hl/data/periodic_abci_states/20261201/10000.rmp"
+sim='utc_to_ms() { echo $(((1800000000 + $1) * 1000)); }
+on_sleep() { # from FIRST s after the start: blocks at SPEED hundredths, LAG s behind at first; from SLOW_AT s on at SPEED2
+  local k=$(($(uptime_s) - 600 - FIRST)) k2=0 l
+  if ((k < 0)); then return 0; fi
+  if ((SLOW_AT > 0 && k > SLOW_AT)); then k2=$((k - SLOW_AT)); k=$SLOW_AT; fi
+  l=$((LAG - (SPEED - 100) * k / 100 - (SPEED2 - 100) * k2 / 100))
+  if ((l < 1)); then l=1; fi
+  echo "{\"height\":$(uptime_s),\"block_time\":\"$(($(uptime_s) - l))\",\"apply_duration\":0.01}" > "$HOME/hl/data/node_fast_block_times/hourly/20261201/6"
+}
+FIRST=60 LAG=3000 SPEED=200 SLOW_AT=0 SPEED2=100; '
+sync() { # sync SETTINGS : one wait for the tip; $q/lag stays what the local server says
+  rm -rf "$q/session1"; rm -f "$blocks/6"; mkdir "$q/session1"
+  touch -t 202612010000 "$q/session1/sync.marker"
+  fn "$q" "$polls$sim$1"' wait_sync; echo "SYNCED at $(($(uptime_s) / 60 - 10)) min"'
+}
+echo 0 > "$q/lag" # the server says 0 s behind all the time: its own clock
+out="$(sync "")"; rc=$?
+expect "a sync at speed 2 reaches the tip" 0 "$rc" "SYNCED at 5[0-3]" "$out"
+expect "speed and projection are in the records" 0 0 "speed 2.00" "$(cat "$q/session1/sync-time.txt")"
+[ "$(grep -c 'speed 2.00' <<<"$out")" -ge 4 ] && ok "it is measured again every 10 min" || bad "it is measured again every 10 min"
+[ -e "$q/session1/synced.marker" ] && ok "reaching the tip leaves synced.marker" || bad "reaching the tip leaves synced.marker"
+out="$(sync "SPEED=100;")"; rc=$?
+expect "a node that keeps its distance is stopped" 3 "$rc" "STOP CONDITION.*speed 1.00" "$out"
+expect "10 min after the first block, not at 120 min" 3 "$rc" "sync, 1[01] min" "$out"
+refute "and not later" "sync, 1[2-9] min" "$out"
+[ -e "$q/session1/synced.marker" ] && bad "no synced.marker before the tip" || ok "no synced.marker before the tip"
+out="$(sync "LAG=90000;")"; expect "a projection over 120 min is stopped" 3 $? "STOP CONDITION.*min left" "$out"
+out="$(sync "SLOW_AT=1200;")"; rc=$?
+expect "a node that slows down later is stopped at a recheck" 3 "$rc" "STOP CONDITION.*speed 1.00" "$out"
+refute "within one more window" "sync, [4-9][0-9] min" "$out"
+out="$(sync "FIRST=99999;")"; rc=$?
+expect "no applied block in 15 min stops; the old file does not count" 3 "$rc" "STOP CONDITION.*no block.*15 min" "$out"
+expect "at 14:30 it still goes on" 3 "$rc" "sync, 14 min" "$out"
+refute "at 15:00 it does not" "sync, 16 min" "$out"
+out="$(sync "FIRST=870; LAG=600;")"; expect "a first block at 14:30 is in time" 0 $? SYNCED "$out"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+[ "$(grep -n 'sync.marker' <<<"$out" | head -n1 | cut -d: -f1)" -lt "$(grep -n 'run-non-validator' <<<"$out" | head -n1 | cut -d: -f1)" ] 2> /dev/null &&
+  ok "sync.marker is set before native starts" || bad "sync.marker is set before native starts"
+
+# ---- item 5: capture A notices a stall, and a second run of step 4 continues ----
+c="$q/session1"
+cap() { # cap STALL_FROM STALL_TO CODE : blocks 1 s behind, none written from STALL_FROM to STALL_TO min after the start
+  rm -f "$blocks/6"
+  fn "$q" "$polls"'utc_to_ms() { echo $(((1800000000 + $1) * 1000)); }
+    list_expected() { :; }; hash_unchanged() { :; }; link_new_states() { echo LINKED; }; snapshot_pair() { :; }; snapshot_due() { :; }
+    on_sleep() {
+      local m=$((($(uptime_s) - 600) / 60))
+      if ((m >= '"$1"' && m < '"$2"')); then return 0; fi
+      echo "{\"height\":$(uptime_s),\"block_time\":\"$(($(uptime_s) - 1))\"}" > "$HOME/hl/data/node_fast_block_times/hourly/20261201/6"
+    }
+    on_sleep; '"$3"
+}
+fresh() { rm -rf "$c"; mkdir "$c"; touch -t 202612010000 "$c/sync.marker" "$c/synced.marker"; }
+fresh
+out="$(cap 999 999 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"')"
+expect "a capture without a stall runs its 120 min" 0 $? "DONE at 120 min" "$out"
+fresh
+out="$(cap 20 999 step4)"; rc=$?
+expect "a stall of 5 min stops the capture and packs" 3 "$rc" STEP7 "$out"
+expect "the stop names the stall" 3 "$rc" "STOP CONDITION.*no new block for 5 min" "$out"
+grep -q "stall.*since 2027-01-15T08:2[89]" "$c/capture-A.txt" && ok "the time of the stall is recorded" || bad "the time of the stall is recorded: $(cat "$c/capture-A.txt")"
+[ -e "$c/capture-A.end" ] && ok "a stopped capture has an end marker" || bad "a stopped capture has an end marker"
+expect "the last states are linked before the pack" 0 0 "LINKED" "$(grep -B9 STEP7 <<<"$out")"
+fresh
+out="$(cap 20 24 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"')"
+expect "a stall under 5 min does not stop it" 0 $? "DONE at 120 min" "$out"
+grep -q "stall.*over" "$c/capture-A.txt" && ok "but it is recorded" || bad "but it is recorded"
+fresh
+echo 1800000600 > "$c/capture-A.start"; touch -t 202612010100 "$c/capture-A.start"
+ls -l "$c/capture-A.start" > "$work/start-before"
+out="$(cap 999 999 'at_min 80; on_sleep; step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"')"; rc=$?
+expect "a second step 4 captures only the rest of the 120 min" 0 "$rc" "DONE at 120 min" "$out"
+[ "$(ls -l "$c/capture-A.start")" = "$(cat "$work/start-before")" ] && ok "the start marker is not touched again" || bad "the start marker is not touched again"
+grep -q "gap may exist" "$c/capture-A.txt" && ok "the record says that a gap may exist" || bad "the record says that a gap may exist"
+out="$(cap 70 999 'at_min 180; step4')"
+expect "a second step 4 after the 120 min still sees a dead node" 3 $? "STOP CONDITION.*no new block" "$out"
+
+# ---- item 6: the pack. Only data since the tip, read back, and no error hidden. ----
+stub zstd 'for a; do l="$a"; done
+[ "$T_ZSTD" = fail ] && { cat > /dev/null; exit 1; }
+case " $* " in *" -t "*) [ "$T_ZSTD" = corrupt ] && exit 1; exec gzip -t < "$l" ;; *" -dc "*) exec gzip -dc < "$l" ;; *) exec gzip -1 -c ;; esac'
+stub sha256sum 'exec shasum -a 256 "$@"'
+# tar as the script calls it to write: -C BASE -cf - -T LIST
+stub tar 'case "$T_TAR:$*" in
+  fail:*-cf*) echo "tar: read error" >&2; exit 2 ;;
+  short:*-cf*) sed "\$d" "$6" > "$HOME/short"; exec /usr/bin/tar -C "$2" -cf - -T "$HOME/short" ;;
+esac
+exec /usr/bin/tar "$@"'
+export COPYFILE_DISABLE=1
+k="$work/pack"; c="$k/session1"
+packed() { # a finished session: one raw file from the catch-up, two from after the tip
+  rm -rf "$k"; node_home pack
+  mkdir -p "$c/abci" "$c/l4" "$c/input" "$c/replay-out" "$c/host-before" "$k/hl/data/replica_cmds/s/d" "$k/hl/data/node_fills/hourly/d"
+  echo old > "$k/hl/data/replica_cmds/s/d/100"; echo new > "$k/hl/data/replica_cmds/s/d/200"; echo fill > "$k/hl/data/node_fills/hourly/d/3"
+  touch -t 202612010000 "$c/start_marker"
+  touch -t 202612010100 "$k/hl/data/replica_cmds/s/d/100" "$k/hl/data/node_fast_block_times/hourly/20261201/5"
+  touch -t 202612010200 "$c/synced.marker" "$c/capture-A.start"
+  echo s > "$c/abci/10000.rmp"; echo l > "$c/l4/seed-H0.json"; echo i > "$c/input/blocks.jsonl"; echo r > "$c/replay-out/x"
+  echo n > "$c/node.jsonl"; echo log > "$c/steps.log"; echo cpu > "$c/host-before/cpu.txt"
+}
+wrap='cmd_soft() { :; }; final_hash() { :; }; kill() { :; }; native_pid() { :; }; '
+names() { /usr/bin/tar -tzf "$1" 2>&1; } # the zstd stub writes gzip
+packed
+out="$(fn "$k" "$wrap$clock step7")"; rc=$?
+expect "step 7 packs and ends well" 0 "$rc" "SESSION OVER" "$out"
+raw="$(names "$c"/out/session1-*.tar.zst)"
+expect "the raw archive has the data since the tip" 0 0 "replica_cmds/s/d/200" "$raw"
+expect "and the linked states" 0 0 "abci/10000.rmp" "$raw"
+expect "and the snapshots" 0 0 "l4/seed-H0.json" "$raw"
+refute "no catch-up output" "replica_cmds/s/d/100\|20261201/5" "$raw"
+refute "nothing that can be rebuilt" "session1/input\|replay-out\|node.jsonl" "$raw"
+rec="$(names "$c/out/records.tgz")"
+expect "records.tgz has the log" 0 0 "steps.log" "$rec"
+expect "and the host record" 0 0 "host-before/cpu.txt" "$rec"
+refute "and no raw data" "replica_cmds\|\.rmp\|node.jsonl" "$rec"
+expect "its size is printed" 0 0 "records.tgz.*[0-9] bytes" "$out"
+(cd "$c/out" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1) && [ "$(wc -l < "$c/out/SHA256SUMS")" -eq 2 ] && ok "SHA256SUMS holds for both archives" || bad "SHA256SUMS holds for both archives"
+pack_fails() { # pack_fails NAME TEXT RC OUTPUT
+  expect "$1 makes the exit non-zero" 4 "$3" "PACK FAILED" "$4"
+  expect "$1 is named" 4 "$3" "$2" "$4"
+  refute "$1 is not reported as a good end" "SESSION OVER\. " "$4"
+  [ -z "$(ls "$c"/out/session1-* 2> /dev/null)" ] && ok "$1: no bad archive is left to copy" || bad "$1: no bad archive is left to copy"
+  [ -s "$k/hl/data/replica_cmds/s/d/200" ] && [ -s "$c/abci/10000.rmp" ] && ok "$1: the raw files stay" || bad "$1: the raw files stay"
+}
+seven="$wrap$clock"
+packed; out="$(T_TAR=short fn "$k" "$seven step7")"; pack_fails "a short archive" "3 files of 4" $? "$out"
+packed; out="$(T_TAR=fail fn "$k" "$seven step7")"; pack_fails "a failing tar" "tar or zstd failed" $? "$out"
+packed; out="$(T_ZSTD=fail fn "$k" "$seven step7")"; pack_fails "a failing zstd" "tar or zstd failed" $? "$out"
+packed; out="$(T_ZSTD=corrupt fn "$k" "$seven step7")"; pack_fails "an archive that does not read back" "does not read back" $? "$out"
+packed; out="$(T_TAR=fail fn "$k" "$seven halt test")"; expect "a stop with a failed pack says so too" 4 $? "PACK FAILED" "$out"
+packed; out="$(fn "$k" "$seven step7")"
+expect "records.tgz is named for the Mac, with its size" 0 0 "MANUAL.*copy records.tgz ([0-9]* bytes), and nothing else.*to the Mac" "$out"
+expect "SHA256SUMS is read back against the local file" 0 0 "session1-.*/SHA256SUMS - .*| sha256sum .*sha256sum .*/out/SHA256SUMS" "$out"
+refute "and not against a line it does not have" "line for SHA256SUMS" "$out"
+expect "an archive is read back against its line" 0 0 "line for records.tgz in SHA256SUMS" "$out"
+packed; out="$(fn "$k" "$seven MAX_TGZ_BYTES=10; step7")"; rc=$?
+expect "a records.tgz over the limit is refused for the Mac, with its size" 0 "$rc" "MANUAL.*do NOT copy records.tgz to the Mac: [0-9]* bytes" "$out"
+refute "and is not called ready for it" "copy records.tgz (" "$out"
+[ -s "$c/out/records.tgz" ] && ok "it stays on the disk" || bad "it stays on the disk"
+expect "the size is in pack.txt too" 0 0 "over the limit for the Mac" "$(cat "$c/pack.txt")"
+packed; out="$(T_TAR=fail fn "$k" "$seven step7")"; expect "without a records.tgz nothing goes to the Mac" 4 $? "MANUAL.*no records.tgz.*copy nothing to the Mac" "$out"
+expect "the limit is 500 MB" 0 0 "^500000000$" "$(fn "$k" 'echo "$MAX_TGZ_BYTES"')"
+packed; dd if=/dev/zero of="$c/visor-A.log" bs=1 seek=50000000 count=1 2> /dev/null
+out="$(fn "$k" "$seven step7")"; rc=$?
+expect "a record over 50 MB is refused and named" 0 "$rc" "visor-A.log.*not in records.tgz" "$out"
+refute "it is not in records.tgz" visor-A.log "$(names "$c/out/records.tgz")"
+expect "it is in the raw archive" 0 0 visor-A.log "$(names "$c"/out/session1-*.tar.zst)"
+packed; dd if=/dev/zero of="$c/visor-A.log" bs=1 seek=49999999 count=1 2> /dev/null
+fn "$k" "$seven step7" > /dev/null; expect "a record of 50 MB exactly is taken" 0 0 visor-A.log "$(names "$c/out/records.tgz")"
+packed; mkdir "$c/out"; echo half > "$c/out/session1-x.tar.zst.part"
+fn "$k" "$seven step7" > /dev/null
+[ -z "$(ls "$c"/out/*.part 2> /dev/null)" ] && ! grep -q part "$c/out/SHA256SUMS" && ok "an archive cut off earlier is not kept as good" || bad "an archive cut off earlier is not kept as good"
+packed; rm "$c/synced.marker"
+out="$(fn "$k" "$seven halt early")"; rc=$?
+expect "a stop before the tip keeps the small records" 3 "$rc" "only the small records" "$out"
+[ "$(LC_ALL=C ls "$c/out")" = "$(printf 'SHA256SUMS\nrecords.tgz')" ] && ok "and nothing else" || bad "and nothing else: $(ls "$c/out")"
+packed; out="$(fn "$k" "$seven"'native_pid() { echo 123; }; step7')"; rc=$?
+expect "native that does not stop: packed all the same, and said" 0 "$rc" "still running after 300 s" "$out"
+expect "the records say it too" 0 0 "did not stop" "$(/usr/bin/tar -xzOf "$c/out/records.tgz" ./pack.txt 2>&1)"
+packed; out="$(fn "$k" "$seven"'native_pid() { if (($(uptime_s) < 890)); then echo 123; fi; }; step7')"
+refute "native that needs 290 s is waited for" "still running" "$out"
+packed; mkdir -p "$k/hl/data/periodic_abci_states/d"; echo a > "$k/hl/data/periodic_abci_states/d/1.rmp"; touch -t 202612010130 "$k/hl/data/periodic_abci_states/d/1.rmp"; echo b > "$k/hl/data/periodic_abci_states/d/2.rmp"
+fn "$k" link_new_states > /dev/null
+[ ! -e "$c/abci/1.rmp" ] && [ -e "$c/abci/2.rmp" ] && ok "states of the catch-up are not linked" || bad "states of the catch-up are not linked"
+
+# ---- item 7: detached, native in its own unit, the build next to the sync ----
+d="$work/det"
+node_home det
+for a in "--detach" "--detach --dry-run" "--detach --preflight"; do
+  out="$(T_LINUX=1 fn "$d" "main $a")"; rc=$?
+  expect "$a without the yes flag is refused" 2 "$rc" "refused" "$out"
+done
+[ ! -e "$d/calls" ] && [ ! -e "$d/session1" ] && ok "and nothing was started or created" || bad "and nothing was started or created"
+det() { T_LINUX=1 SESSION1_VISOR=/v fn "$d" "$real main --detach --i-have-ahmeds-yes $1"; }
+out="$(det "")"; rc=$?
+expect "--detach starts a unit and returns" 0 "$rc" "systemctl is-active session1" "$out"
+expect "it prints how to read the log" 0 "$rc" "tail -n 50 $d/session1/run.log" "$out"
+refute "it runs no step itself" "STEP" "$out"
+call="$(cat "$d/calls" 2> /dev/null)"
+[ "$(grep -c systemd-run <<<"$call")" = 1 ] && ok "one unit" || bad "one unit: $call"
+expect "the unit is session1" 0 0 "--unit=session1 " "$call"
+expect "it runs as this user" 0 0 "--uid=$(id -u) " "$call"
+expect "its log is in the session directory" 0 0 "StandardOutput=append:$d/session1/run.log" "$call"
+expect "it gets the session directory and the settings" 0 0 "SESSION1_DIR=$d/session1 .*SESSION1_VISOR=/v" "$call"
+expect "it runs this script with the yes flag" 0 0 "host/session1.sh --i-have-ahmeds-yes\$" "$call"
+rm "$d/calls"; det "--only 4" > /dev/null
+expect "--only is passed on" 0 0 "--i-have-ahmeds-yes --only 4\$" "$(cat "$d/calls" 2> /dev/null)"
+: > "$d/unit-broken"
+out="$(det "")"; expect "a unit that does not start is reported" 2 $? "NOT STARTED" "$out"
+out="$(fn "$d" "$polls"'cmd_bg visor-A "$VISOR" run-non-validator --x')"
+expect "native that does not start stops the session" 3 $? "STOP CONDITION.*visor-A" "$out"
+rm "$d/unit-broken" "$d/calls"
+
+two="$wrap$polls"'record_hash() { :; }; wait_sync() { echo WAITED; }; native_pid() { echo 1; }; step2; wait; build_state; '
+out="$(fn "$d" "$two")"; rc=$?
+expect "step 2 starts the build and waits for the tip" 0 "$rc" "WAITED" "$out"
+call="$(cat "$d/calls" 2> /dev/null)"
+expect "native runs in its own unit" 0 0 "--unit=visor-A .*append:$d/session1/visor-A.log.* $d/hl-visor run-non-validator --write-order-statuses" "$call"
+expect "the build runs under nice, after native started" 0 0 "^nice -n 19 cargo build --release" "$(tail -n 1 <<<"$call")"
+expect "a good build is recorded" 0 "$rc" "release build: ok" "$out"
+stub cargo 'echo "error: no such crate"; exit 101'
+out="$(fn "$d" "$two")"; rc=$?
+expect "a failed build does not stop step 2" 0 "$rc" "WAITED" "$out"
+expect "it is recorded" 0 "$rc" "release build: FAILED (exit 101)" "$out"
+grep -q "no such crate" "$d/session1/build.log" && ok "its output is in build.log" || bad "its output is in build.log"
+rm "$d/bin/p2-node"
+out="$(fn "$d" "$polls"'accept_native_times')"; expect "acceptance names the missing tool and goes on" 0 $? "not checked.*FAILED" "$out"
+stub cargo 'echo "cargo $*" >> "$HOME/calls"'
+mkdir -p "$d/host"; for n in capture-host.sh tune.sh; do printf '#!/bin/sh\n' > "$d/host/$n"; chmod +x "$d/host/$n"; done
+rm "$d/calls"
+out="$(fn "$d" "$polls"'here="$HOME/host"; step1')"; expect "step 1 runs" 0 $? "STEP 1" "$out"
+refute "step 1 builds nothing: native starts first" "cargo build" "$(cat "$d/calls" 2> /dev/null)"
+out="$(fn "$d" "$wrap$polls"'stop_native')"
+expect "native is stopped through its unit" 0 $? "systemctl stop --no-block visor-A" "$(cat "$d/calls" 2> /dev/null)"
+out="$(fn "$d" 'have_units() { false; }; preflight')"; pf_refuses "no systemd-run" "systemd-run" "$out" $?
+
+# ---- item 8: no block times yet is not the same as no block applied ----
+refute "set A and B flush each line" "missing" "$(fn "$p" 'for f in "${FLAGS_A[*]}" "${FLAGS_B[*]}"; do case "$f" in *--disable-output-file-buffering*) ;; *) echo missing ;; esac; done')"
+mkdir -p "$q/hl/data/replica_cmds/s/d"
+echo old > "$q/hl/data/replica_cmds/s/d/900"; touch -t 202611300000 "$q/hl/data/replica_cmds/s/d/900"
+signs() { # signs DIR HEIGHT : no block times; one file HEIGHT appears in DIR after 10 min
+  rm -f "$q/hl/data/replica_cmds/s/d/"[1-8]* "$q/hl/data/periodic_abci_states/20261201/"[1-9]*
+  sync "FIRST=99999; on_sleep() { if ((\$(uptime_s) > 1200)); then echo x > \"\$HOME/hl/data/$1/$2\"; fi; };"
+}
+out="$(signs replica_cmds/s/d 1000)"; rc=$?
+expect "a new replica_cmds height is progress: the 120 min limit decides" 3 "$rc" "STOP CONDITION.*within 120 min" "$out"
+expect "the log says that the speed cannot be projected" 0 0 "cannot be projected" "$(cat "$q/session1/sync-time.txt")"
+[ "$(grep -c "cannot be projected" "$q/session1/sync-time.txt")" = 1 ] && ok "once" || bad "once"
+out="$(signs periodic_abci_states/20261201 1000.rmp)"; expect "a new state height is progress too" 3 $? "STOP CONDITION.*within 120 min" "$out"
+out="$(signs replica_cmds/s/d 800)"; expect "a height under the old one is not" 3 $? "STOP CONDITION.*no block.*15 min" "$out"
+rm -f "$q/hl/data/replica_cmds/s/d/800" "$q/hl/data/periodic_abci_states/20261201/1000.rmp"
+
+# ---- item 9: book snapshots in capture A ----
+s="$work/snap"; node_home snap
+# $HOME/snap: ok, cut (no end), fail. The height is the clock times 10: 10 blocks a second.
+stub curl 'case "$*" in *fileSnapshot*) ;; *) exit 7 ;; esac
+echo "$*" >> "$HOME/calls"
+[ "$(cat "$HOME/snap")" = fail ] && exit 28
+o="$(printf "%s" "$*" | sed "s/.*\"outPath\":\"\([^\"]*\)\".*/\1/")"
+e="]"; [ "$(cat "$HOME/snap")" = cut ] && e=""
+echo "[$(($(cat "$HOME/up") * 10)),[]$e" > "$o"'
+snaps() { # snaps MODE CODE
+  rm -rf "$s/session1" "$s/calls"; mkdir "$s/session1"; echo "$1" > "$s/snap"
+  fn "$s" "$polls"'last_height() { echo $(($(uptime_s) * 10)); }; block_ms() { echo $((($(now_ms) - 1000))); }
+    list_expected() { :; }; hash_unchanged() { :; }; link_new_states() { :; }; '"$2"
+}
+out="$(snaps ok 'step4; echo "DONE at $(($(uptime_s) / 60 - 10)) min"; cat "$SESSION_DIR/l4/PAIR"; ls "$SESSION_DIR/l4"')"; rc=$?
+expect "the capture still ends at 120 min" 0 "$rc" "DONE at 12[01] min" "$out"
+expect "the pair is 500 blocks apart" 0 "$rc" "^6000 6500\$" "$out"
+expect "one about 10,000 blocks later" 0 "$rc" "^later-1[67][0-9]*.json" "$out"
+expect "one near the end" 0 "$rc" "^end-7[4-8][0-9]*.json" "$out"
+[ "$(grep -c fileSnapshot "$s/calls")" = 4 ] && ok "four requests" || bad "four requests: $(grep -c fileSnapshot "$s/calls")"
+expect "users and height are asked for" 0 0 '"includeUsers":true.*"includeHeightInOutput":true' "$(cat "$s/calls")"
+[ "$(grep -c 'wall_ms' "$s/session1/snapshots.txt")" = 4 ] && ok "the wall time of each is kept" || bad "the wall time of each is kept"
+for m in cut fail; do
+  out="$(snaps $m 'step4; echo "DONE"; ls "$SESSION_DIR/l4"')"; rc=$?
+  expect "a snapshot that is $m does not stop the capture" 0 "$rc" "^DONE" "$out"
+  refute "and gives no pair ($m)" "^PAIR" "$out"
+  expect "it is recorded ($m)" 0 0 "start FAILED" "$(cat "$s/session1/snapshots.txt")"
+done
+
+# ---- item 10: the window is exactly H0 < h <= H1 ----
+w="$work/cut"; mkdir "$w"
+lines() { # lines FROM TO : blocks.jsonl, diffs.jsonl, statuses and times with one line per height
+  local h t; : > "$w/b"; : > "$w/d"; : > "$w/t"
+  for ((h = $1; h <= $2; h++)); do t="2026-12-01T00:00:$h.123456"
+    echo "{\"abci_block\":{\"time\":\"${t}789\",\"round\":1},\"resps\":{}}" >> "$w/b"
+    echo "{\"local_time\":\"x\",\"block_time\":\"$t\",\"block_number\":$h,\"events\":[]}" >> "$w/d"
+    echo "{\"height\":$h,\"block_time\":\"$t\",\"apply_duration\":0.01}" >> "$w/t"; done
+  echo "$w/b" > "$w/blocks.list"; echo "$w/d" > "$w/diffs.list"; cp "$w/diffs.list" "$w/statuses.list"; echo "$w/t" > "$w/times.list"
+}
+cut_it() { rm -rf "$w/out"; mkdir "$w/out"; python3 -I "$here/session1_input.py" cut --h0 "$1" --h1 "$2" --lists "$w" --out "$w/out" 2>&1; }
+n() { wc -l < "$w/out/$1" 2> /dev/null | tr -d ' '; }
+lines 10 30
+out="$(cut_it 14 20)"; expect "a good window is cut" 0 $? "6 blocks" "$out"
+[ "$(n blocks.jsonl) $(n diffs.jsonl) $(n statuses.jsonl) $(n times.jsonl)" = "6 6 6 6" ] && ok "six lines in each file" || bad "six lines in each file"
+expect "it starts at H0+1" 0 0 ":15.123" "$(head -n 1 "$w/out/blocks.jsonl" 2> /dev/null)"
+expect "it ends at H1" 0 0 ":20.123" "$(tail -n 1 "$w/out/blocks.jsonl" 2> /dev/null)"
+cut_bad() { out="$(cut_it 14 20)"; expect "refused: $1" 1 $? "$2" "$out"; [ ! -s "$w/out/blocks.jsonl" ] && ok "no input is left: $1" || bad "no input is left: $1"; }
+drop() { grep -v "$2" "$w/$1" > "$w/x"; mv "$w/x" "$w/$1"; }
+lines 10 30; drop d ":17.123"; cut_bad "a gap in the diffs" "17"
+lines 10 30; drop b ":17.123"; cut_bad "a gap in the blocks" "17"
+lines 10 30; grep ":17.123" "$w/d" >> "$w/d2"; cat "$w/d2" >> "$w/d"; cut_bad "a height twice in the diffs" "twice"
+lines 10 30; grep ":17.123" "$w/b" > "$w/b2"; cat "$w/b2" >> "$w/b"; cut_bad "a block twice" "twice"
+lines 10 19; cut_bad "the last height is missing" "20"
+lines 10 30; echo '{"abci_block":{"ti' >> "$w/b"; out="$(cut_it 14 20)"; expect "a half line at the end of a file is left out" 0 $? "6 blocks" "$out"
+
+# ---- item 11: step 6 calls the final tools, inside its budget, and stops nothing ----
+g="$work/six"
+tool() { printf '#!/bin/sh\necho "%s $*" >> "$HOME/calls"\n%s\n' "$1" "$2" > "$g/bin/$1"; chmod +x "$g/bin/$1"; }
+converts() { # converts MISMATCHES OUT_OF_RANGE GAPS : a good run, with the stats hl-node-convert prints
+  printf 'for a; do o="$a"; done; echo data > "$o"; printf "{\\n  \\"gap_blocks\\": %s,\\n  \\"orig_sz_mismatches\\": %s,\\n  \\"unknown_coin_diffs\\": 41,\\n  \\"checks_out_of_range\\": %s,\\n  \\"examples\\": []\\n}\\n"' "$3" "$1" "$2"
+}
+six() { # six CODE
+  rm -rf "$g"; node_home six; mkdir -p "$g/session1/abci" "$g/session1/l4" "$g/hl/data/replica_cmds/s/d" "$g/hl/data/node_raw_book_diffs/hourly/d" "$g/hl/data/node_order_statuses/hourly/d"
+  touch -t 202612010100 "$g/session1/synced.marker" "$g/session1/capture-A.start"
+  echo "14 20" > "$g/session1/l4/PAIR"; echo "[14,[]]" > "$g/session1/l4/start-14.json"; echo "[20,[]]" > "$g/session1/l4/second-20.json"
+  echo "$g/hl-node" > "$g/session1/hl-node.path"; echo good > "$g/session1/abci/10000.rmp"
+  lines 10 30
+  cp "$w/b" "$g/hl/data/replica_cmds/s/d/10"; cp "$w/d" "$g/hl/data/node_raw_book_diffs/hourly/d/0"; cp "$w/d" "$g/hl/data/node_order_statuses/hourly/d/0"; cp "$w/t" "$g/hl/data/node_fast_block_times/hourly/20261201/6"
+  echo '{"universe":[{"name":"A"},{"name":"B"}]}' > "$g/session1/info-meta.json"
+  echo '{"universe":[{"name":"X"}],"tokens":[]}' > "$g/session1/info-spotMeta.json"
+  echo '[null,{"name":"dexa"},{"name":"dexb"}]' > "$g/session1/info-perpDexs.json"
+  echo '{"universe":[]}' > "$g/session1/info-meta-dexa.json"; cp "$g/session1/info-meta-dexa.json" "$g/session1/info-meta-dexb.json"
+  for n in p2-node book-check hl-block; do tool "$n" "exit 0"; done
+  tool hl-node-convert "$(converts 0 0 0)"
+  fn "$g" "$polls"'stop_native() { :; }; '"$1 step6; echo WENT-ON"
+}
+stub timeout 'echo "timeout $*" >> "$HOME/calls"; while [ "$1" = -k ]; do shift 2; done; shift; exec "$@"'
+stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ -e "$HOME/unit-broken" ] && exit 1
+case "$*" in *--scope*) while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;; esac'
+out="$(six "")"; rc=$?; call="$(cat "$g/calls")"; S="$g/session1"
+expect "step 6 ends" 0 "$rc" "WENT-ON" "$out"
+expect "grids from the info answers" 0 0 "^p2-node grids --meta $S/info-meta.json --spot-meta $S/info-spotMeta.json --perp-dexs $S/info-perpDexs.json --dex-meta dexa=$S/info-meta-dexa.json,dexb=$S/info-meta-dexb.json --out $S/grids.json\$" "$call"
+expect "the replay is seeded, checked, paced and next to native" 0 0 "^p2-node replay .*--snapshot-height 14 --engine hl-exec --grids $S/grids.json --seed-snapshot $S/l4/start-14.json --end-snapshot $S/l4/second-20.json .*--paced sleep --native-times $S/input/times.jsonl" "$call"
+expect "convert has seed and check" 0 0 "^hl-node-convert --meta $S/meta.json .*--seed $S/l4/start-14.json --check $S/l4/second-20.json" "$call"
+expect "book-check: 3 coins times 1 check snapshot" 0 0 "^book-check $S/input/node.jsonl --candidate hl-exec --expect-books 3\$" "$call"
+[ "$(grep -c '^timeout -k' <<<"$call")" -ge 7 ] && ok "every tool has a timeout" || bad "every tool has a timeout"
+refute "and a memory cap" "nocap" "$(grep '^systemd-run' <<<"$call" | grep -v 'MemoryMax=4904M.*MemorySwapMax=0' | sed 's/^/nocap /')"
+[ "$(grep -c '^systemd-run.*--scope' <<<"$call")" -ge 7 ] && ok "each in its own scope" || bad "each in its own scope"
+sum="$(sed -n 's/^timeout -k \([0-9]*\) \([0-9]*\) .*/\1 \2/p' <<<"$call" | awk '{t += $1 + $2} END {print t + 300}')"
+[ "$sum" -gt 1000 ] && [ "$sum" -le 1800 ] && ok "all limits and the stop of native fit 30 min ($sum s)" || bad "all limits fit 30 min ($sum s)"
+# Diffs of builder dex coins are always there, and --strict fails on the first one, with or without --coin.
+refute "convert runs without --strict: builder dex coins would always fail it" "^hl-node-convert.* --strict" "$call"
+refute "and gaps stay an error" "^hl-node-convert.* --allow-gaps" "$call"
+expect "the coins it left out are counted in the records" 0 0 "convert.*41 diffs.*not in meta.json" "$(cat "$S/step6.log")"
+no_check() { # no_check NAME CONVERT-BODY : no book-check after this convert, though an older node.jsonl is there
+  B="$2" six 'mkdir -p "$SESSION_DIR/input"; echo old > "$SESSION_DIR/input/node.jsonl"; echo old > "$SESSION_DIR/node.jsonl"; printf "#!/bin/sh\n%s\n" "$B" > "$BIN/hl-node-convert";' > "$work/o"
+  expect "$1: step 6 goes on" 0 $? "WENT-ON" "$(cat "$work/o")"
+  refute "$1: no book-check" "^book-check" "$(cat "$g/calls")"
+  expect "$1: the reason is recorded" 0 0 "book-check: not run" "$(cat "$S/step6.log")"
+  grep -q "^hl-block census" "$g/calls" && ok "$1: the census still runs" || bad "$1: the census still runs"
+  [ ! -s "$S/input/node.jsonl" ] || [ "$(cat "$S/input/node.jsonl")" != old ] && ok "$1: no older output is left" || bad "$1: no older output is left"
+}
+no_check "convert exits 1" "exit 1"
+no_check "convert exits 2" "exit 2"
+no_check "convert is killed half way" 'for a; do o="$a"; done; echo half > "$o"; exit 137'
+no_check "a size differs from the tracked one" "$(converts 1 0 0)"
+no_check "the check snapshot is outside the window" "$(converts 0 1 0)"
+no_check "a gap was filled" "$(converts 0 0 1)"
+no_check "convert prints no stats" "exit 0"
+out="$(six 'timeout_broken=1; tool_fails() { for n in p2-node hl-node-convert book-check hl-block; do printf "#!/bin/sh\nexit 137\n" > "$BIN/$n"; done; }; tool_fails;')"
+expect "killed tools stop nothing" 0 $? "WENT-ON" "$out"
+expect "they are recorded" 0 0 "replay: exit 137" "$(cat "$S/step6.log")"
+out="$(six 'rm "$SESSION_DIR/l4/PAIR";')"; expect "no pair: nothing to replay, session goes on" 0 $? "WENT-ON" "$out"
+expect "and the reason is recorded" 0 0 "no snapshot pair" "$(cat "$S/step6.log")"
+out="$(six 'echo "14 2000" > "$SESSION_DIR/l4/PAIR";')"; expect "a window that is too long for memory is not replayed" 0 $? "WENT-ON" "$out"
+expect "and that is recorded" 0 0 "1986 blocks" "$(cat "$S/step6.log")"
+out="$(six 'avail_mb() { echo 4500; };')"; expect "no memory to spare: no tool runs" 0 0 "not run.*memory" "$(cat "$S/step6.log")"
+
+# The flags the script passes are flags of the tools, when this repo has those tools.
+src="$here/../crates"
+flags() { # flags TOOL FILE FIRST-WORDS
+  if [ ! -f "$src/$2" ] || { [ "$1" = p2-node ] && ! grep -q '"--paced"' "$src/$2"; }; then echo "skip flags of $1: its final source is not on this branch"; return; fi
+  local f
+  for f in $(grep "^$1 " <<<"$call" | grep -oE ' --[a-z0-9-]+' | sort -u); do
+    if grep -q -- "\"$f\"" "$src/$2"; then ok "$1 has $f"; else bad "$1 has no $f"; fi
+  done
+}
+src="${SESSION1_TOOLS_SRC:-$src}"
+flags p2-node p2-node/src/main.rs; flags hl-node-convert hl-node-convert/src/main.rs
+flags hl-block hl-block/src/main.rs
+if grep -q -- '"--expect-books"' "$src/book-check/src/main.rs" 2> /dev/null; then flags book-check book-check/src/main.rs; else echo "skip flags of book-check: its final source is not on this branch"; fi
+
+# ---- item 12: info answers, commit and upload lines ----
+stub curl 'case "$*" in
+  *localhost*\"perpDexs\"*) echo "[null,{\"name\":\"dexa\"}]" ;; *localhost*\"dex\":\"dexa\"*) echo "{\"universe\":[]}" ;;
+  *localhost*\"spotMeta\"*) [ -e "$HOME/no-spot" ] || echo "{\"universe\":[],\"tokens\":[]}" ;;
+  *localhost*\"meta\"*) echo "{\"universe\":[{\"name\":\"A\"}]}" ;; *api.hyperliquid*) echo "{\"public\":1}" ;; esac'
+rm -rf "$S"/info-* "$S/meta.json"
+out="$(fn "$g" write_meta)"; expect "the info answers are kept" 0 $? "" "$out"
+[ -s "$S/info-meta.json" ] && [ -s "$S/info-spotMeta.json" ] && [ -s "$S/info-perpDexs.json" ] && [ -s "$S/info-meta-dexa.json" ] && [ -s "$S/meta.json" ] && ok "one file each" || bad "one file each"
+: > "$g/no-spot"; fn "$g" write_meta > /dev/null
+expect "a public answer is named as one" 0 0 "info-spotMeta.json.*public" "$(cat "$S/meta-source.txt")"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+expect "the commit is logged" 0 $? "rev-parse HEAD" "$out"
+expect "the upload line" 0 0 "aws s3 cp .*records.tgz s3://<BUCKET>/session1-" "$out"
+expect "the dry run names the limit for the Mac" 0 0 "MANUAL.*records.tgz.*to the Mac.*500 MB" "$out"
+refute "no line for SHA256SUMS itself" "line for SHA256SUMS in" "$out"
+expect "the read-back line" 0 0 "aws s3 cp s3://<BUCKET>/session1-.* - .*| sha256sum" "$out"
+refute "no step opens or closes a port" "\(open\|close\) inbound" "$out"
+[ "$(grep -c 'MANUAL.*4001 and 4002.*<SG>.*change nothing' <<<"$out")" = 1 ] && ok "the rule is read and not changed" || bad "the rule is read and not changed"
+[ "$(grep -c 'MANUAL.*leave.*<SG>.*as it is' <<<"$out")" = 1 ] && ok "and left as it is at the end" || bad "and left as it is at the end"
+refute "no gap text is left" "SESSION1_GRIDS\|MISSING STEP\|DEPENDS ON" "$(cat "$script")"
+
+exit "$fail"
