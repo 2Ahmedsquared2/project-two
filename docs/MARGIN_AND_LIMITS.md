@@ -14,6 +14,8 @@ read-only reading of recorded blocks and the public info API.
 - **OBSERVED**: measured in the recorded blocks, with n and the command that gives n.
 - **GUESS**: nobody has shown it. Do not implement as fact; implement behind a flag or leave a TODO naming the rule.
 
+Each rule row has exactly one label; `R14b` is a second claim about the same subject as `R14`. Command C5 counts them.
+
 Docs read (all fetched 2026-12-13/14; a stored number older than 30 days is a hint, look it up again):
 `D/trading/margining`, `D/trading/margin-tiers`, `D/trading/contract-specifications`,
 `D/trading/order-types`, `D/hypercore/order-book`, `D/for-developers/api/tick-and-lot-size`,
@@ -25,8 +27,11 @@ Docs read (all fetched 2026-12-13/14; a stored number older than 30 days is a hi
 ## The data and its limit
 
 Two files of recorded mainnet blocks, one JSON block per line with every action and native's answer:
-file A = blocks starting at height 1256340000, file B = starting at 1256350000, 10,000 blocks each
-(2026-12-13, about 16:10 UTC onward). A is where rules are fitted, B is where they are reported.
+file A = heights 1256340001 to 1256350000 (2026-12-13, 16:09:58 to 16:22:00 UTC), file B = heights
+1256350001 to 1256360000 (16:22:00 to 16:33:56 UTC), 10000 blocks each (C1 prints all of this). Rules
+were fitted on A. B was held out, but part of its output was seen before the fit (section 3). The two
+files are 24 minutes of one day, back to back: a rule that changes with the market or the date is not
+tested by them.
 
 **The blocks have no balances, positions, margin, open-order counts or order book.** They hold the
 action and native's answer, nothing about the account state that produced the answer. So every rule
@@ -35,8 +40,8 @@ that needs state (margin, spot holds, open-order limit, reduce-only, open intere
 (tick, lot, minimum value, expiry) are tested, and minimum value only in part (it needs a price
 and, for a few cases, the position).
 
-Public asset facts (`szDecimals`, spot or perp, quote token) come from the public info API at the
-time of the scan (`meta`, `spotMeta`, `perpDexs` and `meta` per dex). Asset ids: perp = index,
+Public asset facts (`szDecimals`, spot or perp, quote token) come from the public info API, fetched once
+on 2026-12-13 and reused for every scan; a later fetch can change the counts of skipped legs (`meta`, `spotMeta`, `perpDexs` and `meta` per dex). Asset ids: perp = index,
 builder perp = 100000 + 10000 x dex index + index, spot pair = 10000 + pair index. Legs on ids not in
 those lists (outcome markets and assets listed later) are skipped and counted (see section 3).
 
@@ -53,10 +58,11 @@ curl -s -X POST https://api.hyperliquid.xyz/info -H 'Content-Type: application/j
 
 | Id | Command | Gives |
 |---|---|---|
-| C1 | `python3 -I scripts/margin_scan.py census $A` (and `$B`) | section 1 |
-| C2 | `python3 -I scripts/margin_scan.py rules --meta M --fit $A --report $B` | section 3 |
+| C1 | `python3 -I scripts/margin_scan.py census $A` (and `$B`) | section 1, and the `group` lines used in section 4 |
+| C2 | `python3 -I scripts/margin_scan.py rules --meta M --fit $A --report $B` | section 3, with the table of recorded against predicted refusals |
 | C3 | `python3 -I scripts/margin_scan.py detail $A` (and `$B`) | refusal text by reduce-only flag and time in force; the numbers inside texts |
 | C4 | `python3 -I scripts/margin_scan.py oids $A` (and `$B`) | whether refused legs use an order id |
+| C5 | `python3 -I scripts/margin_scan.py labels docs/MARGIN_AND_LIMITS.md` | rules per label; fails if a row has none or two |
 | T | `python3 -I scripts/test_margin_scan.py` | the script's own tests, made-up blocks only |
 
 ## 1. Every refusal text, per leg kind (C1)
@@ -167,114 +173,152 @@ resting). Texts that carry account state are the ones in section 2.
 | R7 | Isolated margin is one position's own collateral; margin can be added and removed; unrealised PnL counts as that position's margin; strict-isolated assets cannot have margin removed | VERIFIED | `D/trading/margining` |
 | R8 | Margin is checked when an order is opened and again for the resting side at each match | VERIFIED | `D/hypercore/order-book` |
 | R9 | What a resting order reserves (how much of free margin, whether reduce-only orders reserve nothing, whether it is notional or initial margin) | GUESS | docs silent; no state in the blocks |
-| R10 | Refusal `Insufficient margin to place order.` exists on order legs; `... during modify:` on batchModify legs | OBSERVED | order legs: A 53,845 (1.4789 %), B 41,555 (1.2067 %); batchModify A 2, B 2 (C1). Mostly ALO (A 50,767; C3) |
-| R11 | Refusal `Cannot automatically accept new margin tiers on <asset>` (a HIP-3 asset whose margin tiers changed under an open position) | OBSERVED | A 12, B 12 (C1), only asset `xyz:NVDA`; the rule that triggers it is GUESS |
+| R10 | Refusal `Insufficient margin to place order.` exists on order legs; `... during modify:` on batchModify legs | OBSERVED | order legs: A 53,845 (1.4789 %), B 41,555 (1.2067 %); batchModify A 2, B 2 (C1). Mostly ALO that is not reduce-only (A 50,767, B 38,577; C3) |
+| R11 | Refusal `Cannot automatically accept new margin tiers on <asset>` exists | OBSERVED | A 12, B 12 (C1), only asset `xyz:NVDA`, only GTC orders that are not reduce-only (C3) |
+| R11b | R11 fires when the margin tiers of a HIP-3 asset changed under an open position | GUESS | read from the text only |
 | R12 | Spot orders: refusal `Insufficient spot balance` (docs name it `InsufficientSpotBalance`) | OBSERVED | order legs A 8,231 (0.2261 %), B 8,126 (0.2360 %); batchModify A 407, B 258 (C1) |
 | R13 | A resting spot order holds its full amount of the token it would pay with (quote for a buy, base for a sell) | GUESS | docs silent on holds |
-| R14 | Unified-account and portfolio-margin accounts are limited to 50,000 user actions per day; beyond it `Too many abstraction operations. Automated users should manually manage collateral.` | VERIFIED (limit), OBSERVED (text, n below) | `D/trading/account-abstraction-modes`; text A 4,217 order legs + 23 batchModify, B 4,732 + 18 (C1). Whether the text is this limit is GUESS |
+| R14 | Unified-account and portfolio-margin accounts are limited to 50,000 user actions per day | VERIFIED | `D/trading/account-abstraction-modes` |
+| R14b | Refusal `Too many abstraction operations. Automated users should manually manage collateral.` exists | OBSERVED | order legs A 4,217, B 4,732; batchModify legs A 23, B 18 (C1) |
+| R14c | R14b is the daily limit of R14 | GUESS | the docs do not give the refusal text |
 
 ### Order value, size, price, time
 
 | Id | Rule | Label | Evidence |
 |---|---|---|---|
 | R15 | Order refused if its value is under $10: `Order must have minimum value of $10.` | VERIFIED | `D/for-developers/api/exchange-endpoint` and `D/for-developers/api/error-responses` (`MinTradeNtl`) |
-| R16 | Value = limit price x size, refused when under 10, for perps and USDC-quoted spot | OBSERVED | test in section 3: 10,647 right refusals in A, 7,611 in B; 63 and 7 wrong accepts, 98 and 125 wrong refusals (C2) |
-| R17 | Trigger orders (take profit, stop loss) are not refused for value | OBSERVED | fitted on A: 453 + 76 + 52 refusals of trigger legs predicted wrongly before the exception, 0 after (C2 before and after, commits `4ca5fe2` and `7cfd543`) |
-| R18 | Reduce-only is NOT a general exemption from the minimum value | OBSERVED | reduce-only legs refused for value: A 2,714, B 2,714 (C3, `Order must have minimum value` rows with flag `r`: A 1,356 ALO + 875 GTC + 480 IOC + 3 market) |
-| R19 | A reduce-only order that closes a whole position smaller than $10 is accepted | GUESS | the wrong refusals with flag `r` (A 22 ALO + 34 IOC, B 29 + 13 + 51 batchModify, C2) fit this but cannot be told apart from a price effect without positions |
+| R16 | Value = limit price x size, refused when under 10, for perps and USDC-quoted spot | OBSERVED | correct refusals A 10,647, B 7,611; missed A 63, B 7; accepted legs wrongly refused A 98, B 125 (C2). The misses show the rule is not exact (R19, R21) |
+| R17 | Trigger orders (take profit, stop loss) are not refused for value | OBSERVED | fitted on A: trigger legs accepted although their value is under 10: 366 order, 74 modify and 52 batchModify legs of size 0, and 87 order and 2 modify legs of another size. With the exception, accepted legs wrongly refused go from 679 to 98 in A and from 714 to 125 in B (C2, `minvalue, no trigger exception`) |
+| R18 | Reduce-only is NOT a general exemption from the minimum value | OBSERVED | reduce-only order legs refused for value: A 1,356 ALO, 875 GTC, 480 IOC, 3 market; B 261 ALO, 674 GTC, 429 IOC, 2 market (C3) |
+| R19 | A reduce-only order that closes a whole position smaller than $10 is accepted | GUESS | reduce-only legs of a size above 0 that we refuse and native accepted: A 14 ALO, 28 IOC, 2 GTC, 4 market, 11 + 10 batchModify; B 18 ALO, 13 IOC, 5 GTC, 1 market, 43 batchModify (C2). It cannot explain the accepted legs that are not reduce-only: A 8 IOC, 4 market, 2 ALO, 1 GTC; B 13 IOC, 5 market, 5 ALO, 3 GTC |
 | R20 | Spot value text is `Order must have minimum value of 10 USDC.` (docs: `MinTradeSpotNtl`, `10 {quote_token}`) | OBSERVED | A 199, B 202 (C1). Non-USDC quote tokens are not tested |
-| R21 | Value of IOC / market-style orders uses the order's limit price | GUESS | wrong accepts (A 25 IOC + 36 reduce-only IOC, B 7 in total, C2) hint that native uses a different price (mark or execution) for some of them |
+| R21 | For some orders native computes the value with another price than the limit price (mark or execution price) | GUESS | value refusals we miss: A 36 reduce-only IOC, 25 IOC, 1 market, 1 reduce-only market; B 5 IOC, 1 reduce-only IOC, 1 GTC (C2) |
 | R22 | Price: integer, or at most 5 significant figures and at most `MAX_DECIMALS - szDecimals` decimals (6 perp, 8 spot) | VERIFIED | `D/for-developers/api/tick-and-lot-size` |
-| R23 | The tick rule above predicts native's price refusals (`Price must be divisible by tick size.` or `Order has invalid price.`) | OBSERVED | section 3: A 6,846 right refusals, 0 wrong; B 8,503 right, 2 wrong accepts, 0 wrong refusals (C2) |
+| R23 | The tick rule above predicts native's price refusals (`Price must be divisible by tick size.` or `Order has invalid price.`) | OBSERVED | correct refusals A 6,846, B 8,503; missed A 0, B 2 (both GTC); accepted legs wrongly refused 0 in both (C2) |
 | R24 | Size has at most `szDecimals` decimals | VERIFIED | `D/for-developers/api/tick-and-lot-size` |
-| R25 | Size 0 is refused (`Order has zero size.`) except on trigger orders (size 0 = whole position) | OBSERVED | fitted on A: 506 wrong refusals before the exception, 14 after; B 19 (C2) |
-| R26 | An action carrying `expiresAfter` (ms) is refused when the block time is after it, whole action, every leg: `Action already expired` | VERIFIED (rule), OBSERVED (test) | `D/for-developers/api/exchange-endpoint`; A 1,805 right refusals and B 1,733, 0 wrong either way over 7.2 M and 6.5 M legs (C2) |
-| R27 | Block time is the clock for R26 | OBSERVED | follows from R26's zero errors with the block `time` field (millisecond part of a nanosecond stamp) |
+| R25 | Size 0 is accepted on trigger orders | OBSERVED | fitted on A: accepted trigger legs of size 0: A 366 order, 74 modify, 52 batchModify; B 389, 61, 65 (C2, `lot, no trigger exception`) |
+| R25b | Size 0 on an order that is neither trigger nor reduce-only is refused: `Order has zero size.` | OBSERVED | every zero-size refusal is on such a leg: A 24 GTC, 5 IOC, 4 batchModify ALO; B 27 GTC, 1 IOC (C3) |
+| R25c | Size 0 on a reduce-only order that is not a trigger order can be accepted | OBSERVED | accepted: A 8 ALO, 6 IOC; B 11 ALO, 8 batchModify ALO (C2). Our script's rule refuses these, so they are its only lot errors; the rule was left as fitted because this was noticed after reading B. Test the corrected rule on a third file |
+| R25d | Size 0 means the whole position | GUESS | not found in the docs read; no positions in the blocks |
+| R26 | An action carrying `expiresAfter` (ms) is rejected after that time | VERIFIED | `D/for-developers/api/exchange-endpoint` |
+| R26b | Every leg of an expired action is refused with `Action already expired` | OBSERVED | correct refusals A 1,805, B 1,733; no miss and no accepted leg wrongly refused over 7,236,648 and 6,542,273 legs (C2) |
+| R27 | The block `time` field is the clock for R26: refused when block time, cut to whole milliseconds, is greater than `expiresAfter` | OBSERVED | follows from R26b's zero errors |
 
 ### Limits, caps, bands
 
 | Id | Rule | Label | Evidence |
 |---|---|---|---|
 | R28 | Open-order limit = 1000 + 1 per 5 M USDC of volume, capped at 5000; with at least 1000 open orders a reduce-only or trigger order is rejected | VERIFIED | `D/for-developers/api/rate-limits-and-user-limits` |
-| R29 | The refusal `Too many open orders` also hits ordinary orders, not only reduce-only and trigger orders | OBSERVED | A 4,764 legs: 4,234 not reduce-only (4,166 ALO, 62 GTC, 6 trigger), 530 reduce-only trigger (C3). The docs' sentence is therefore incomplete; the true limit for ordinary orders is GUESS |
+| R29 | The refusal `Too many open orders` also hits ordinary orders, not only reduce-only and trigger orders as R28's source says | OBSERVED | A 4,166 ALO, 62 GTC, 6 trigger that are not reduce-only, and 530 reduce-only trigger; B 2,727 ALO, 51 GTC, 6 trigger, and 526 reduce-only trigger (C3) |
+| R29b | At which open-order count an ordinary order is refused (the capped limit of R28, or another number) | GUESS | no open-order counts in the blocks |
 | R30 | Orders with a price more than 95 % away from the reference price are refused: `Order price cannot be more than 95% away from the reference price` | OBSERVED | the percent is 95 in all 333 legs of A and all 339 of B (C3 `numbers` line); legs A 333 (0.0091 %), B 339 (0.0098 %) |
 | R31 | What the reference price is (oracle, mark, last trade, book mid) | GUESS | the docs' own name is `Order price too far from oracle` (`D/for-developers/api/error-responses`); our text says "reference price" |
 | R32 | Open-interest cap refusals: `Cannot increase position when open interest is at cap.` and `Cannot flip position when open interest is at cap.` | OBSERVED | increase A 178, B 360; flip A 86, B 3 (C1). Docs list other names (`PositionIncreaseAtOpenInterestCap` and others, `D/for-developers/api/error-responses`) |
-| R33 | A per-asset open-interest cap exists for builder perps and is readable | OBSERVED | `perpDexs` info answer holds `assetToStreamingOiCap` per builder dex asset (curl above); how it is applied is GUESS (R34) |
-| R34 | When the cap binds: increases and flips refused, reductions allowed; the "too aggressive vs oracle at cap" and "too quickly" variants in the docs' table never appear in our data | GUESS | the two extra doc texts: A 0, B 0 (C1) |
-| R35 | Order value above a maximum is refused: `Order value too large. Max is $2000000.` | OBSERVED | B 2 legs, both with 2,000,000 (C3); A 0. Docs give market order caps by max leverage and limit orders 10x that (`D/trading/contract-specifications`); the link is GUESS |
-| R36 | Refusals `Reduce only order would increase position.` | VERIFIED (text), OBSERVED (n) | `D/for-developers/api/error-responses` (`ReduceOnly`); A 536, B 517 (C1). What a reduce-only order larger than the position does (clip or refuse) is GUESS |
+| R33 | A per-asset open-interest cap exists for builder perps and is readable | OBSERVED | the `perpDexs` info answer holds `assetToStreamingOiCap` per builder dex (curl above) |
+| R33b | How native applies the cap of R33 | GUESS | not found in the docs read |
+| R34 | When the cap binds, increases and flips are refused and reductions allowed | GUESS | from the texts of R32. The docs' two other texts (price more aggressive than oracle at the cap; open interest rising too quickly) are not in the C1 output of either file |
+| R35 | Order value above a maximum is refused: `Order value too large. Max is $2000000.` | OBSERVED | B 2 legs, both with 2000000, both reduce-only market orders (C3); none in A |
+| R35b | R35 is the docs' market-order cap by max leverage (limit orders 10x that) | GUESS | `D/trading/contract-specifications` lists $2,000,000 for max leverage 10 to under 20; the blocks do not show that the two are the same rule |
+| R36 | A reduce-only order that would increase the position is refused: `Reduce only order would increase position.` | VERIFIED | `D/for-developers/api/error-responses` (`ReduceOnly`) |
+| R36b | That refusal is in the recorded blocks | OBSERVED | order legs A 536, B 517 (C1) |
+| R36c | What a reduce-only order larger than the position does (clip or refuse) | GUESS | not found in the docs read; no positions in the blocks |
 
 ### Order of checks and ids
 
 | Id | Rule | Label | Evidence |
 |---|---|---|---|
 | R37 | Checks that need only the payload (empty batch, non-reduce-only TP/SL, price too far from the reference, some tick checks) run first and return one error for the whole payload; per-order checks run after and give one answer per order | VERIFIED | `D/for-developers/api/error-responses` |
-| R38 | Among per-order checks, native answers with these before the minimum value: invalid price, post-only cross, reduce-only increase, 95 % band, IOC no-match, spot balance, zero size | OBSERVED | legs our value rule predicted refused that native refused with another text, file A: invalid price 224, `Cannot modify canceled or filled order` 157, post-only 131, reduce-only 122, band 75, IOC no-match 57, spot balance 36, zero size 33 (C2 `masked_by`). File B has the same order of size |
-| R39 | A trigger order's TP/SL price is checked before its tick; a price-invalid order is reported before its size | OBSERVED | tick-invalid legs answered `Invalid TP/SL price.`: A 109, B 147; size-invalid legs answered `Order has invalid price.`: A 94, B 92 (C2 `masked_by`) |
-| R40 | Where the margin check sits in the order (before or after minimum value, price band, post-only) | GUESS | `Insufficient margin` never appears among the masking texts of R38, which suggests it comes after them; the blocks cannot show it |
-| R41 | A refused order leg uses up an order id | OBSERVED | in blocks with no refused order leg the ids handed out have no holes (A: 1,408 blocks, 0 holes; B: 1,487 blocks, 0 holes); in blocks with refused legs the holes number A 1,616,487 against 2,082,716 refused legs, B 1,578,608 against 2,063,602 (C4). Holes are fewer than refused legs because refused batchModify legs such as `Cannot modify canceled or filled order` probably use none; which refusal kinds use an id is GUESS |
+| R38 | Native gives these answers to legs that are also under the minimum value, so their checks seem to come first: invalid price, gone order id on modify, post-only cross, reduce-only increase, 95 % band, IOC no-match, spot balance, zero size, unexpected trigger type | OBSERVED | legs our value rule refuses and native refused with that text (C2 `masked_by`), same order: A 224, 157, 131, 122, 75, 57, 36, 33, 6; B 190, 136, 54, 116, 77, 26, 43, 28, 6 |
+| R39 | `Invalid TP/SL price.` is answered before the tick check; `Order has invalid price.` before the size check | OBSERVED | off-tick legs answered `Invalid TP/SL price.`: A 109, B 147; bad-size legs answered `Order has invalid price.`: A 94, B 92. Against it: off-tick legs answered `Order has invalid size.`: A 1, B 2 (C2 `masked_by`), so the order is not the same for every leg |
+| R40 | Where the margin check sits (before or after minimum value, price band, post-only) | GUESS | 3 legs in B and none in A are under the minimum value and were answered `Insufficient margin` (C2 `masked_by`), which hints that margin is checked before value; 3 legs are too few to build on |
+| R41 | Some refused legs use up an order id | OBSERVED | blocks with no refused order or batchModify leg have no holes in the ids handed out (A 1,408 blocks, B 1,487); in the other blocks A has 1,616,487 holes for 2,082,716 refused legs and B 1,578,608 for 2,063,602 (C4) |
+| R41b | Which refusal kinds use an id | GUESS | not every kind does: in A the holes are fewer than the 1,802,378 refused legs of `order` actions alone (C1). The script does not see ids before the first or after the last one in a block, nor ids given by `modify`, whose answer carries none |
 | R42 | `Post only order would have immediately matched` and `Order could not immediately match against any resting orders` are decided by the book at the time of the leg | OBSERVED | A 1,652,941 + 62,890 order legs (45.40 % and 1.73 %), B 1,686,905 + 55,251 (C1). The engine already models this |
-| R43 | A modify or batchModify leg's new order passes the same checks as a new order, with the prefix `Error placing new order during modify:` | OBSERVED | prefix on value, post-only, spot balance, margin texts (A 5,317 value, 516 post-only, 407 spot, 2 margin on batchModify; C1) |
+| R43 | The new order of a modify or batchModify leg is checked like a new order, with the prefix `Error placing new order during modify:` | OBSERVED | on batchModify: value A 5,317, B 3,822; post-only with bbo A 516, B 486; spot balance A 407, B 258; margin A 2, B 2 (C1). Only these kinds were seen |
 | R44 | Modify of an order id that is gone: `Cannot modify canceled or filled order` | OBSERVED | A 160 modify + 275,844 batchModify legs, B 146 + 245,234 (C1). Needs book state only |
 
-## 3. Rules testable from the order alone (C2)
+## 3. Recorded refusals against our rules (C2)
 
-Tested on every order, modify and batchModify leg whose asset id is known. Native's answer counts as
-"this rule" when its text contains the rule's family: tick = `divisible by tick size` or `invalid
-price`; lot = `invalid size` or `zero size`; value = `minimum value of`; expiry = `already expired`.
+**Correct** means: our rule of that kind says refuse, and native refused that leg with a text of that kind.
 
-- right refuse: predicted refuse, native refused with this rule's text.
-- right accept: predicted accept, native did not refuse with this rule's text (it may have refused for another reason; that is not this rule's business).
-- wrong accept: predicted accept, native refused with this rule's text.
-- wrong refuse: predicted refuse, native accepted.
-- masked: predicted refuse, native refused with a different text. Native stops at its first failing check (R38), so these cannot be judged; they are not counted as errors.
+Texts per kind: tick = `divisible by tick size` or `invalid price`; lot = `invalid size` or `zero size`;
+minimum value = `minimum value of`; expiry = `already expired`. Each leg has one answer, so it is counted once.
 
-Fit on file A, report on file B. What was fitted on A, and only on A: R17 (trigger orders exempt from
-value), R25 (zero size refused except trigger). Nothing else was tuned. One slip, in the open: the
-run that first showed A's results printed B's diagnostics in the same file, so I saw B's numbers for
-the value and lot rules before writing the two fits. Both fits are visible in A's own numbers (453
-trigger legs, 506 zero-size legs) and the rules were not changed after seeing B's final numbers.
+| Refusal kind | File | recorded refusals | predicted correctly | missed | not testable | accepted legs wrongly refused |
+|---|---|---:|---:|---:|---:|---:|
+| tick | A (fitted on) | 6,846 | 6,846 (100.00 %) | 0 | 0 | 0 |
+| tick | B (held out, partly seen) | 8,505 | 8,503 (99.98 %) | 2 | 0 | 0 |
+| lot and zero size | A (fitted on) | 79 | 79 (100.00 %) | 0 | 0 | 14 |
+| lot and zero size | B (held out, partly seen) | 77 | 77 (100.00 %) | 0 | 0 | 19 |
+| minimum value | A (fitted on) | 10,713 | 10,647 (99.38 %) | 63 | 3 | 98 |
+| minimum value | B (held out, partly seen) | 7,624 | 7,611 (99.83 %) | 7 | 6 | 125 |
+| expiry | A (fitted on) | 1,805 | 1,805 (100.00 %) | 0 | 0 | 0 |
+| expiry | B (held out, partly seen) | 1,733 | 1,733 (100.00 %) | 0 | 0 | 0 |
+| covered kinds together | A (fitted on) | 19,443 | 19,377 (99.66 %) | 63 | 3 | 98 |
+| covered kinds together | B (held out, partly seen) | 17,939 | 17,924 (99.92 %) | 9 | 6 | 125 |
+| kinds no rule covers | A (fitted on) | 3,216,385 | 0 (0.00 %) | 3,216,385 | - | - |
+| kinds no rule covers | B (held out, partly seen) | 2,983,674 | 0 (0.00 %) | 2,983,674 | - | - |
+| **all recorded refusals** | A (fitted on) | 3,235,828 | 19,377 (0.60 %) | 3,216,448 | 3 | 98 |
+| **all recorded refusals** | B (held out, partly seen) | 3,001,613 | 17,924 (0.60 %) | 2,983,683 | 6 | 125 |
+
+Read the last two rows first. The rules here cover 0.60 % of all recorded refusals in either file. The
+other refusals are almost all book state (is the id still resting, would the order cross): 97.14 % of
+all refusals in A and 97.41 % in B (C1, `group all legs book`). The high shares in the upper rows are
+shares of the covered kinds only.
+
+- missed: native refused with this kind of text and our rule says accept.
+- not testable: native refused with this kind of text, but the asset id is not in the public lists or the
+  pair is quoted in another token than USDC, so the rule was not run.
+- accepted legs wrongly refused: native accepted, our rule says refuse. In the rows for several kinds a
+  leg wrong in two rules counts once: the zero-size legs of R25c (A 14, B 19) fail both lot and value.
+- Legs native refused for another reason than the rule that fired are not counted as correct: A 693, B 609.
+
+**Which file was fitted.** The rules were fitted on A: R17 and R25 (trigger orders exempt from value, and
+allowed size 0). Nothing else was tuned. B was held out, with a slip: the run that first showed A's
+results printed B's output in the same file, so B's numbers for value and lot had been seen before the
+two exceptions were written. B is therefore not a clean held-out test for those two rules. Both
+exceptions are visible in A alone (R17, R25), and the script's rules were not changed afterwards.
+
+Detail per rule, over every order, modify and batchModify leg with a known asset id (expiry: every leg,
+cancels included). Masked = our rule says refuse and native refused with another text.
 
 | Rule | File | n legs | right refuse | right accept | wrong accept | wrong refuse | masked |
 |---|---|---:|---:|---:|---:|---:|---:|
-| tick | A (fit) | 4,230,559 | 6,846 | 4,223,603 | 0 | 0 | 110 |
-| tick | B (report) | 3,962,475 | 8,503 | 3,953,821 | 2 | 0 | 149 |
-| lot (incl. zero size) | A (fit) | 4,230,559 | 79 | 4,230,333 | 0 | 14 | 133 |
-| lot (incl. zero size) | B (report) | 3,962,475 | 77 | 3,962,255 | 0 | 19 | 124 |
-| minimum value | A (fit) | 4,229,002 | 10,647 | 4,217,353 | 63 | 98 | 841 |
-| minimum value | B (report) | 3,960,733 | 7,611 | 3,952,310 | 7 | 125 | 680 |
-| expiry | A (fit) | 7,236,648 | 1,805 | 7,234,843 | 0 | 0 | 0 |
-| expiry | B (report) | 6,542,273 | 1,733 | 6,540,540 | 0 | 0 | 0 |
+| tick | A | 4,230,559 | 6,846 | 4,223,603 | 0 | 0 | 110 |
+| tick | B | 3,962,475 | 8,503 | 3,953,821 | 2 | 0 | 149 |
+| lot (incl. zero size) | A | 4,230,559 | 79 | 4,230,333 | 0 | 14 | 133 |
+| lot (incl. zero size) | B | 3,962,475 | 77 | 3,962,255 | 0 | 19 | 124 |
+| minimum value | A | 4,229,002 | 10,647 | 4,217,353 | 63 | 98 | 841 |
+| minimum value | B | 3,960,733 | 7,611 | 3,952,310 | 7 | 125 | 680 |
+| expiry | A | 7,236,648 | 1,805 | 7,234,843 | 0 | 0 | 0 |
+| expiry | B | 6,542,273 | 1,733 | 6,540,540 | 0 | 0 | 0 |
 
-Skipped: legs whose asset id is not in the public lists: A 23,645 order + 14,725 batchModify + 903
-modify, B 21,540 + 13,366 + 900 (outcome markets and later listings). Legs whose whole action was
-refused with `Action already expired` or `Too many abstraction operations` are left out of the tick,
-lot and value tests (their real answer hides the leg's own check); about 6,000 legs per file. The
-value test covers perps and USDC-quoted spot only. Expiry covers every leg kind, cancels included.
+Legs the tick, lot and value rules were not run on: asset id not in the public lists, A 23,645 order +
+14,725 batchModify + 903 modify, B 21,540 + 13,366 + 900 (outcome markets and later listings); whole
+action expired or over the abstraction limit, A 6,045, B 6,483. The value rule also leaves out pairs in
+another quote token, A 1,557, B 1,742.
 
-Result in plain words. Tick and expiry are right on B to within 2 legs in about 4 M and 6.5 M. Lot
-is right except 19 legs on B, all reduce-only (R19-like cases, unexplained). Minimum value is the
-weakest: on B 125 wrong refusals and 7 wrong accepts in 3.96 M legs, 99.997 % right, but the
-wrong refusals are 1.6 % of the 7,736 value refusals (R19, R21 explain the direction, not the size).
+In plain words: tick and expiry hold on B except for 2 tick legs. Lot is wrong only on reduce-only legs
+of size 0 (R25c). Minimum value is the weakest rule: it wrongly refuses 125 accepted legs on B, and R19
+and R21 are guesses at why.
 
-## 4. What is missing to predict accept or refuse for 99 % of 10,000 held-out legs
+## 4. What is missing to predict accept or refuse for 99 % of legs
 
-Counting the order legs of file A (3,640,844), the refusals that need account state are: margin
-53,845 + spot balance 8,231 + open orders 4,764 + abstraction limit 4,217 + reduce-only 536 +
-open-interest cap 264 + value-too-large 0 = 71,857, which is 1.97 % of legs (file B: 1.79 %: 41,555 +
-8,126 + 3,310 + 4,732 + 517 + 363 + 2 = 58,605 of 3,443,633; sums of C1 rows). A predictor that gets
-the book, tick, lot, expiry, band and trigger rules right and answers "accept" for every state-driven
-case is about 98.0 to 98.2 % right at best. The 99 % line therefore needs at least half of margin and
-spot refusals predicted, which needs account state. The 99 % target is measured on legs, and about
-half of all legs are refusals of book state, so 99 % of legs is a looser target than 99 % of
-refusals; say which one the test uses before building.
+Refusals of `order` legs that need account state (margin, spot balance, open orders, abstraction limit,
+reduce-only, open-interest caps, margin tiers, builder fee) are 71,930 of 3,640,844 legs in A (1.98 %)
+and 58,677 of 3,443,633 in B (1.70 %). A predictor that gets everything else right, the book included,
+and misses all of these is right on 98.02 % of A and 98.30 % of B. To reach 99 % it must predict at least
+35,522 of them in A (49.4 %) and 24,241 in B (41.3 %) without refusing accepted legs, and that needs
+account state. (C1, `group order legs` and the line after it.)
+
+Nearly half of the `order` legs or more are refused for book state (A 47.13 %, B 50.59 %), so 99 % of
+legs is a looser target than 99 % of refusals; say which one the test uses before building.
 
 Missing fields and the public native file that holds each (names from `D/for-developers/nodes/l1-data-schemas`):
 
 | Missing | Needed for | Native file | Record in the host session |
 |---|---|---|---|
-| Per-user spot and perp balances at the start of the window and every change after | R10, R12, R13 | `periodic_abci_states` (a snapshot every 10,000 blocks; contents not described in the docs, so GUESS whether it holds balances) and `misc_events` (ledger updates: deposits, withdrawals, transfers, funding, liquidations) | both streams for the same window as the blocks, plus the last snapshot at or before the first block |
+| Per-user spot and perp balances at the start of the window and every change after | R10, R12, R13 | `periodic_abci_states` (a snapshot every 10,000 blocks, says the docs page; contents not described in the docs, so GUESS whether it holds balances) and `misc_events` (ledger updates: deposits, withdrawals, transfers, funding, liquidations) | both streams for the same window as the blocks, plus the last snapshot at or before the first block |
 | Per-user positions (size, entry, margin mode, leverage per asset) | R2, R9, R19, R36 | `node_fills` (`startPosition`, direction, `closedPnl`) to roll forward; the snapshot for the start | `node_fills`, `node_trades`, snapshot |
 | Per-user open orders (count, sizes, reduce-only flag) | R9, R28, R29 | `node_order_statuses`, `node_raw_book_diffs`, and the L4 snapshot as a checkpoint | all three, same window |
 | Account abstraction mode per user and `userSetAbstraction`, `updateLeverage`, `updateIsolatedMargin` history | R3 to R7, R14 | the blocks themselves (these actions are in the blocks) plus the snapshot for the start | snapshot at the window start |
