@@ -79,7 +79,7 @@ fn a_replay_with_no_compare_may_compare_nothing() {
 }
 
 #[test]
-fn one_snapshot_removed_still_passes_but_counts_one_fewer() {
+fn one_snapshot_removed_fails_when_the_count_is_stated() {
     // Removing one of six is not "nothing compared": the count shows it.
     let text = golden("basic.jsonl");
     let mut dropped = false;
@@ -96,6 +96,19 @@ fn one_snapshot_removed_still_passes_but_counts_one_fewer() {
     let (code, stdout, stderr) = run("onecut", &cut, &[]);
     assert_eq!(code, 0, "{stderr}");
     assert!(stdout.contains("5 L4"), "{stdout}");
+    // The dataset cannot know a snapshot is missing; the caller's count can.
+    for extra in [
+        &["--expect-books", "6"][..],
+        &["--expect-books", "6", "--candidate", "hl-exec"],
+    ] {
+        let (code, _, stderr) = run("onecut-expect", &cut, extra);
+        assert_eq!(code, 1, "{stderr}");
+        assert!(stderr.contains("compared 5 books, expected 6"), "{stderr}");
+        let (code, _, stderr) = run("whole-expect", &text, extra);
+        assert_eq!(code, 0, "{stderr}");
+    }
+    let (code, _, stderr) = run("bad-expect", &text, &["--expect-books", "x"]);
+    assert_eq!(code, 2, "{stderr}");
 }
 
 #[test]
