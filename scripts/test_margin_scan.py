@@ -167,6 +167,12 @@ class RuleTest(unittest.TestCase):
         self.assertFalse(ms.sz_ok("1.0001", 3))
         self.assertTrue(ms.sz_ok("25", 0))
         self.assertTrue(ms.sz_ok("0.50", 1))  # trailing zero is not a decimal
+        self.assertFalse(ms.sz_ok("0", 3))  # native: "Order has zero size."
+
+    def test_trigger_orders_are_exempt_from_min_value(self):
+        trig = {"a": 1, "b": True, "p": "1", "s": "1", "r": True, "t": {"trigger": {"isMarket": True, "triggerPx": "1", "tpsl": "tp"}}}
+        self.assertTrue(ms.exempt_from_min_value(ms.Leg("order", trig, None, None, "leg", 0, None, False, "na")))
+        self.assertFalse(ms.exempt_from_min_value(ms.Leg("order", order(), None, None, "leg", 0, None, False, "na")))
 
     def test_min_value(self):
         self.assertTrue(ms.below_min_value("9.99", "1"))
