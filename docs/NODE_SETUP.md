@@ -1,7 +1,9 @@
 # Running the reference `hl-node` (non-validator) for Project Two
 
-Status: plan, not yet run. No host exists; creating one needs Ahmed's approval
-(cost table at the end). Everything below is from the official
+Status: a node has run. Our Tokyo host wrote the mainnet blocks from height
+1232430001 that [bench/REPORT.md](bench/REPORT.md) uses, while it was catching
+up. The host is stopped; starting it again needs Ahmed's approval. No at-tip
+timing has been taken. Everything below is from the official
 [`hyperliquid-dex/node` README](https://github.com/hyperliquid-dex/node) (read
 2026-11-19) unless marked INFERENCE.
 
