@@ -109,6 +109,8 @@ INCOMPLETE=0
 TOOLS_FAILED=0
 PACK_END="" # uptime in s at which step 7 must be done
 WRAPUP=0
+STEP7_DONE=0 # 1 = step 7 came to its end, good or bad
+PROC=/proc   # the tests put their own there
 PACK_FAILED=0
 CURRENT_STEP=0
 SCHED_FILE=/run/systemd/shutdown/scheduled
@@ -308,6 +310,7 @@ halt() { # halt REASON : stop native, pack what exists, exit 3
   local reason="$1"
   say ""
   say "STOP CONDITION: $reason"
+  status "ATTENTION: stopped: $reason" > /dev/null
   if [ -d "$SESSION_DIR" ]; then
     printf '%s %s\n' "$(date -u +%FT%TZ)" "$reason" >> "$SESSION_DIR/STOPPED.txt"
   fi
@@ -1098,19 +1101,27 @@ catchup_wait() {
   fi
 }
 
+cpu_ticks() { # cpu_ticks PID : user and system ticks of this process, or empty when it is gone
+  { sed 's/^.*) //' "$PROC/${1:-none}/stat" 2> /dev/null | awk '{print $12 + $13}'; } || true
+}
 test_b() {
-  local pid c0 c1 w0 w1 h0 h1 tck r
+  local pid pid1 c0 c1 w0 w1 h0 h1 tck r cpu
   pid="$(native_pid)"
   tck="$(getconf CLK_TCK)"
-  c0="$(sed 's/^.*) //' "/proc/$pid/stat" | awk '{print $12 + $13}')"
+  c0="$(cpu_ticks "$pid")"
   w0="$(date +%s)"
   h0="$(last_height)"
   wait_min "$TEST_B_WINDOW_MIN" "test b window"
-  c1="$(sed 's/^.*) //' "/proc/$pid/stat" | awk '{print $12 + $13}')"
+  pid1="$(native_pid)"
+  c1="$(cpu_ticks "$pid")"
   w1="$(date +%s)"
   h1="$(last_height)"
-  r="$(sum_apply "$h0" "$h1")"
-  put test-b.txt "heights $h0 to $h1; apply_duration n and sum seconds: $r; native cpu seconds: $(((c1 - c0) / tck)); wall seconds: $((w1 - w0)); pid $pid" > /dev/null
+  r="$(sum_apply "$h0" "$h1")" || r="not summed"
+  if [ -n "$c0" ] && [ -n "$c1" ] && [ "$pid" = "$pid1" ]; then cpu=$(((c1 - c0) / tck)); else
+    cpu="unknown, native restarted in the window (pid ${pid:-none}, then ${pid1:-none})"
+    status "ATTENTION: test b: $cpu"
+  fi
+  put test-b.txt "heights $h0 to $h1; apply_duration n and sum seconds: $r; native cpu seconds: $cpu; wall seconds: $((w1 - w0)); pid $pid" > /dev/null
 }
 
 test_a_rest() {
@@ -1121,7 +1132,7 @@ test_a_rest() {
 step7() {
   WRAPUP=1
   step_begin 7 "Stop native, host record, check the recording, pack; then the aws agent copies and stops" "$B7"
-  if ((DRY == 0)); then PACK_END=$(($(uptime_s) + PACK_STOP_MIN * 60)); fi
+  if ((DRY == 0)); then PACK_END="${PACK_END:-$(($(uptime_s) + PACK_STOP_MIN * 60))}"; fi # a second go keeps the first one's end
   note "all of it inside ${PACK_STOP_MIN} min, enforced: what runs over is stopped and named as a failed pack"
   if ! check "stop native, at most ${STOP_WAIT_S} s" stop_native; then
     put pack.txt "native did not stop within ${STOP_WAIT_S} s: files may have changed while they were packed"
@@ -1137,12 +1148,15 @@ step7() {
   manual "leave the security group <SG> as it is; stop the machine <INSTANCE>; confirm it is stopped"
   manual "write hours run (this session's elapsed time is in steps.log) and the bill estimate in the spend record and the ledger"
   put steps.log "step 7 end $(date -u +%FT%TZ); session over"
+  STEP7_DONE=1
   say ""
   if ((PACK_FAILED == 1)); then
+    status "ATTENTION: PACK FAILED, see pack.txt"
     say "PACK FAILED: see the lines above. The raw files are still on this disk ($HL_HOME/data, $SESSION_DIR). Never delete the disk; run --only 7 again after the cause is fixed. The machine is on and billed."
     exit 4
   fi
   if ((INCOMPLETE == 1)); then
+    status "ATTENTION: RECORDING INCOMPLETE, see RECORDING.txt"
     say "RECORDING INCOMPLETE. Missing or not checked (all items: RECORDING.txt):"
     grep -E '^(MISSING|DIFFERS|NOT CHECKED)' "$SESSION_DIR/RECORDING.txt" | sed 's/^/    /' || true
   fi
@@ -1426,11 +1440,25 @@ tool_calls() { # tool_calls H0 H1 DEX_METAS BOOKS
 # ================= driver =================
 
 on_exit() {
-  local rc=$?
-  if ((rc != 0 && rc != 2 && rc != 5 && DRY == 0)); then
-    echo "session1.sh: ended with exit $rc during step $CURRENT_STEP. Native may still be running and the machine is still billed." >&2
+  local rc=$? step="$CURRENT_STEP" pack=0
+  if ((DRY == 1 || rc == 0)); then return 0; fi
+  # Died in a step, not ended by halt, a refusal or step 7 (they set STEP7_DONE or come before step 2): what
+  # was recorded is still checked and packed. In a subshell behind ||, so that set -e cannot end this too.
+  if ((STEP7_DONE == 0 && step >= 2)); then
+    if ((HALTED == 1)); then rc=3; else rc=1; fi
+    HALTED=1
+    status "ATTENTION: the script died with exit $rc in step $step (the error is above in run.log). Step 7 runs now: stop native, check, pack"
+    (step7) || pack=$?
+    status "ATTENTION: after the failure in step $step, step 7 ended with exit $pack (0 = packed)"
+    if ((pack != 0)); then rc=4; else STEP7_DONE=1; fi
+  elif ((STEP7_DONE == 1)); then
+    status "ended with exit $rc; step 7 ran"
+  fi
+  if ((STEP7_DONE == 0 && rc != 2)); then
+    echo "session1.sh: ended with exit $rc during step $step. Native may still be running and the machine is still billed." >&2
     echo "session1.sh: run 'host/session1.sh --i-have-ahmeds-yes --only 7' to stop native and pack, then hand the MANUAL lines to the aws agent." >&2
   fi
+  exit "$rc"
 }
 
 main() {
