@@ -128,7 +128,7 @@ impl HlExecEngine {
     /// address itself (every vault action of 1256340000 and 1256350000), so
     /// the vault owns the order. A `user` that differs from the vault, or an
     /// address that does not parse, has no recorded answer: `None`.
-    fn owner(&self, a: &UserAction<'_>) -> Option<User> {
+    fn owner(a: &UserAction<'_>) -> Option<User> {
         match (a.vault_address, a.user) {
             (None, u) => u.and_then(parse_user),
             (Some(v), None) => parse_user(v),
@@ -138,7 +138,7 @@ impl HlExecEngine {
     }
 
     fn plan(&self, a: &UserAction<'_>) -> Plan {
-        let Some(user) = self.owner(a) else {
+        let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
         };
         let v = a.action;
