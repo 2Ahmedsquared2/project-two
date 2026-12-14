@@ -36,7 +36,7 @@ fn block(e: &mut Engine, t_ms: u64, priority: u64) -> Vec<BookDiff> {
         user: User([1; 20]),
         orders: &o,
     };
-    e.execute_block(t_ms, &[act]).diffs.to_vec()
+    e.execute_block(t_ms, &[act]).diffs.clone()
 }
 
 fn queue(e: &Engine) -> Vec<u64> {
