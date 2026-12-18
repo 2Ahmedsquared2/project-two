@@ -227,7 +227,9 @@ first; the others are described below). How much goes depends on the observation
   same block, so the whole block goes (every node observation with that
   `block_number` and `block_time_ms`, and the public-WebSocket observations
   with that block time), and it counts as neither matched, node-only nor
-  ws-only.
+  ws-only. These observations do not name their hourly file, so whether the
+  strict pass read the files they came from is not checked; a `note:` on
+  stderr says so.
 
 The summary gains `strict_pass_applied`, `strict_drop_by_line`,
 `strict_dropped_observations` (node observations removed),
@@ -251,8 +253,11 @@ false and nothing was dropped.
 - by line only: a failure (scan-accepted or not) whose path does not end in
   `{YYYYMMDD}/{hour}` (run `hl-strict-pass` on the directory, or on files
   under their hourly names), two different paths for one date and hour (run
-  it over one root), or a listed line whose observation has another
-  `block_number` or `block_time_ms` (the wrong file or offset).
+  it over one root), a node observation from an hourly file that no `file` or
+  `failure` line names (the strict pass did not read it, so its torn lines are
+  not listed: run it over every hourly file of the capture), or a listed line
+  whose observation has another `block_number` or `block_time_ms` (the wrong
+  file or offset).
 
 **Failures the scan did not accept** (`scan_accepted` false). A line the scan
 refuses but the strict parse accepts is still stamped by `hl-capture`

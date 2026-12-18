@@ -107,16 +107,17 @@ pub fn apply_diffs(book: &mut Book, diffs: &[BookDiff]) -> usize {
 }
 
 /// One block through the hot path; returns (`ns`, checksum).
+///
+/// # Errors
+/// A line that does not decode: it has no time, not a time of 0.
 pub fn hot(
     line: &str,
     diffs: &[BookDiff],
     book: &mut Book,
     arena: Option<&mut [u8]>,
-) -> (u64, u64) {
+) -> Result<(u64, u64), hl_block::BlockError> {
     let t = Instant::now();
-    let Ok(block) = hl_block::decode_block(line) else {
-        return (0, 0);
-    };
+    let block = hl_block::decode_block(line)?;
     let acts: Vec<UserAction<'_>> = block.actions().map(UserAction::from_signed).collect();
     let applied = apply_diffs(book, diffs);
     if let Some(a) = arena {
@@ -129,7 +130,7 @@ pub fn hot(
         }
     }
     let ns = u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    (ns, u64::try_from(acts.len() + applied).unwrap_or(0))
+    Ok((ns, u64::try_from(acts.len() + applied).unwrap_or(0)))
 }
 
 /// Per-event summary across trials: event index -> sorted samples.

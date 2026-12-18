@@ -148,7 +148,10 @@ row.
   (`--require-mlock` on the bench host: RLIMIT_MEMLOCK must be unlimited, or
   the gate fails), load, prewarm (`--prewarm-passes`, default 2 full untimed
   passes); then `--window-blocks` blocks at the start of every counted pass
-  are warm-up.
+  are warm-up. A step passes only after it ran. A step the run did not ask for
+  (no `--core`, no `--require-mlock`, `--prewarm-passes 0`) is not a gate step:
+  `warm.txt` lists it as not requested or not required. A failed pin or
+  required mlock ends the run with exit 1 before the prewarm.
 - **Passes**: at least 5 counted passes (`--passes`, default 10), each with a
   fresh engine; worst case reported as the range of per-pass maxima. Pass
   order is fixed. Native is not alternated with ours: it ran each block once,
@@ -220,6 +223,13 @@ anyone.
 - Prewarm uses a different synthetic block set (seed 99) than the measured
   one (seed 11), so the measured blocks are never seen before; the book is
   reset after prewarm.
+- A trial prints its samples or none: a measured or prewarm set that is empty,
+  has a line that does not decode, a height with no native diffs, or a block
+  time other than its diffs' ends the trial with exit 1 and no CSV line.
+  `--prewarm 0` with a configuration that prewarms is a usage error (exit 2).
+- Each file's first block is height H + 1. H is 0, as `gen` writes it, unless
+  `--snapshot-height` (measured set) or `--prewarm-snapshot-height` (prewarm
+  set) gives another.
 - Reported per configuration: event 0, events 1-9, events 0..N-1 (p50, p90,
   p99, max over all trials' samples) plus per-trial `getrusage(RUSAGE_THREAD)`
   minor/major faults and involuntary switches over the measured window.

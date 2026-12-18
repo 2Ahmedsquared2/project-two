@@ -11,7 +11,8 @@ use hl_latency::{Observation, Source, StrictDropError, StrictFailures};
 use proptest::prelude::*;
 
 /// What hl-latency reads from `path`: drops the observation of line 0 of
-/// the file `(date, hour)` exactly when the path names that file.
+/// the file `(date, hour)` when the path names that file, and is `NotCovered`
+/// when it names another one.
 fn latency_key(path: &str, date: u32, hour: u8) -> Result<bool, StrictDropError> {
     let obs = Observation {
         source: Source::Node,
@@ -38,9 +39,10 @@ fn agree(path: &str) {
         Some((date, hour)) => {
             assert_eq!(latency_key(path, date, hour), Ok(true), "{path:?}");
             // Another hour of the same day is another file.
+            let hour = (hour + 1) % 24;
             assert_eq!(
-                latency_key(path, date, (hour + 1) % 24),
-                Ok(false),
+                latency_key(path, date, hour),
+                Err(StrictDropError::NotCovered { date, hour }),
                 "{path:?}"
             );
         }
