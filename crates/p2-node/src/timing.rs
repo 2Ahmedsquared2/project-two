@@ -127,16 +127,7 @@ pub fn run_passes<E: Engine>(
     if cfg.passes < 5 {
         return Err(TimingError::TooFewPasses(cfg.passes));
     }
-    if lines.len() != blocks.len() {
-        return Err(TimingError::Length {
-            lines: lines.len(),
-            blocks: blocks.len(),
-        });
-    }
-    validate(blocks, snapshot)?;
-    for _ in 0..cfg.prewarm_passes {
-        one_pass(new_engine(), lines, blocks, snapshot, cfg.window_blocks)?;
-    }
+    prewarm(new_engine, lines, blocks, snapshot, cfg)?;
     let mut passes = Vec::new();
     for _ in 0..cfg.passes {
         passes.push(one_pass(
@@ -152,6 +143,28 @@ pub fn run_passes<E: Engine>(
         passes,
         outputs_matched: (min, u64::try_from(blocks.len()).unwrap_or(u64::MAX)),
     })
+}
+
+/// Checks the input and runs only the `prewarm_passes` untimed passes, for a
+/// caller that reports the prewarm as a step of its own.
+pub fn prewarm<E: Engine>(
+    new_engine: &mut impl FnMut() -> E,
+    lines: &[String],
+    blocks: &[ReplayBlock],
+    snapshot: u64,
+    cfg: &TimingConfig,
+) -> Result<(), TimingError> {
+    if lines.len() != blocks.len() {
+        return Err(TimingError::Length {
+            lines: lines.len(),
+            blocks: blocks.len(),
+        });
+    }
+    validate(blocks, snapshot)?;
+    for _ in 0..cfg.prewarm_passes {
+        one_pass(new_engine(), lines, blocks, snapshot, cfg.window_blocks)?;
+    }
+    Ok(())
 }
 
 fn one_pass<E: Engine>(
