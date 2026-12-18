@@ -19,10 +19,14 @@
 //! people with `head` and `jq`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{BufRead, Write};
+use std::marker::PhantomData;
 
 use hl_book_ref::{BookSnapshot, Level, Lots, Oid, Px};
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeSeed, IgnoredAny, IntoDeserializer, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub mod action;
 pub mod convert;
@@ -234,6 +238,7 @@ impl Eq for RawJson {}
 /// One transaction as listed in the block (explorer `blockDetails` order,
 /// which is `HyperCore`'s execution order).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tx {
     /// Transaction time in ms since the Unix epoch, when the source gives one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,6 +256,7 @@ pub struct Tx {
 
 /// One block: its transactions and, when known, their per-order book effects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Block {
     /// Block height.
     pub height: u64,
@@ -274,6 +280,7 @@ pub struct Block {
 
 /// One resting order in an L4 level.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct L4Order {
     /// Order id.
     pub oid: u64,
@@ -286,6 +293,7 @@ pub struct L4Order {
 
 /// One L4 price level: its orders in queue order, front first.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct L4Level {
     /// Price in ticks.
     pub px_ticks: u64,
@@ -298,6 +306,7 @@ pub struct L4Level {
 
 /// Full per-order book of one asset after a block.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct L4Book {
     /// Height of the block this state follows.
     pub height: u64,
@@ -368,6 +377,7 @@ impl L4Book {
 
 /// One aggregated L2 level, as in the public `l2Book` (`px`, `sz`, `n`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct L2Level {
     /// Price in ticks.
     pub px_ticks: u64,
@@ -385,6 +395,7 @@ pub struct L2Level {
 
 /// Aggregated book of one asset after a block.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct L2Book {
     /// Height of the block this state is anchored to.
     pub height: u64,
@@ -393,7 +404,8 @@ pub struct L2Book {
     /// Source timestamp, ms (public `l2Book.time`), when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub time_ms: Option<u64>,
-    /// Levels per side the source returns at most (public `l2Book`: 20). When a
+    /// Levels per side the source returns at most (public `l2Book`: 20): at
+    /// least 1, and no side may hold more levels than this. When a
     /// side has exactly this many levels the book may continue beyond them, so
     /// the checker compares only the top `depth`. `None`: the whole book.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,6 +561,19 @@ pub enum RuleError {
         /// First out-of-order price.
         px_ticks: u64,
     },
+    /// An L2 record of depth 0 holds no level, so no book could differ from it.
+    #[error("depth 0 records no level to compare")]
+    ZeroDepth,
+    /// An L2 side holds more levels than the record's own `depth`.
+    #[error("{side} has {levels} levels, more than its depth {depth}")]
+    TooManyLevels {
+        /// `bids` or `asks`.
+        side: &'static str,
+        /// Levels on that side.
+        levels: usize,
+        /// The record's `depth`.
+        depth: u32,
+    },
     /// An audit decimal string disagrees with its integer.
     #[error("decimal {text:?} is not {units} units")]
     DecimalMismatch {
@@ -569,8 +594,8 @@ pub enum RuleError {
 
 /// The structural rules shared by [`Writer`] and [`Reader`]: contiguous
 /// heights, declared assets, books after their block (one per asset), sorted
-/// levels, decimal audit strings that match their integers, and representable
-/// L4 level totals.
+/// levels, an L2 `depth` that covers its levels, decimal audit strings that
+/// match their integers, and representable L4 level totals.
 #[derive(Debug)]
 struct Rules {
     assets: BTreeMap<u32, AssetMeta>,
@@ -655,7 +680,19 @@ impl Rules {
         }
         match book {
             BookState::L2(b) => {
+                if b.depth == Some(0) {
+                    return Err(RuleError::ZeroDepth);
+                }
                 for (side, levels) in [("bids", &b.bids), ("asks", &b.asks)] {
+                    if let Some(depth) = b.depth {
+                        if usize::try_from(depth).is_ok_and(|d| levels.len() > d) {
+                            return Err(RuleError::TooManyLevels {
+                                side,
+                                levels: levels.len(),
+                                depth,
+                            });
+                        }
+                    }
                     check_sorted(side, levels.iter().map(|l| l.px_ticks))?;
                     for l in levels {
                         audit(l.px.as_deref(), l.px_ticks, meta.max_price_decimals)?;
@@ -836,6 +873,59 @@ struct KindProbe {
     format_version: Option<u32>,
 }
 
+/// A non-header record line: the fields of `T` plus the `kind` tag, which
+/// [`KindProbe`] has already read. `T` denies unknown fields, so the tag is
+/// taken out of the map before `T` sees it. (serde's own tagged enums buffer
+/// the line, which a [`RawJson`] action cannot be read from.)
+struct Tagged<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Tagged<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RecordVisitor<T>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for RecordVisitor<T> {
+            type Value = Tagged<T>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a record object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(SkipKind(map))).map(Tagged)
+            }
+        }
+
+        deserializer.deserialize_map(RecordVisitor(PhantomData))
+    }
+}
+
+/// A map without its `kind` entry.
+struct SkipKind<A>(A);
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for SkipKind<A> {
+    type Error = A::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        while let Some(key) = self.0.next_key::<String>()? {
+            if key != "kind" {
+                return seed.deserialize(key.into_deserializer()).map(Some);
+            }
+            self.0.next_value::<IgnoredAny>()?;
+        }
+        Ok(None)
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.next_value_seed(seed)
+    }
+}
+
 enum Record {
     Block(Block),
     Book(BookState),
@@ -921,7 +1011,7 @@ impl<R: BufRead> Reader<R> {
             return match kind.as_str() {
                 "header" => Err(ReadError::DuplicateHeader { line: line_no }),
                 "block" => {
-                    let block: Block = parse(&line, line_no)?;
+                    let Tagged(block) = parse::<Tagged<Block>>(&line, line_no)?;
                     self.rules.block(&block).map_err(|source| ReadError::Rule {
                         line: line_no,
                         source,
@@ -929,12 +1019,14 @@ impl<R: BufRead> Reader<R> {
                     Ok(Some(Record::Block(block)))
                 }
                 "l2_book" => {
-                    let book = BookState::L2(parse(&line, line_no)?);
+                    let Tagged(book) = parse::<Tagged<L2Book>>(&line, line_no)?;
+                    let book = BookState::L2(book);
                     self.check_book(&book, line_no)?;
                     Ok(Some(Record::Book(book)))
                 }
                 "l4_book" => {
-                    let book = BookState::L4(parse(&line, line_no)?);
+                    let Tagged(book) = parse::<Tagged<L4Book>>(&line, line_no)?;
+                    let book = BookState::L4(book);
                     self.check_book(&book, line_no)?;
                     Ok(Some(Record::Book(book)))
                 }
