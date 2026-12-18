@@ -231,3 +231,106 @@ fn legs_rejected_inside_an_ok_action_take_no_oid() {
     assert_eq!(queue(&r, Side::Bid, 980), vec![(2, 100_000)]);
     assert_eq!(queue(&r, Side::Bid, 970), vec![(3, 100_000)]);
 }
+
+#[test]
+fn a_modify_rejected_for_tick_lot_is_not_counted_as_resolved() {
+    // Bug B8: `modify_old_resolved` counts old orders found and cancelled. A
+    // new leg that breaks the tick rule keeps the old order, so neither
+    // modify_old_* count moves; a modify that cancels still counts.
+    let mut r = Replayer::new(&assets(), ReplayConfig::default());
+    let modify = |px: &str| {
+        format!(
+            r#"{{"type":"modify","oid":"0x01","order":{{"a":0,"b":true,"p":"{px}","s":"1","r":false,"t":{{"limit":{{"tif":"Gtc"}}}},"c":"0x01"}}}}"#
+        )
+    };
+    r.apply_block(&block(
+        1,
+        vec![
+            tx("0xa", None, &order(0, true, "99", "1", "Gtc", Some("0x01"))),
+            tx("0xa", None, &modify("99.12345")),
+        ],
+    ));
+    assert_eq!(queue(&r, Side::Bid, 990), vec![(1, 100_000)]);
+    assert_eq!(r.stats().legs_invalid_tick_lot, 1);
+    assert_eq!(r.stats().modify_old_resolved, 0);
+    assert_eq!(r.stats().modify_old_unresolved, 0);
+
+    r.apply_block(&block(2, vec![tx("0xa", None, &modify("98"))]));
+    assert_eq!(queue(&r, Side::Bid, 990), vec![]);
+    assert_eq!(queue(&r, Side::Bid, 980), vec![(2, 100_000)]);
+    assert_eq!(r.stats().modify_old_resolved, 1);
+}
+
+#[test]
+fn a_modify_that_cancels_the_old_order_counts_even_if_the_new_one_does_not_rest() {
+    // The other side of B8: these modifies cancel the old order (the book
+    // rejects the crossing ALO; a trigger leg never reaches the book), so
+    // they stay counted.
+    let alo = r#"{"limit":{"tif":"Alo"}}"#;
+    let trigger = r#"{"trigger":{"isMarket":true,"triggerPx":"99","tpsl":"sl"}}"#;
+    for t in [alo, trigger] {
+        let mut r = Replayer::new(&assets(), ReplayConfig::default());
+        let modify = format!(
+            r#"{{"type":"modify","oid":"0x01","order":{{"a":0,"b":true,"p":"101","s":"1","r":false,"t":{t}}}}}"#
+        );
+        r.apply_block(&block(
+            1,
+            vec![
+                tx("0xb", None, &order(0, false, "101", "1", "Gtc", None)),
+                tx("0xa", None, &order(0, true, "99", "1", "Gtc", Some("0x01"))),
+                tx("0xa", None, &modify),
+            ],
+        ));
+        assert_eq!(queue(&r, Side::Bid, 990), vec![], "{t}");
+        assert_eq!(r.stats().modify_old_resolved, 1, "{t}");
+    }
+}
+
+#[test]
+fn self_trade_prevention_ignores_address_letter_case() {
+    // Bug B9: 0xab and 0xAB are the same address.
+    let mut r = Replayer::new(&assets(), ReplayConfig::default());
+    r.apply_block(&block(
+        1,
+        vec![
+            tx("0xab", None, &order(0, false, "101", "1", "Gtc", None)),
+            tx("0xAB", None, &order(0, true, "101", "1", "Gtc", None)),
+        ],
+    ));
+    assert_eq!(r.stats().fills, 0);
+    assert_eq!(r.stats().self_trade_cancels, 1);
+    assert_eq!(queue(&r, Side::Bid, 1010), vec![(2, 100_000)]);
+}
+
+#[test]
+fn cancel_and_modify_by_cloid_ignore_address_letter_case() {
+    // Bug B9, the cloid side: placed as 0xAB, modified as 0xab, cancelled as 0xAb.
+    let mut r = Replayer::new(&assets(), ReplayConfig::default());
+    let modify = r#"{"type":"modify","oid":"0x01","order":{"a":0,"b":true,"p":"98","s":"1","r":false,"t":{"limit":{"tif":"Gtc"}},"c":"0x02"}}"#;
+    r.apply_block(&block(
+        1,
+        vec![
+            tx(
+                "0xAB",
+                None,
+                &order(0, true, "99", "1", "Gtc", Some("0x01")),
+            ),
+            tx("0xab", None, modify),
+        ],
+    ));
+    assert_eq!(r.stats().modify_old_resolved, 1);
+    assert_eq!(queue(&r, Side::Bid, 990), vec![]);
+    for user in ["0xab", "0xAB"] {
+        assert_eq!(r.cloid_order(user, "0x02"), Some((0, Oid(2))), "{user}");
+    }
+    r.apply_block(&block(
+        2,
+        vec![tx(
+            "0xAb",
+            None,
+            r#"{"type":"cancelByCloid","cancels":[{"asset":0,"cloid":"0x02"}]}"#,
+        )],
+    ));
+    assert_eq!(r.stats().cancel_by_cloid_resolved, 1);
+    assert_eq!(r.book(0).unwrap().order_count(), 0);
+}

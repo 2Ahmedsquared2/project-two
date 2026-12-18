@@ -109,6 +109,7 @@ impl Side {
 
 /// A resting order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Order {
     /// Order id.
     pub oid: Oid,
@@ -122,7 +123,7 @@ pub struct Order {
 
 /// A per-order effect on the resting book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BookOp {
     /// An order comes to rest at the back of its price level.
     Insert(Order),

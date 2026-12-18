@@ -186,8 +186,9 @@ impl StrictFailures {
     /// Node observations with and without the three fields in one file, or
     /// with only some of them; two node observations of one line; and, by
     /// line only: a listed failure whose path does not end in a date and an
-    /// hour, two different paths for one date and hour, or an observation at
-    /// a listed line with another height or block time.
+    /// hour, two different paths for one date and hour, a node observation
+    /// from an hourly file the strict pass did not cover, or an observation
+    /// at a listed line with another height or block time.
     pub fn drop_from(
         &self,
         obs: Vec<Observation>,
@@ -226,8 +227,10 @@ impl StrictFailures {
     }
 
     /// Every listed failure with the hourly file its path names, after
-    /// checking that each hourly file has one path.
-    fn located_lines(&self) -> Result<Vec<Located<'_>>, StrictDropError> {
+    /// checking that each hourly file has one path. Also returns every
+    /// hourly file the pass covered: those and the files its `file` lines
+    /// name.
+    fn located_lines(&self) -> Result<(Vec<Located<'_>>, Covered), StrictDropError> {
         // One path per hourly file, or an offset names more than one line.
         let mut paths: BTreeMap<(u32, u8), &str> = BTreeMap::new();
         // Failure lines first: a clash is reported against the failure's
@@ -263,7 +266,7 @@ impl StrictFailures {
                 Entry::Occupied(_) => {}
             }
         }
-        Ok(listed)
+        Ok((listed, paths.into_keys().collect()))
     }
 
     fn apply_by_line(
@@ -271,7 +274,14 @@ impl StrictFailures {
         obs: Vec<Observation>,
         by_line: &BTreeMap<FileLineKey, usize>,
     ) -> Result<(Vec<Observation>, StrictDrop), StrictDropError> {
-        let listed = self.located_lines()?;
+        let (listed, covered) = self.located_lines()?;
+        // A file the pass did not read may hold torn lines nobody listed.
+        if let Some(&(date, hour, _)) = by_line
+            .keys()
+            .find(|&&(date, hour, _)| !covered.contains(&(date, hour)))
+        {
+            return Err(StrictDropError::NotCovered { date, hour });
+        }
 
         // Observations to remove: `torn` for scan-accepted failures,
         // `fallback` for the rest. A failure the scan did not accept gives
@@ -428,6 +438,9 @@ fn node_key(o: &Observation) -> Option<(u64, u64)> {
 /// A listed failure with the `(date, hour)` its path names.
 type Located<'a> = ((u32, u8), &'a ListedLine);
 
+/// The hourly files, `(date, hour)`, a strict pass read.
+type Covered = BTreeSet<(u32, u8)>;
+
 /// One line of the node's output: `(file_date, file_hour, line_offset)`.
 type FileLineKey = (u32, u8, u64);
 
@@ -571,6 +584,17 @@ pub enum StrictDropError {
         first: String,
         /// The other one.
         second: String,
+    },
+    /// Node observations come from an hourly file the strict pass did not
+    /// read, so their torn lines, if any, are not listed.
+    #[error(
+        "the strict pass did not cover {date}/{hour}, which node observations came from: run hl-strict-pass over every hourly file of the capture"
+    )]
+    NotCovered {
+        /// `file_date`.
+        date: u32,
+        /// `file_hour`.
+        hour: u8,
     },
     /// The observation at a listed line is not the block the failure names.
     #[error(
