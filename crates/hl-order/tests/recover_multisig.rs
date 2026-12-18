@@ -84,11 +84,8 @@ fn perp_deploy_l1_outer_and_inner() {
     assert!(inner.iter().all(Option::is_some));
 }
 
-/// A wrong hash recovers a different random address each time. The four inner
-/// signers of one deploy are signers of the same account, so a second recorded
-/// action of that account must name the same addresses; here the typed and L1
-/// examples differ in account, so instead check the L1 path is not accidentally
-/// the typed one: tampering with the wrapped action changes every inner signer.
+/// A wrong hash recovers a different random address each time, so changing one
+/// byte of the wrapped action must change every inner signer.
 #[test]
 fn tampered_payload_changes_inner_signers() {
     let good = run(PERP_DEPLOY);
