@@ -49,6 +49,7 @@ fn in_memory(bpath: &str, dpath: &str, snapshot: u64) -> (Vec<String>, Vec<Repla
 
 fn grids() -> Vec<AssetGrid> {
     vec![AssetGrid {
+        usdc_quote: false,
         asset: 0,
         coin: "BTC".into(),
         px_decimals: 1,
