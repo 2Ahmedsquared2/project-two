@@ -73,7 +73,7 @@ pub struct OrderReq {
     /// Size in lots.
     pub sz: Sz,
     /// Reduce-only flag. Needs position state: such a leg is answered
-    /// [`OrderStatus::Unsupported`] and the book is untouched.
+    /// [`OrderStatus::Unsupported`] and not placed.
     pub reduce_only: bool,
     /// Time in force.
     pub tif: Tif,
@@ -84,7 +84,8 @@ pub struct OrderReq {
     pub priority: u64,
     /// A rejection the driver found from the action and static asset
     /// metadata only (never from native's response), e.g. `TickSize`. The
-    /// leg gets this status, consumes no oid and does not touch the book.
+    /// leg gets this status, consumes no oid and does not touch the book; a
+    /// modify with it keeps the old order.
     pub pre_reject: Option<RejectReason>,
     /// The oid native assigned to this leg, when the driver knows it from
     /// native's response. Used ONLY for comparison: the engine always uses
@@ -214,9 +215,15 @@ pub enum OrderStatus {
     },
     /// A cancel succeeded (native `"success"`).
     Cancelled,
-    /// Rejected by a modelled rule; book unchanged by this leg.
+    /// Rejected by a modelled rule; nothing placed. The book is unchanged by
+    /// this leg, except that a modify refused only when placing (a post-only
+    /// order that would cross, an IOC with no match, a full level or book) has
+    /// already cancelled the old order, as native does.
     Rejected(RejectReason),
-    /// Needs state or rules the engine does not model; book unchanged.
+    /// Needs state or rules the engine does not model; nothing placed. The
+    /// book is unchanged by this leg, except that a modify into a reduce-only
+    /// or trigger order has cancelled the old order: native accepts nearly all
+    /// of those.
     Unsupported,
 }
 

@@ -24,8 +24,12 @@
 //! - cancel / cancelByCloid: the order must rest on that asset and belong to
 //!   the user.
 //! - modify: target missing -> rejected, nothing placed, no oid (sample:
-//!   "Cannot modify canceled or filled order", gap 0); else the old order is
-//!   removed and the new one placed with a new oid.
+//!   "Cannot modify canceled or filled order", gap 0). A new order that fails
+//!   the static checks -> rejected, the old order keeps its place, no oid.
+//!   Else the old order is removed and the new one placed with a new oid; when
+//!   the placing fails the old order stays removed. Native draws the same line
+//!   (532,496 refused modify legs in mainnet blocks
+//!   1256340000..=1256359999): see `Engine::modify`.
 //! - NOT modelled, answered `Unsupported` (the block cannot count): margin,
 //!   balances, reduce-only, trigger / TP-SL orders, open-order limits,
 //!   scheduleCancel, TWAP, EVM, every non-trading action, and anything native
@@ -157,6 +161,15 @@ pub struct Engine {
 }
 
 type CloidKey = (u32, User, Cloid);
+
+/// Why an order leg does not reach a book.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotAdmitted {
+    /// A static check failed: native spends no oid and changes nothing.
+    Refused(RejectReason),
+    /// Not modelled; native may well accept it.
+    Unsupported,
+}
 
 fn ix(b: u32) -> usize {
     usize::try_from(b).unwrap_or(usize::MAX)
@@ -495,32 +508,57 @@ impl Engine {
         }
     }
 
-    fn place(&mut self, user: User, o: &OrderReq, now: u64) -> OrderStatus {
+    /// The checks that need only the order itself: its book's index, or why
+    /// it never gets there. Changes nothing.
+    fn admit(&self, o: &OrderReq) -> Result<u32, NotAdmitted> {
         if let Some(r) = o.pre_reject {
-            self.no_oid(o.oid_hint);
-            return OrderStatus::Rejected(r);
+            return Err(NotAdmitted::Refused(r));
         }
-        // Native spends an oid on every leg past the static checks, whatever
-        // its outcome (our node's statuses: margin, spot balance, OI cap,
-        // min notional and too-many-orders rejects all carry fresh oids). A
-        // leg we do not model still takes its oid, so later oids in the
-        // block stay aligned; the block cannot count (`has_unsupported`).
         if o.reduce_only || o.tif == Tif::Other {
-            self.take_oid(o.oid_hint);
-            return OrderStatus::Unsupported;
+            return Err(NotAdmitted::Unsupported);
         }
         let Some(&b) = self.by_asset.get(&o.asset) else {
-            self.take_oid(o.oid_hint);
-            return OrderStatus::Unsupported;
+            return Err(NotAdmitted::Unsupported);
         };
         if o.sz.0 == 0 {
-            self.no_oid(o.oid_hint);
-            return OrderStatus::Rejected(RejectReason::ZeroSize);
+            return Err(NotAdmitted::Refused(RejectReason::ZeroSize));
         }
         if o.px.0 == 0 {
-            self.no_oid(o.oid_hint);
-            return OrderStatus::Rejected(RejectReason::ZeroPrice);
+            return Err(NotAdmitted::Refused(RejectReason::ZeroPrice));
         }
+        Ok(b)
+    }
+
+    fn place(&mut self, user: User, o: &OrderReq, now: u64) -> OrderStatus {
+        let admitted = self.admit(o);
+        self.place_admitted(user, o, now, admitted)
+    }
+
+    /// Place a leg given what [`Engine::admit`] said about it.
+    fn place_admitted(
+        &mut self,
+        user: User,
+        o: &OrderReq,
+        now: u64,
+        admitted: Result<u32, NotAdmitted>,
+    ) -> OrderStatus {
+        let b = match admitted {
+            Ok(b) => b,
+            Err(NotAdmitted::Refused(r)) => {
+                self.no_oid(o.oid_hint);
+                return OrderStatus::Rejected(r);
+            }
+            // Native spends an oid on every leg past the static checks,
+            // whatever its outcome (our node's statuses: margin, spot balance,
+            // OI cap, min notional and too-many-orders rejects all carry fresh
+            // oids). A leg we do not model still takes its oid, so later oids
+            // in the block stay aligned; the block cannot count
+            // (`has_unsupported`).
+            Err(NotAdmitted::Unsupported) => {
+                self.take_oid(o.oid_hint);
+                return OrderStatus::Unsupported;
+            }
+        };
         self.touch(b);
         let oid = self.take_oid(o.oid_hint);
         if self.oids.contains_key(&oid) {
@@ -705,6 +743,22 @@ impl Engine {
         }
     }
 
+    /// Check the new order on its own, cancel the old one, place the new one:
+    /// native's order of steps, so where the new order fails decides what
+    /// happens to the old one. From mainnet blocks 1256340000..=1256359999,
+    /// as old orders later seen alive / gone:
+    ///
+    /// - stays: zero size (proven, 2 / 0). Tick, lot and price 0 (likely: no
+    ///   case in the blocks, but the same kind of check).
+    /// - cancelled: post-only that would cross (proven, 0 / 258). Reasons the
+    ///   engine does not model, so it places where native refuses: spot
+    ///   balance (proven, 0 / 421), $10 minimum (likely, 0 / 5,202), margin
+    ///   (likely, 0 / 4).
+    /// - `Unsupported` (reduce-only, trigger): cancelled, because native
+    ///   accepts nearly all of these. That it also cancels when a reduce-only
+    ///   order would increase the position is a guess. Known gap: a modify
+    ///   that changes the reduce-only flag is refused and the old order stays
+    ///   (proven, 37 / 1), but the engine does not store that flag.
     fn modify(&mut self, user: User, m: &ModifyReq, now: u64) -> OrderStatus {
         if !self.by_asset.contains_key(&m.order.asset) {
             self.no_oid(m.order.oid_hint);
@@ -716,8 +770,11 @@ impl Engine {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Rejected(RejectReason::ModifyUnknownOrder);
         };
-        self.remove_resting(b, slot);
-        self.place(user, &m.order, now)
+        let admitted = self.admit(&m.order);
+        if !matches!(admitted, Err(NotAdmitted::Refused(_))) {
+            self.remove_resting(b, slot);
+        }
+        self.place_admitted(user, &m.order, now, admitted)
     }
 
     /// Undo the last block's book changes and apply `native` (the block's
