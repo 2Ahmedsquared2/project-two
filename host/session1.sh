@@ -609,7 +609,20 @@ preflight() {
   say "PREFLIGHT PASSED"
 }
 
-visor_signed() { LC_ALL=C timeout 20 gpg --batch --verify "$VISOR.asc" "$VISOR" 2>&1 < /dev/null; } # the check of docs/NODE_SETUP.md; prints what gpg says
+# The full fingerprint of the vendor's signing key (pub_key.asc of hyperliquid-dex/node). Read from the key file and from the
+# issuer of the signature on the vendor's binary host, 2026-12-18; the README prints none. The same one is on docs/bench/SESSION1.md.
+VENDOR_FPR=CF2C2EA3DC3E8F042A55FB6503254A9349F1820B
+visor_signed() { # the check of docs/NODE_SETUP.md; prints what gpg says. A good signature counts only with a VALIDSIG line of the vendor key
+  local out rc=0
+  out="$(LC_ALL=C timeout 20 gpg --batch --status-fd 1 --verify "$VISOR.asc" "$VISOR" 2>&1 < /dev/null)" || rc=$?
+  grep -v '^\[GNUPG:\]' <<< "$out" || true
+  if ((rc != 0)); then return "$rc"; fi
+  # VALIDSIG <signing key> <date> <stamp> <expiry> <version> <reserved> <algo> <hash> <class> <primary key>: either end is the vendor key
+  if ! awk -v f="$VENDOR_FPR" '$1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == f || $NF == f) { found = 1 } END { exit !found }' <<< "$out"; then
+    echo "gpg: a good signature, but not of the vendor key $VENDOR_FPR (no VALIDSIG line with it)"
+    return 1
+  fi
+}
 pf_visor() {
   local said
   if said="$(visor_signed)"; then pf_ok "signature of $VISOR: $(grep -m1 'Good signature' <<< "$said" || true)"
@@ -805,6 +818,7 @@ step2_signature() {
   local said
   if said="$(visor_signed)"; then put steps.log "signature of $VISOR: $(grep -m1 'Good signature' <<< "$said" || true)"; return 0; fi
   status "ATTENTION: REFUSED: the signature of $VISOR does not verify: $(tail -n1 <<< "$said"). Native was not started and nothing is recorded"
+  cmd_soft sudo "$here/tune.sh" --undo # step 1 tuned the host; step 7 does not run after a refusal, and tune.sh refuses to run again while its state is there
   refuse_session
 }
 

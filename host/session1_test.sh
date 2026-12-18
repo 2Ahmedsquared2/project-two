@@ -64,8 +64,13 @@ stub cargo 'exit 0'
 stub timedatectl '[ "$1" = show ] && echo "${T_SYNCED:-yes}"; exit 0'
 stub chronyc 'echo "System time     : ${T_OFFSET:-0.000012} seconds slow of NTP time"'
 # gpg --batch --verify FILE.asc FILE: bad when the home says so; a line in calls only when a test asks for it
+# A good signature also prints the status line of the vendor key, or the home's own validsig file instead, or none (no-validsig).
 stub gpg '[ -e "$HOME/gpg-log" ] && echo "gpg $*" >> "$HOME/calls"
-[ -s "$3" ] && [ -s "$4" ] && [ ! -e "$HOME/bad-sig" ] && echo "gpg: Good signature from test" >&2'
+for a; do sigf="$lastf"; lastf="$a"; done
+[ -s "$sigf" ] && [ -s "$lastf" ] && [ ! -e "$HOME/bad-sig" ] || exit 1
+echo "gpg: Good signature from test" >&2
+if [ -e "$HOME/validsig" ]; then cat "$HOME/validsig"; elif [ ! -e "$HOME/no-validsig" ]; then echo "[GNUPG:] VALIDSIG CF2C2EA3DC3E8F042A55FB6503254A9349F1820B 2026-12-18 1 0 4 0 22 10 00 CF2C2EA3DC3E8F042A55FB6503254A9349F1820B"; fi
+exit 0'
 stub uname 'if [ -n "$T_LINUX" ]; then echo Linux; else exec /usr/bin/uname "$@"; fi'
 stub pgrep 'exit 1'
 stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ ! -e "$HOME/unit-broken" ]'
@@ -1207,7 +1212,7 @@ expect "it is kept under another name" 0 0 older "$(cat "$b7/session1/hl-node.be
 v="$work/sig"; node_home sig; : > "$v/gpg-log"
 started() { T_LINUX=1 fn "$v" "$polls"'step1() { step_begin 1 x 1; '"$1"'; }; record_hash() { :; }; wait_sync() { :; }; native_pid() { echo 1; }; step3() { :; }; step4() { :; }; step5() { :; }; main --i-have-ahmeds-yes --port-3001-closed'; }
 out="$(started :)"; expect "a good signature: native starts" 0 $? "STEP7" "$out"
-[ "$(grep -n '^gpg --batch --verify .*/hl-visor.asc .*/hl-visor$' "$v/calls" | cut -d: -f1)" -lt "$(grep -n 'unit=visor-A' "$v/calls" | cut -d: -f1)" ] 2> /dev/null && ok "it is checked before the start" || bad "it is checked before the start: $(cat "$v/calls")"
+[ "$(grep -n '^gpg --batch --status-fd 1 --verify .*/hl-visor.asc .*/hl-visor$' "$v/calls" | cut -d: -f1)" -lt "$(grep -n 'unit=visor-A' "$v/calls" | cut -d: -f1)" ] 2> /dev/null && ok "it is checked before the start" || bad "it is checked before the start: $(cat "$v/calls")"
 for how in 'echo BAD > "$HOME/bad-sig"' 'rm "$HOME/hl-visor.asc"'; do
   rm -rf "$v/session1" "$v/calls" "$v/bad-sig"; echo x > "$v/hl-visor.asc"
   out="$(started "$how")"; rc=$?
@@ -1237,5 +1242,45 @@ fn "$n7" 'ln() { return 1; }; link_state_before; link_new_states' > /dev/null
 for f in 10000 20000; do
   [ -s "$st/$f.rmp" ] && cmp -s "$st/$f.rmp" "$n7/session1/abci/$f.rmp" && ok "also when it has to be copied ($f)" || bad "also when it has to be copied ($f)"
 done
+
+# Round 3 notes N1 to N3, and the page lines of round 2's S3 and S5.
+vfpr=CF2C2EA3DC3E8F042A55FB6503254A9349F1820B
+other=1111111111111111111111111111111111111111
+page="$here/../docs/bench/SESSION1.md"
+pagetext="$(tr '\n' ' ' < "$page")"
+[ "$(grep -c "$vfpr" "$script")" -ge 1 ] && ok "N1: the script holds the vendor key's full fingerprint" || bad "N1: the script holds the vendor key's full fingerprint"
+[ "$(grep -c "$vfpr" "$page")" -ge 1 ] && ok "N1: the page holds the same fingerprint" || bad "N1: the page holds the same fingerprint"
+fpcase() { # fpcase NUM LABEL pass|refuse VALIDSIG-ARGS|NONE
+  node_home "fp$1"
+  if [ "$4" = NONE ]; then : > "$work/fp$1/no-validsig"; else echo "[GNUPG:] VALIDSIG $4" > "$work/fp$1/validsig"; fi
+  out="$(fn "$work/fp$1" preflight)"; rc=$?
+  if [ "$3" = pass ]; then expect "N1: preflight, $2" 0 "$rc" "PREFLIGHT PASSED" "$out"
+  else
+    pf_refuses "N1: $2" "signature" "$out" $rc
+    expect "N1: it says the key is not the vendor's" 0 0 "not .*vendor key" "$out"
+  fi
+}
+fpcase 1 "a good signature of another key" refuse "$other 2026-12-18 1 0 4 0 22 10 00 $other"
+fpcase 2 "no VALIDSIG line at all" refuse NONE
+fpcase 3 "the vendor fingerprint only in a date field" refuse "$other $vfpr 1 0 4 0 22 10 00 $other"
+fpcase 4 "only a prefix of the fingerprint" refuse "${vfpr%????????} 2026-12-18 1 0 4 0 22 10 00 ${vfpr%????????}"
+fpcase 5 "a signing subkey of the vendor key (primary at the end)" pass "$other 2026-12-18 1 0 4 0 22 10 00 $vfpr"
+fpcase 6 "the vendor key itself" pass "$vfpr 2026-12-18 1 0 4 0 22 10 00 $vfpr"
+# Step 2 with another key's good signature: refused, and N3: the tune is put back before the refusal.
+v2="$work/fpr2"; node_home fpr2; echo "[GNUPG:] VALIDSIG $other 2026-12-18 1 0 4 0 22 10 00 $other" > "$v2/validsig"
+mkdir -p "$v2/host"; printf '#!/bin/sh\necho "tune $*" >> "$HOME/calls"\n' > "$v2/host/tune.sh"; chmod +x "$v2/host/tune.sh"
+out="$(T_LINUX=1 fn "$v2" 'here="$HOME/host"; '"$polls"'step1() { step_begin 1 x 1; :; }; record_hash() { :; }; wait_sync() { :; }; native_pid() { echo 1; }; step3() { :; }; step4() { :; }; step5() { :; }; main --i-have-ahmeds-yes --port-3001-closed')"; rc=$?
+expect "N1: a good signature of another key refuses in step 2" 2 "$rc" "REFUSED.*signature of .*hl-visor" "$out"
+refute "N1: native is not started" "unit=visor-A" "$(cat "$v2/calls")"
+expect "N3: the refusal puts the tune back" 0 0 "^tune --undo$" "$(cat "$v2/calls")"
+[ "$(grep -c '^tune --undo$' "$v2/calls")" = 1 ] && ok "N3: once" || bad "N3: once"
+refute "N3: step 7 did not run" "STEP7" "$out"
+expect "N2: the page says to fetch hl-visor and its signature together" 0 0 "hl-visor.asc together\|together.*hl-visor.asc" "$pagetext"
+expect "N2: with the command for the signature" 0 0 "binaries.hyperliquid.xyz/Mainnet/hl-visor.asc" "$pagetext"
+expect "N2: and for the key" 0 0 "hyperliquid-dex/node/.*pub_key.asc" "$pagetext"
+expect "N1: the page says the VALIDSIG line is compared" 0 0 "VALIDSIG" "$pagetext"
+expect "N3: the page says a refusal in step 2 puts the tune back" 0 0 "refus.*tune.sh --undo\|tune.sh --undo.*refus" "$pagetext"
+expect "S3: the page names the left-over tune state" 0 0 "p2-tune.state" "$pagetext"
+expect "S5: the page says native runs as a user that could become root" 0 0 "become root" "$pagetext"
 
 exit "$fail"
