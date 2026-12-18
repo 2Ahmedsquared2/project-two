@@ -64,11 +64,12 @@ stub cargo 'exit 0'
 stub timedatectl '[ "$1" = show ] && echo "${T_SYNCED:-yes}"; exit 0'
 stub chronyc 'echo "System time     : ${T_OFFSET:-0.000012} seconds slow of NTP time"'
 # gpg --batch --verify FILE.asc FILE: bad when the home says so; a line in calls only when a test asks for it
-# A good signature also prints the status line of the vendor key, or the home's own validsig file instead, or none (no-validsig).
+# A good signature also prints a GOODSIG line (not with no-goodsig) and the status line of the vendor key, or the home's own validsig file instead, or none (no-validsig).
 stub gpg '[ -e "$HOME/gpg-log" ] && echo "gpg $*" >> "$HOME/calls"
 for a; do sigf="$lastf"; lastf="$a"; done
 [ -s "$sigf" ] && [ -s "$lastf" ] && [ ! -e "$HOME/bad-sig" ] || exit 1
 echo "gpg: Good signature from test" >&2
+[ -e "$HOME/no-goodsig" ] || echo "[GNUPG:] GOODSIG 0123456789ABCDEF test"
 if [ -e "$HOME/validsig" ]; then cat "$HOME/validsig"; elif [ ! -e "$HOME/no-validsig" ]; then echo "[GNUPG:] VALIDSIG CF2C2EA3DC3E8F042A55FB6503254A9349F1820B 2026-12-18 1 0 4 0 22 10 00 CF2C2EA3DC3E8F042A55FB6503254A9349F1820B"; fi
 exit 0'
 stub uname 'if [ -n "$T_LINUX" ]; then echo Linux; else exec /usr/bin/uname "$@"; fi'
@@ -1266,6 +1267,18 @@ fpcase 3 "the vendor fingerprint only in a date field" refuse "$other $vfpr 1 0 
 fpcase 4 "only a prefix of the fingerprint" refuse "${vfpr%????????} 2026-12-18 1 0 4 0 22 10 00 ${vfpr%????????}"
 fpcase 5 "a signing subkey of the vendor key (primary at the end)" pass "$other 2026-12-18 1 0 4 0 22 10 00 $vfpr"
 fpcase 6 "the vendor key itself" pass "$vfpr 2026-12-18 1 0 4 0 22 10 00 $vfpr"
+# G2: a VALIDSIG of the vendor key without a GOODSIG line (an expired or revoked key) is refused.
+node_home fpg; : > "$work/fpg/no-goodsig"
+out="$(fn "$work/fpg" preflight)"; rc=$?
+pf_refuses "G2: VALIDSIG of the vendor key but no GOODSIG line" "signature" "$out" $rc
+expect "G2: it says there is no GOODSIG line" 0 0 "GOODSIG" "$out"
+# G1: every command of the page's fetch block runs as the node user, in its home
+fetchlines="$(grep -E '^[[:space:]]+(sudo .*)?(LC_ALL=C )?(curl|gpg|chmod) ' "$page" | grep -E 'binaries.hyperliquid|pub_key.asc|hl-visor' || true)"
+[ -n "$fetchlines" ] && ok "G1: the page has a fetch block" || bad "G1: the page has a fetch block"
+nouser="$(grep -vE '^[[:space:]]+sudo -u <NODE_USER> -H ' <<< "$fetchlines" || true)"
+[ -z "$nouser" ] && ok "G1: every fetch line has sudo -u <NODE_USER> -H" || bad "G1: a fetch line has no user prefix: $nouser"
+expect "G1: the fetch writes into <NODE_HOME>" 0 0 "curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor -o <NODE_HOME>/hl-visor" "$pagetext"
+expect "G1: hl-visor is made executable" 0 0 "chmod a+x <NODE_HOME>/hl-visor" "$pagetext"
 # Step 2 with another key's good signature: refused, and N3: the tune is put back before the refusal.
 v2="$work/fpr2"; node_home fpr2; echo "[GNUPG:] VALIDSIG $other 2026-12-18 1 0 4 0 22 10 00 $other" > "$v2/validsig"
 mkdir -p "$v2/host"; printf '#!/bin/sh\necho "tune $*" >> "$HOME/calls"\n' > "$v2/host/tune.sh"; chmod +x "$v2/host/tune.sh"

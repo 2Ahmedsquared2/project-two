@@ -90,14 +90,16 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
    fails with BAD signature although it is genuine:
 
    ```
-   curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor -o hl-visor
-   curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor.asc -o hl-visor.asc
-   curl -sSf https://raw.githubusercontent.com/hyperliquid-dex/node/main/pub_key.asc -o pub_key.asc
-   gpg --import pub_key.asc
-   LC_ALL=C gpg --batch --status-fd 1 --verify hl-visor.asc hl-visor
+   sudo -u <NODE_USER> -H curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor -o <NODE_HOME>/hl-visor
+   sudo -u <NODE_USER> -H curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor.asc -o <NODE_HOME>/hl-visor.asc
+   sudo -u <NODE_USER> -H curl -sSf https://raw.githubusercontent.com/hyperliquid-dex/node/main/pub_key.asc -o <NODE_HOME>/pub_key.asc
+   sudo -u <NODE_USER> -H chmod a+x <NODE_HOME>/hl-visor
+   sudo -u <NODE_USER> -H gpg --import <NODE_HOME>/pub_key.asc
+   sudo -u <NODE_USER> -H env LC_ALL=C gpg --batch --status-fd 1 --verify <NODE_HOME>/hl-visor.asc <NODE_HOME>/hl-visor
    ```
 
-   The script does not take any key of the keyring: it needs a `VALIDSIG` line
+   The script does not take any key of the keyring: it needs a `GOODSIG` line (an
+   expired or revoked key gives none) and a `VALIDSIG` line
    with the vendor key's full fingerprint, `CF2C2EA3DC3E8F042A55FB6503254A9349F1820B`
    (the same constant is in `host/session1.sh`). The vendor's README prints no
    fingerprint. It was read from `pub_key.asc` and from the signer named in

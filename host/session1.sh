@@ -612,11 +612,16 @@ preflight() {
 # The full fingerprint of the vendor's signing key (pub_key.asc of hyperliquid-dex/node). Read from the key file and from the
 # issuer of the signature on the vendor's binary host, 2026-12-18; the README prints none. The same one is on docs/bench/SESSION1.md.
 VENDOR_FPR=CF2C2EA3DC3E8F042A55FB6503254A9349F1820B
-visor_signed() { # the check of docs/NODE_SETUP.md; prints what gpg says. A good signature counts only with a VALIDSIG line of the vendor key
+visor_signed() { # the check of docs/NODE_SETUP.md; prints what gpg says. A good signature counts only with a GOODSIG line and a VALIDSIG line of the vendor key
   local out rc=0
   out="$(LC_ALL=C timeout 20 gpg --batch --status-fd 1 --verify "$VISOR.asc" "$VISOR" 2>&1 < /dev/null)" || rc=$?
   grep -v '^\[GNUPG:\]' <<< "$out" || true
   if ((rc != 0)); then return "$rc"; fi
+  # GOODSIG: gpg prints VALIDSIG for an expired or revoked key too, but GOODSIG only for a key that is still good
+  if ! awk '$1 == "[GNUPG:]" && $2 == "GOODSIG" { found = 1 } END { exit !found }' <<< "$out"; then
+    echo "gpg: no GOODSIG line (an expired or revoked key signs this)"
+    return 1
+  fi
   # VALIDSIG <signing key> <date> <stamp> <expiry> <version> <reserved> <algo> <hash> <class> <primary key>: either end is the vendor key
   if ! awk -v f="$VENDOR_FPR" '$1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == f || $NF == f) { found = 1 } END { exit !found }' <<< "$out"; then
     echo "gpg: a good signature, but not of the vendor key $VENDOR_FPR (no VALIDSIG line with it)"
