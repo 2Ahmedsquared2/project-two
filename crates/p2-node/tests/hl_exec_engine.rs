@@ -161,6 +161,40 @@ fn resync_knows_no_cloid_and_no_oid_that_did_not_rest() {
     assert_eq!(d[0].oid, 1);
 }
 
+/// After a resync the engine does not know the cloids of the orders native's
+/// diffs added, so a modify by cloid that it refuses may only mean "cloid
+/// unknown": the block is Unsupported, as for cancelByCloid. A modify by oid
+/// stays decided.
+#[test]
+fn modify_by_cloid_after_a_resync_is_unsupported_not_refused() {
+    let mut e = engine();
+    let cloid = "0x0000000000000000000000000000abcd";
+    let mut o = order(true, "100000", "0.01", "Gtc");
+    o["orders"][0]["c"] = json!(cloid);
+    let (_, native) = run(&mut e, A, &o);
+    e.resync(5, &native);
+    let (r, _) = run(&mut e, A, &modify(&json!(cloid), "99000", "0.01", "Alo"));
+    assert_eq!(r, ActionResult::Unsupported);
+    // By oid the order is known, so the same modify is answered.
+    let (r, _) = run(&mut e, A, &modify(&json!(0), "99000", "0.01", "Alo"));
+    assert_eq!(r, ok_default());
+}
+
+#[test]
+fn batch_modify_by_cloid_after_a_resync_is_unsupported_not_refused() {
+    let mut eng = engine();
+    let cloid = "0x0000000000000000000000000000abcd";
+    let mut placed = order(true, "100000", "0.01", "Gtc");
+    placed["orders"][0]["c"] = json!(cloid);
+    let (_, native) = run(&mut eng, A, &placed);
+    eng.resync(5, &native);
+    let leg = modify(&json!(cloid), "99000", "0.01", "Alo");
+    let batch =
+        json!({"type":"batchModify","modifies":[{"oid": leg["oid"], "order": leg["order"]}]});
+    let (res, _) = run(&mut eng, A, &batch);
+    assert_eq!(res, ActionResult::Unsupported);
+}
+
 #[test]
 fn statuses_echo_cloid_and_print_whole_sizes_like_native() {
     let mut e = engine();
