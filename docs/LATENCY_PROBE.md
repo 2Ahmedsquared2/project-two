@@ -227,7 +227,9 @@ first; the others are described below). How much goes depends on the observation
   same block, so the whole block goes (every node observation with that
   `block_number` and `block_time_ms`, and the public-WebSocket observations
   with that block time), and it counts as neither matched, node-only nor
-  ws-only.
+  ws-only. These observations do not name their hourly file, so whether the
+  strict pass read the files they came from is not checked; a `note:` on
+  stderr says so.
 
 The summary gains `strict_pass_applied`, `strict_drop_by_line`,
 `strict_dropped_observations` (node observations removed),
@@ -251,8 +253,11 @@ false and nothing was dropped.
 - by line only: a failure (scan-accepted or not) whose path does not end in
   `{YYYYMMDD}/{hour}` (run `hl-strict-pass` on the directory, or on files
   under their hourly names), two different paths for one date and hour (run
-  it over one root), or a listed line whose observation has another
-  `block_number` or `block_time_ms` (the wrong file or offset).
+  it over one root), a node observation from an hourly file that no `file` or
+  `failure` line names (the strict pass did not read it, so its torn lines are
+  not listed: run it over every hourly file of the capture), or a listed line
+  whose observation has another `block_number` or `block_time_ms` (the wrong
+  file or offset).
 
 **Failures the scan did not accept** (`scan_accepted` false). A line the scan
 refuses but the strict parse accepts is still stamped by `hl-capture`
@@ -313,10 +318,37 @@ it is reported as a `rotation` line on stderr (`late_lines`,
 `post_rotation_lines`; leave those block numbers out of percentiles. The
 `rescans` counter is the reader's one walk plus the scout's.
 
+When several newer files exist, they are read one after the other, oldest
+first. A look that fails while a file is followed (a directory that cannot be
+listed, a newer file that cannot be opened) is counted in `look_errors`, shown
+once on stderr as a `look_error` line and tried again at the next look; capture
+goes on. Each directory and each file gets three tries of its own, at least
+`--rescan-ms` apart; later files wait for them, and then one that opens is
+taken. Each file left out is named on a `file_skipped` line and counted in
+`files_skipped`, and so is every newer file that was seen but not started when
+the run ends, also one that only waited its turn. A directory that is listed
+again and then fails again is named again, with three new tries. Directories
+that keep failing in turn hold the next file back for eight looks at most; it
+is taken at the ninth, and files hidden in them may then be missed.
+
+- `files_skipped` above 0: the run has a hole, or ended before it reached the
+  last hours.
+- `files_skipped` 0 and `look_errors` above 0: check the `look_error` lines. The
+  files in a directory that could not be listed are unknown and in no other
+  counter. If the directory becomes readable after a later hour was taken, they
+  are still not read.
+
+If `--out` ends in a partial line (a run killed in the middle of a record), the
+next run ends that line before it appends and says so with `out_partial_line`
+on stderr; `hl-latency` still refuses the partial line. For this an `--out`
+file that is not empty must be readable as well as writable, or the run ends at
+the start with exit code 1.
+
 Counters at exit (stderr, one JSON object): `lines`, `written`, `ring_dropped`,
 `bad_lines`, `oversized_lines`, `scan_fallbacks`, `height_breaks`,
 `height_repeats`, `height_gaps`, `height_backwards`, `rotations`,
-`post_rotation_lines`, `rescans`, `reads`, `stop_signal`.
+`post_rotation_lines`, `rescans`, `look_errors`, `files_skipped`, `reads`,
+`stop_signal`.
 `WsFilter` drops the first `l2Book`/`trades` frame per coin after each
 (re)connect and counts malformed frames, including `l2Book`/`trades` frames
 whose coin is missing, null, empty, not a string or (for `trades`) not the

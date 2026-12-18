@@ -64,7 +64,12 @@ fn replay_null_engine_reports_coverage_and_writes_outputs() {
         assert!(out.join(f).exists(), "{f}");
     }
     let warm = std::fs::read_to_string(out.join("warm.txt")).unwrap();
-    assert!(warm.contains("pin passed"), "{warm}");
+    let pin = if cfg!(target_os = "linux") {
+        "pin passed"
+    } else {
+        "pin not requested"
+    };
+    assert!(warm.contains(pin), "{warm}");
     assert!(warm.contains("mlockall"), "{warm}");
     std::fs::remove_dir_all(out).unwrap();
 }

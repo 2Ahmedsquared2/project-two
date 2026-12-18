@@ -439,6 +439,34 @@ fn an_l2_book_without_depth_is_the_whole_book() {
     assert!(matches!(d.field, Field::ExtraLevel { .. }), "{d:?}");
 }
 
+/// The dataset itself is wrong, so the checker must say so instead of reporting
+/// "ok" or blaming the candidate.
+#[test]
+fn a_dataset_that_cannot_be_compared_is_a_read_error() {
+    let no_ops = header_and_block("").replace("\"ops\"", "\"opps\"");
+    let l4 = r#"{"kind":"l4_book","height":1,"asset":0,"bids":[],"asks":[]}"#;
+    let two = r#"{"px_ticks":100,"sz_lots":6,"n":2},{"px_ticks":99,"sz_lots":7,"n":1}"#;
+    for text in [
+        format!("{no_ops}{l4}\n"),
+        format!(
+            "{}{}\n",
+            header_and_block(THREE_BIDS),
+            l2_line(1, Some(0), "", "")
+        ),
+        format!(
+            "{}{}\n",
+            header_and_block(THREE_BIDS),
+            l2_line(1, Some(1), two, "")
+        ),
+    ] {
+        let result = check(reader(text.clone().into_bytes()), |_| Book::new());
+        assert!(
+            matches!(result, Err(CheckError::Read(_))),
+            "{text}{result:?}"
+        );
+    }
+}
+
 #[test]
 fn an_l2_order_count_divergence_is_caught() {
     let text = format!(
