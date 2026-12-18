@@ -10,6 +10,7 @@ use hl_node_convert::node::{BlockBatches, BookDiff, NodeError};
 use serde_json::Value;
 
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
+use crate::source::{Source, SourceError};
 
 /// Native `node_raw_book_diffs` (one batch per block) keyed by height.
 pub fn load_native_diffs<R: BufRead>(
@@ -405,6 +406,28 @@ impl Replay {
         validate(blocks, snapshot)?;
         let mut r = Replay::starting_at(snapshot);
         for b in blocks {
+            let acts = b.user_actions();
+            let out = engine.execute_block_bundled(
+                b.block.time_ns,
+                &acts,
+                &crate::engine::bundle_lens(&b.block),
+            );
+            r.record(b, &out, engine);
+        }
+        Ok(r)
+    }
+
+    /// [`Replay::run`] over a [`Source`] the caller has already checked
+    /// (a scanned [`crate::source::Files`]); reads one block at a time.
+    pub fn run_from<E: Engine>(
+        engine: &mut E,
+        src: &dyn Source,
+        snapshot: u64,
+    ) -> Result<Self, SourceError> {
+        let mut r = Replay::starting_at(snapshot);
+        for item in src.open()? {
+            let item = item?;
+            let b: &ReplayBlock = &item.rb;
             let acts = b.user_actions();
             let out = engine.execute_block_bundled(
                 b.block.time_ns,

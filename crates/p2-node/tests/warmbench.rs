@@ -34,7 +34,7 @@ fn synthetic_diffs_build_the_book() {
     let mut book = Book::new();
     let mut n = 0;
     for h in 1..=20u64 {
-        n += apply_diffs(&mut book, &diffs[&h].1);
+        n += apply_diffs(&mut book, &diffs[&h].1).unwrap();
     }
     assert_eq!(n, 80);
     assert_eq!(book.order_count(), 80);
@@ -52,4 +52,11 @@ fn summary_rows() {
     assert_eq!(cols[3], "2");
     assert_eq!(cols[4], "100");
     assert_eq!(*cols.last().unwrap(), "300");
+}
+
+#[test]
+fn no_samples_is_not_a_zero() {
+    let s = summarize("cold", &[vec![100]], 1);
+    let row = s.lines().find(|l| l.contains("events 1-9")).unwrap();
+    assert!(row.contains("not measured"), "{s}");
 }
