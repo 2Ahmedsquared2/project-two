@@ -360,6 +360,30 @@ impl HlExecEngine {
         }
     }
 
+    /// One leg; a success is `default` whatever it placed (2,068 of 2,087
+    /// recorded), a refusal is an action-level error.
+    fn single_modify_json(&self, legs: &[ModifyReq], st: &[OrderStatus]) -> Option<Value> {
+        match (legs.first(), st.first()) {
+            (Some(_), Some(OrderStatus::Placed { .. })) if legs.len() == 1 => {
+                Some(json!({"status": "ok", "response": {"type": "default"}}))
+            }
+            (Some(l), Some(OrderStatus::Rejected(r)))
+                if legs.len() == 1 && !self.cloid_target_lost(&l.target) =>
+            {
+                self.grid(l.order.asset)
+                    .and_then(|g| modify_refusal(g, *r))
+                    .map(|e| json!({"status": "err", "response": e}))
+            }
+            _ => None,
+        }
+    }
+
+    /// After a resync the cloids of orders native's diffs added are unknown,
+    /// so a refusal of a cloid target may only mean "cloid unknown".
+    fn cloid_target_lost(&self, target: &OrderRef) -> bool {
+        self.cloids_lossy && matches!(target, OrderRef::Cloid(_))
+    }
+
     /// `{"oid": <number or cloid string>, "order": <leg>}`; a modify carries
     /// no grouping, so no priority fee.
     fn modify_leg(&self, m: &Value, ctx: Ctx) -> Option<ModifyReq> {
@@ -992,30 +1016,23 @@ impl HlExecEngine {
                     .iter()
                     .zip(st)
                     .map(|(l, s)| {
-                        let lost = self.cloids_lossy && matches!(l.target, OrderRef::Cloid(_));
-                        if lost && matches!(s, OrderStatus::Rejected(_)) {
+                        if self.cloid_target_lost(&l.target) && matches!(s, OrderStatus::Rejected(_)) {
                             return None;
                         }
                         self.leg_json(None, l.asset, *s, Ctx::Cancel)
                     })
                     .collect::<Option<Vec<_>>>()
                     .map(|s| json!({"status": "ok", "response": {"type": ty, "data": {"statuses": s}}})),
-                // One leg; a success is `default` whatever it placed (2,068 of
-                // 2,087 recorded), a refusal is an action-level error.
-                Plan::Modify(_, legs, false) => match (legs.first(), st.first()) {
-                    (Some(_), Some(OrderStatus::Placed { .. })) if legs.len() == 1 => {
-                        Some(json!({"status": "ok", "response": {"type": "default"}}))
-                    }
-                    (Some(l), Some(OrderStatus::Rejected(r))) if legs.len() == 1 => self
-                        .grid(l.order.asset)
-                        .and_then(|g| modify_refusal(g, *r))
-                        .map(|e| json!({"status": "err", "response": e})),
-                    _ => None,
-                },
+                Plan::Modify(_, legs, false) => self.single_modify_json(legs, st),
                 Plan::Modify(_, legs, true) => legs
                     .iter()
                     .zip(st)
-                    .map(|(l, s)| self.leg_json(Some(&l.order), l.order.asset, *s, Ctx::BatchModify))
+                    .map(|(l, s)| {
+                        if self.cloid_target_lost(&l.target) && matches!(s, OrderStatus::Rejected(_)) {
+                            return None;
+                        }
+                        self.leg_json(Some(&l.order), l.order.asset, *s, Ctx::BatchModify)
+                    })
                     .collect::<Option<Vec<_>>>()
                     .map(|s| json!({"status": "ok", "response": {"type": "order", "data": {"statuses": s}}})),
             };
