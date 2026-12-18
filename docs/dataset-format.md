@@ -261,11 +261,12 @@ Rules:
 3. **Missing heights.** A height in the status stream but not the diff stream
    is an empty block with the status time, including after the final diff.
    Both streams are consumed to EOF; malformed status suffixes are errors.
-   A height in neither is an empty block counted as `gap_blocks`;
-   `--no-gaps` makes it an error, including gaps before trailing status blocks.
-   A run of more than 5,000,000 missing heights (about four days) is an error
-   too, since it means a corrupt `block_number` or far-apart inputs;
-   `--max-gap N` changes the limit. A `new` diff or seed order of size 0 is an
+   A height in neither is an error by default (strict mode), including gaps
+   before trailing status blocks. `--allow-gaps` (lenient mode) fills it with an
+   empty block counted as `gap_blocks`. The stats print which `mode` ran.
+   With `--allow-gaps`, a run of more than 5,000,000 missing heights (about four
+   days) is an error too, since it means a corrupt `block_number` or far-apart
+   inputs; `--max-gap N` changes the limit. A `new` diff or seed order of size 0 is an
    error (the format needs `sz > 0`); price 0 is not checked by the converter.
 4. **Seed.** With `--seed`, every diff is emitted as written, and an op the
    reference book cannot apply is reported by `book-check` at its block.

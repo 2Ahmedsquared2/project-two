@@ -230,6 +230,26 @@ fn unknown_flags_and_flags_without_a_value_are_errors() {
 }
 
 #[test]
+fn hl_exec_options_are_errors_with_another_engine() {
+    let d = Dir::new("hl-only");
+    for flag in ["--end-snapshot", "--seed-snapshot", "--grids"] {
+        for engine in [&[][..], &["--engine", "null"], &["--engine", "echo"]] {
+            let args = [engine, &[flag, "x"][..]].concat();
+            refused(
+                &d.replay("b", &args),
+                2,
+                &format!("{flag} needs --engine hl-exec"),
+            );
+        }
+    }
+    refused(
+        &d.replay("b", &["--seed-next-oid", "5"]),
+        2,
+        "--seed-next-oid needs --engine hl-exec",
+    );
+}
+
+#[test]
 fn empty_input_is_not_a_success() {
     let d = Dir::new("empty");
     d.write("none", "\n");

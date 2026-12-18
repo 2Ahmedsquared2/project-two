@@ -50,7 +50,7 @@ impl Default for Options {
             chain: "mainnet".to_owned(),
             source: String::new(),
             coins: None,
-            allow_gaps: true,
+            allow_gaps: false,
             max_gap: DEFAULT_MAX_GAP,
             strict: false,
         }
@@ -60,6 +60,8 @@ impl Default for Options {
 /// What the conversion saw. Printed as JSON by the CLI.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Stats {
+    /// Which gap policy ran: strict (a missing height is an error) or lenient.
+    pub mode: &'static str,
     /// First block written.
     pub first_height: u64,
     /// Last block written.
@@ -266,6 +268,11 @@ pub fn convert<D: BufRead, S: BufRead, W: Write>(
         seeded: seed.is_some(),
         opts,
         stats: Stats {
+            mode: if opts.allow_gaps {
+                "lenient: gaps filled with empty blocks"
+            } else {
+                "strict: no gaps allowed"
+            },
             first_height,
             ..Stats::default()
         },

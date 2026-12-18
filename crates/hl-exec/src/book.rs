@@ -629,6 +629,10 @@ impl Book {
                 DiffKind::New { .. } => n.cloid,
                 _ => None,
             },
+            prio: match kind {
+                DiffKind::New { .. } => Some(n.prio),
+                _ => None,
+            },
         }
     }
 
