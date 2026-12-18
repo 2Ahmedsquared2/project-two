@@ -15,6 +15,15 @@ use crate::snapshot::{l4_book, order_units, L4Snapshot, SnapshotError};
 /// How many examples [`Stats::examples`] keeps.
 pub const MAX_EXAMPLES: usize = 20;
 
+/// Most consecutive heights in neither stream that are filled with empty
+/// blocks before the conversion fails with [`ConvertError::GapTooLarge`].
+/// 5 million blocks is about four days at Hyperliquid's roughly 70 ms block
+/// interval: far more than a node restart or a missing hourly file leaves, so
+/// a larger run is taken as a corrupt `block_number` or two far-apart capture
+/// ranges. Each filled block is one empty line of output (tens of bytes), so
+/// the bound also caps the waste at a few hundred MB. `--max-gap` raises it.
+pub const DEFAULT_MAX_GAP: u64 = 5_000_000;
+
 /// Conversion settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -27,6 +36,9 @@ pub struct Options {
     /// A height that neither stream has becomes an empty block (counted in
     /// [`Stats::gap_blocks`]). When false it is a [`ConvertError::Gap`].
     pub allow_gaps: bool,
+    /// Longest run of consecutive missing heights filled when `allow_gaps` is
+    /// set; a longer run is a [`ConvertError::GapTooLarge`].
+    pub max_gap: u64,
     /// Turn the soft findings (unknown coins, `origSz` mismatches, check
     /// snapshots outside the converted range) into errors.
     pub strict: bool,
@@ -39,6 +51,7 @@ impl Default for Options {
             source: String::new(),
             coins: None,
             allow_gaps: true,
+            max_gap: DEFAULT_MAX_GAP,
             strict: false,
         }
     }
@@ -123,6 +136,28 @@ pub enum ConvertError {
         expected: u64,
         /// The next height present.
         found: u64,
+    },
+    /// More consecutive missing heights than [`Options::max_gap`] allows.
+    #[error(
+        "block {expected} missing and the next block in the data is {found}: \
+         a gap longer than {limit} blocks (corrupt block_number or far-apart inputs?); \
+         raise it with --max-gap"
+    )]
+    GapTooLarge {
+        /// First missing height.
+        expected: u64,
+        /// The next height present.
+        found: u64,
+        /// The limit in force.
+        limit: u64,
+    },
+    /// A `new` diff or seed order with size 0 (the dataset needs `sz > 0`).
+    #[error("block {height}: order {oid} has size 0")]
+    ZeroSize {
+        /// Block.
+        height: u64,
+        /// Order id.
+        oid: u64,
     },
     /// A `new` diff with no side and no inserting status in its block.
     #[error(
@@ -348,6 +383,7 @@ impl<S: BufRead, W: Write> Converter<'_, S, W> {
     /// Writes only heights absent from both streams, under the configured
     /// gap policy. The caller holds the next batch that actually exists.
     fn fill_gaps_until(&mut self, height: u64) -> Result<(), ConvertError> {
+        let mut run = 0u64;
         while self.next_height < height {
             if !self.opts.allow_gaps {
                 return Err(ConvertError::Gap {
@@ -355,8 +391,23 @@ impl<S: BufRead, W: Write> Converter<'_, S, W> {
                     found: height,
                 });
             }
+            run += 1;
+            self.check_gap_run(run, height)?;
             self.stats.gap_blocks += 1;
             self.write_block(None, Vec::new())?;
+        }
+        Ok(())
+    }
+
+    /// Fails when `run` consecutive heights, the last being `self.next_height`,
+    /// were missing before `found`: one corrupt height must not fill the disk.
+    fn check_gap_run(&self, run: u64, found: u64) -> Result<(), ConvertError> {
+        if run > self.opts.max_gap {
+            return Err(ConvertError::GapTooLarge {
+                expected: self.next_height + 1 - run,
+                found,
+                limit: self.opts.max_gap,
+            });
         }
         Ok(())
     }
@@ -397,6 +448,12 @@ impl<S: BufRead, W: Write> Converter<'_, S, W> {
                         continue;
                     }
                     let (px, sz) = order_units(&book.coin, o, listed, asset)?;
+                    if sz == 0 {
+                        return Err(ConvertError::ZeroSize {
+                            height: seed.height,
+                            oid: o.oid,
+                        });
+                    }
                     ops.push(AssetOp {
                         asset: asset.asset_index,
                         op: BookOp::Insert(Order {
@@ -422,12 +479,16 @@ impl<S: BufRead, W: Write> Converter<'_, S, W> {
             self.stats.diffs_before_seed += u64::try_from(batch.events.len()).unwrap_or(u64::MAX);
             return Ok(());
         }
+        let mut run = 0u64;
         while self.next_height < height {
             let missing = self.next_height;
             if let Some(st) = self.statuses_for(missing)? {
+                run = 0;
                 self.stats.status_only_blocks += 1;
                 self.write_block(Some(st.block_time_ms), Vec::new())?;
             } else if self.opts.allow_gaps {
+                run += 1;
+                self.check_gap_run(run, height)?;
                 self.stats.gap_blocks += 1;
                 self.write_block(None, Vec::new())?;
             } else {
@@ -571,6 +632,9 @@ impl<S: BufRead, W: Write> Converter<'_, S, W> {
             value: sz.to_owned(),
             reason: e.to_string(),
         })?;
+        if sz == 0 {
+            return Err(ConvertError::ZeroSize { height, oid });
+        }
         if let Some(before) = insert_before {
             if self.untracked(before) {
                 return Ok(None);

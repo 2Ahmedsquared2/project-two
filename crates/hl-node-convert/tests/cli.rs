@@ -268,3 +268,48 @@ fn several_diff_files_are_read_in_order() {
         std::fs::read_to_string(golden("expected.jsonl")).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(steps(&written), steps(&expected));
 }
+
+#[test]
+fn b6_max_gap_flag_bounds_a_gap_and_exits_2() {
+    let d = disposable("max-gap");
+    let diffs = d.join("diffs");
+    let line = |n: u64| {
+        format!(
+            r#"{{"local_time":"2026-01-01T00:00:00","block_time":"2026-01-01T00:00:00","block_number":{n},"events":[]}}"#
+        )
+    };
+    fs::write(
+        &diffs,
+        format!("{}\n{}\n", line(1), line(1_000_000_000_000)),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let run = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_hl-node-convert"))
+            .arg("--meta")
+            .arg(golden("meta.json"))
+            .arg("--diffs")
+            .arg(&diffs)
+            .arg("--out")
+            .arg(d.join("out"))
+            .args(extra)
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"))
+    };
+    let r = run(&["--max-gap", "1000"]);
+    assert_eq!(
+        r.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+    assert!(String::from_utf8_lossy(&r.stderr).contains("--max-gap"));
+    assert!(!d.join("out").exists());
+    let r = run(&["--max-gap", "x"]);
+    assert_eq!(r.status.code(), Some(2));
+    fs::write(&diffs, format!("{}\n{}\n", line(1), line(5))).unwrap_or_else(|e| panic!("{e}"));
+    let r = run(&["--max-gap", "2"]);
+    assert_eq!(r.status.code(), Some(2));
+    let r = run(&["--max-gap", "3"]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    fs::remove_dir_all(d).unwrap_or_else(|e| panic!("{e}"));
+}
