@@ -44,7 +44,7 @@ What the script expects from the aws side, and how the script checks it.
 | The Mac has 10 GB free | not checked by the script; step 1 prints the reminder |
 | The code is at the exact commit (end of this page). The repo is public, so no credential is needed | step 1 writes `git rev-parse HEAD` to `steps.log`. It does not compare it |
 | The script runs as `<NODE_USER>`, not as root | preflight looks for `hl-visor`, `visor.json`, `override_gossip_config.json` and `hl/` in the home of the user it runs as |
-| `hl-visor.asc` is next to `hl-visor`, and the key of `pub_key.asc` is imported by `<NODE_USER>` (the Install section of `docs/NODE_SETUP.md`) | preflight runs `gpg --verify hl-visor.asc hl-visor`; a missing file, a missing key or a bad signature exits 2 and names what is missing. Step 2 checks it again right before native starts; a failure there exits 2 too, native is not started and nothing is recorded. Not checked again before the restart in step 5 |
+| `hl-visor.asc` is next to `hl-visor`, and the key of `pub_key.asc` is imported by `<NODE_USER>` (the Install section of `docs/NODE_SETUP.md`) | preflight runs `gpg --verify hl-visor.asc hl-visor` and wants a `VALIDSIG` line with the vendor key's fingerprint (step 3 of "Start"); a missing file, a missing key, a bad signature or a good one of another key exits 2 and names what is missing. Step 2 checks it again right before native starts; a failure there exits 2 too, native is not started and nothing is recorded. Not checked again before the restart in step 5 |
 | `<NODE_USER>` may use `sudo` without a password | `--detach` and the power-off timer need it; without it nothing starts |
 | `systemd-run` and python3 3.9 or later are there | preflight |
 | 250 GB are free on the disk that holds `<NODE_HOME>/hl` | preflight |
@@ -84,6 +84,33 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
    (Install): `hl-visor.asc` next to `hl-visor`, and `pub_key.asc` imported with
    `gpg --import` by `<NODE_USER>`. Without them the preflight exits 2, before
    anything is recorded. This is not repeated before the restart in step 5.
+
+   Fetch `hl-visor` and `hl-visor.asc` together, then verify. The signature
+   belongs to the build the vendor serves now, so an `hl-visor` fetched earlier
+   fails with BAD signature although it is genuine:
+
+   ```
+   curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor -o hl-visor
+   curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor.asc -o hl-visor.asc
+   curl -sSf https://raw.githubusercontent.com/hyperliquid-dex/node/main/pub_key.asc -o pub_key.asc
+   gpg --import pub_key.asc
+   LC_ALL=C gpg --batch --status-fd 1 --verify hl-visor.asc hl-visor
+   ```
+
+   The script does not take any key of the keyring: it needs a `VALIDSIG` line
+   with the vendor key's full fingerprint, `CF2C2EA3DC3E8F042A55FB6503254A9349F1820B`
+   (the same constant is in `host/session1.sh`). The vendor's README prints no
+   fingerprint. It was read from `pub_key.asc` and from the signer named in
+   `hl-visor.asc` on the vendor's binary host, on 2026-12-18; both vendor sources.
+   Compare it with `gpg --fingerprint` on the host.
+
+   Two left-overs end a start with the timer at 400 minutes: the state file of an
+   earlier `tune.sh` (`/var/lib/p2-tune/p2-tune.state`: the next step 1 dies), and
+   a refusal in step 2. The script now runs `tune.sh --undo` before that refusal;
+   after a death in step 1 run `sudo <REPO_DIR>/host/tune.sh --undo` yourself.
+
+   Native runs as `<NODE_USER>`, who may use `sudo` without a password: a flaw in
+   native could become root. This is accepted for one session; the node holds no key.
 
    Then fetch the code at the exact commit. The last line must print `<COMMIT>`:
 
