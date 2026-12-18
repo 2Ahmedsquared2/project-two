@@ -9,6 +9,9 @@ use std::sync::OnceLock;
 use secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 use secp256k1::{Message, Secp256k1, VerifyOnly};
 
+use sha3::{Digest, Keccak256};
+
+use crate::ordered::{Json, OrderedError};
 use crate::signing::{agent_digest, keccak, Signature};
 
 /// Which chain a recorded L1 action was signed for.
@@ -18,6 +21,32 @@ pub enum Source {
     Mainnet,
     /// Phantom-agent source `"b"`.
     Testnet,
+}
+
+/// The action hash of a recorded action, as [`crate::connection_id`] computes it
+/// for the three actions this crate signs, but for any action: the msgpack
+/// follows the key order of `action`.
+pub fn connection_id_of(
+    action: &Json,
+    nonce: u64,
+    vault: Option<&[u8; 20]>,
+    expires_after: Option<u64>,
+) -> Result<[u8; 32], OrderedError> {
+    let mut h = Keccak256::new();
+    action.write_msgpack(&mut h)?;
+    h.update(nonce.to_be_bytes());
+    match vault {
+        None => h.update([0x00]),
+        Some(addr) => {
+            h.update([0x01]);
+            h.update(addr);
+        }
+    }
+    if let Some(t) = expires_after {
+        h.update([0x00]);
+        h.update(t.to_be_bytes());
+    }
+    Ok(h.finalize().into())
 }
 
 /// The signer of the L1 action with this [`crate::connection_id`]. `None` when

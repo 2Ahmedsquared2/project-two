@@ -1,9 +1,11 @@
 //! Recovery of the signer of an L1 action. Keys are drawn by the test.
 #![allow(clippy::unwrap_used)]
 
-use hl_order::{connection_id, recover_l1, Action, Network, Signature, Signer, Source};
+use hl_order::{
+    connection_id, connection_id_of, parse_json, recover_l1, Action, Network, Signature, Signer,
+    Source,
+};
 use proptest::prelude::*;
-use sha3::{Digest, Keccak256};
 
 fn hex<const N: usize>(s: &str) -> [u8; N] {
     let padded = format!("{s:0>width$}", width = 2 * N);
@@ -14,30 +16,65 @@ fn hex<const N: usize>(s: &str) -> [u8; N] {
     out
 }
 
-/// A `noop` of mainnet block range 1256340000..=1256340599 as the chain
-/// recorded it, and the `user` native answered with. `r` has a dropped zero.
+/// A `noop` of mainnet block 1256340000 as the chain recorded it. Native refused
+/// it with "User or API Wallet 0x49f6.. does not exist.", which names the signer.
 fn recorded() -> ([u8; 32], Signature, [u8; 20]) {
-    let mut h = Keccak256::new();
-    h.update(b"\x81\xa4type\xa4noop");
-    h.update(1_797_178_198_180u64.to_be_bytes());
-    h.update([0]);
+    let cid = connection_id_of(
+        &parse_json(r#"{"type":"noop"}"#).unwrap(),
+        1_797_178_141_382,
+        None,
+        Some(1_797_178_228_482),
+    )
+    .unwrap();
     let sig = Signature {
-        r: hex("9656d755dcc5cd336cc20325c27a274187de5523d7fabe68fab72e1a4c9b6ba"),
-        s: hex("400b8494ade810a11786dd4eeaa5ccbc92fc22b68b766db67adb182111be8ab4"),
+        r: hex("6da908ad66c1c19a257d58c1c223cfaf12872df284406a3e2ad96129baaee74e"),
+        s: hex("045d30706f9806ed3ed663d9ac486c58b2a579993a3e4e22f2c1bac0e3dff12d"),
         v: 28,
     };
-    let user = hex("7839e2f2c375dd2935193f2736167514efff9916");
-    (h.finalize().into(), sig, user)
+    (cid, sig, hex("49f6debd315f0b8cf50bcad536336f3cbc0dc228"))
 }
 
 #[test]
-fn a_recorded_mainnet_action_gives_its_user() {
-    let (cid, sig, user) = recorded();
-    assert_eq!(recover_l1(Source::Mainnet, &cid, &sig), Some(user));
-    assert_ne!(recover_l1(Source::Testnet, &cid, &sig), Some(user));
+fn a_recorded_mainnet_action_gives_the_address_native_named() {
+    let (cid, sig, signer) = recorded();
+    assert_eq!(recover_l1(Source::Mainnet, &cid, &sig), Some(signer));
+    assert_ne!(recover_l1(Source::Testnet, &cid, &sig), Some(signer));
     // Both forms of the recovery id are on the chain: 27 and 28, 0 and 1.
     let short = Signature { v: 1, ..sig };
-    assert_eq!(recover_l1(Source::Mainnet, &cid, &short), Some(user));
+    assert_eq!(recover_l1(Source::Mainnet, &cid, &short), Some(signer));
+}
+
+/// A validator's vote: its keys are not in the order of a sorted map, so the
+/// hash holds only when the file's order is kept, and native's `user` is the
+/// signer itself.
+#[test]
+fn a_recorded_vote_gives_its_validator_and_needs_the_files_key_order() {
+    let text = r#"{"type":"voteL1Hash","height":1256340000,"l1Hash":"0x1ee08cad8af03ff1663bbeeebc19cc665decfb0b1e6b71365e7ee36dfc7b0fea","signature":{"r":"0x898ce91c89961b5ec4b8a8e4f1a29be714762cb7a0c1fee01a679f22c0c37501","s":"0x49d8e4c9ff0e43054f6a38d18bd63a93101684f001e00f967942a79639eb7bf1","v":27}}"#;
+    let sig = Signature {
+        r: hex("7f682922fda1e1c5579a6594bf337e38357d9a4fe9d70afb8c9c7eb0d128f79d"),
+        s: hex("39bd920af7b3c00b1b679f78b76286a71bd1105fc886f7bcbfb34c4fb79f35ce"),
+        v: 28,
+    };
+    let validator = hex("a82fe73bbd768bc15d1ef2f6142a21ff8bd762ad");
+    let cid = |t: &str| {
+        connection_id_of(
+            &parse_json(t).unwrap(),
+            1_797_178_204_166,
+            None,
+            Some(1_797_178_234_166),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        recover_l1(Source::Mainnet, &cid(text), &sig),
+        Some(validator)
+    );
+    // `height` moved before `type`: another msgpack, another address.
+    let swapped = r#"{"height":1256340000,"type":"voteL1Hash","l1Hash":"0x1ee08cad8af03ff1663bbeeebc19cc665decfb0b1e6b71365e7ee36dfc7b0fea","signature":{"r":"0x898ce91c89961b5ec4b8a8e4f1a29be714762cb7a0c1fee01a679f22c0c37501","s":"0x49d8e4c9ff0e43054f6a38d18bd63a93101684f001e00f967942a79639eb7bf1","v":27}}"#;
+    assert_ne!(
+        recover_l1(Source::Mainnet, &cid(swapped), &sig),
+        Some(validator)
+    );
 }
 
 #[test]
