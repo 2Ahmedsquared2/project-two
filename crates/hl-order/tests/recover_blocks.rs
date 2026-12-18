@@ -4,9 +4,10 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines, clippy::manual_let_else)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
 
-use hl_order::{connection_id_of, parse_json, recover_l1, Json, Signature, Source};
+use hl_order::{connection_id_of, parse_json, recover_l1, recover_typed, Json, Signature, Source};
 
 fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
     let s = s.strip_prefix("0x")?;
@@ -112,6 +113,11 @@ fn counts_on_recorded_blocks() {
                         s: unhex(sig.get("s")?.as_str()?)?,
                         v: u8::try_from(uint(sig.get("v"))?).ok()?,
                     };
+                    // Typed data first; a kind with no field list (multiSig is
+                    // one: part b) falls through to the L1 hash, as before.
+                    if let Some(signer) = recover_typed(action, &sig) {
+                        return Some(signer);
+                    }
                     let vault = match sa.get("vaultAddress") {
                         Some(v) => Some(unhex::<20>(v.as_str()?)?),
                         None => None,
@@ -168,11 +174,13 @@ fn counts_on_recorded_blocks() {
             c.unexplained += 1;
         }
     }
+    let mut out = String::new();
     for (k, c) in &totals {
-        println!("{:36} {c:?}", kinds[*k]);
+        writeln!(out, "{:36} {c:?}", kinds[*k]).unwrap();
     }
     let all = |f: fn(&Count) -> u64| totals.values().map(f).sum::<u64>();
-    println!(
+    writeln!(
+        out,
         "ALL total {} none {} is_user {} named {} repeats {} unexplained {}",
         all(|c| c.total),
         all(|c| c.none),
@@ -180,5 +188,11 @@ fn counts_on_recorded_blocks() {
         all(|c| c.named),
         all(|c| c.repeats),
         all(|c| c.unexplained)
-    );
+    )
+    .unwrap();
+    print!("{out}");
+    // `HL_OUT` names a file for the counts, so a run leaves them behind.
+    if let Ok(path) = std::env::var("HL_OUT") {
+        std::fs::write(path, out).unwrap();
+    }
 }

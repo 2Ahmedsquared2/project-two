@@ -63,7 +63,7 @@ pub fn recover_l1(source: Source, connection_id: &[u8; 32], sig: &Signature) -> 
 
 /// The address whose key signed `digest`. `v` is 27 or 28, or 0 or 1: recorded
 /// blocks have both forms.
-fn recover(digest: &[u8; 32], sig: &Signature) -> Option<[u8; 20]> {
+pub(crate) fn recover(digest: &[u8; 32], sig: &Signature) -> Option<[u8; 20]> {
     static CONTEXT: OnceLock<Secp256k1<VerifyOnly>> = OnceLock::new();
     let id = match sig.v {
         0 | 27 => 0,
