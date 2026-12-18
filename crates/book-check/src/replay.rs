@@ -111,7 +111,8 @@ pub struct ReplayStats {
     /// `cancelByCloid` legs whose order is not resting in the replay (placed
     /// before the window, already filled or cancelled, or on another asset).
     pub cancel_by_cloid_unresolved: u64,
-    /// Modify legs whose old order was found (by cloid) and cancelled.
+    /// Modify legs whose old order was found (by cloid) and cancelled. One
+    /// found but kept, because the new leg was rejected, is in neither count.
     pub modify_old_resolved: u64,
     /// Modify legs whose old order was not found (by oid, or cloid not resting).
     pub modify_old_unresolved: u64,
@@ -268,7 +269,7 @@ impl Replayer {
     /// `cloid`, if it still rests.
     #[must_use]
     pub fn cloid_order(&self, user: &str, cloid: &str) -> Option<(u32, Oid)> {
-        self.resolve_cloid(*self.owners.get(user)?, cloid)
+        self.resolve_cloid(*self.owners.get(&user.to_ascii_lowercase())?, cloid)
     }
 
     /// Apply every tx of a block in file order. `block.ops` is ignored.
@@ -331,9 +332,10 @@ impl Replayer {
     // TODO(UNVERIFIED-§3.4-stp-address): self-trade prevention compares the
     // tx signer; whether Hyperliquid compares the master account is UNVERIFIED.
     // STP itself is behind ReplayConfig::self_trade_prevention.
+    // The key is lowercased: a hex address is the same in any letter case.
     fn owner(&mut self, user: &str) -> Owner {
         let next = Owner(u32::try_from(self.owners.len()).unwrap_or(u32::MAX));
-        *self.owners.entry(user.to_owned()).or_insert(next)
+        *self.owners.entry(user.to_ascii_lowercase()).or_insert(next)
     }
 
     /// The (asset, oid) a user's cloid maps to, if that order still rests.
@@ -359,9 +361,7 @@ impl Replayer {
             OrderRef::Oid(_) => None,
             OrderRef::Cloid(c) => self.resolve_cloid(owner, c),
         };
-        if old.is_some() {
-            self.stats.modify_old_resolved += 1;
-        } else {
+        if old.is_none() {
             self.stats.modify_old_unresolved += 1;
         }
         self.place_leg(owner, &m.order, old);
@@ -429,6 +429,8 @@ impl Replayer {
         // old order and places the new one off this book (modify = cancel +
         // place). A same-asset limit modify cancels inside `Book::modify`.
         if let Some((old_asset, old_oid)) = old {
+            // Past validation the old order is always cancelled, here or below.
+            self.stats.modify_old_resolved += 1;
             if leg.as_ref().is_none_or(|l| l.asset != old_asset) {
                 if let Some(b) = self.books.get_mut(&old_asset) {
                     // The order was just resolved as resting, so this succeeds.

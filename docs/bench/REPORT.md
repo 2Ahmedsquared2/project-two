@@ -10,11 +10,11 @@ blocks" cannot be filled in yet:
 
 | row | our engine | native |
 |---|---|---|
-| median / p90 / p99 / worst / mean | not measured: the `hl-exec` adapter is not wired (lane 1's engine is on an unmerged branch) and no seed book at height 1232430000 has been loaded | see "Native timing" below (catch-up, not at tip) |
+| median / p90 / p99 / worst / mean | not measured: the `hl-exec` adapter is wired (`p2-node replay --engine hl-exec`) but models the order book only, runs a block in file order instead of native's order, and starts from an empty book (no seed at height 1232430000) | see "Native timing" below (catch-up, not at tip) |
 | per-block outputs matched k/N; end state at H | not measured | n/a |
 
-**No speed comparison with native is claimed.** Even when the adapter runs,
-the census below shows a book-only engine cannot reproduce most blocks, so a
+**No speed comparison with native is claimed.** Although the adapter runs, the
+census below shows a book-only engine cannot reproduce most blocks, so a
 speed row would not be like-for-like until the engine covers what native
 executes.
 
@@ -97,7 +97,7 @@ armed did not close the gate). Proofs say nothing about speed.
 
 ## Not measured / not done
 
-- B1 (our engine vs native, per block): adapter to `hl-exec`, seed book load,
+- B1 (our engine vs native, per block): native's in-block order, seed book load,
   per-asset decimals and HIP-3 coin mapping, response re-rendering.
 - End-state check against native's translated snapshot at 1232440000.
 - Any measurement on the Tokyo host from this lane (host scripts sent to AWS,

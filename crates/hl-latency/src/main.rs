@@ -15,8 +15,10 @@
 //! failure list (`strict_drop_incomplete`), so torn stamps may remain; 2
 //! usage, an unreadable or malformed file, or observations and strict-pass
 //! output that cannot be matched (some observations with offsets and some
-//! without, a listed path with no date and hour, two roots, or a listed line
-//! whose observation is another block).
+//! without, a listed path with no date and hour, two roots, an hourly file
+//! of the observations the strict pass did not cover, or a listed line whose
+//! observation is another block). Observations without offsets do not name
+//! their hourly file, so for them coverage is not checked and a note says so.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -105,6 +107,11 @@ fn main() -> ExitCode {
             eprintln!("serialise: {e}");
             return ExitCode::from(2);
         }
+    }
+    if strict.strict_pass_applied && !strict.strict_drop_by_line {
+        eprintln!(
+            "note: these observations do not name their hourly file, so it was not checked that the strict pass covered the files they came from"
+        );
     }
     if strict.strict_fallback_lines_unchecked {
         eprintln!(
