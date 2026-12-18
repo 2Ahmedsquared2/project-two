@@ -226,33 +226,20 @@ fn word(ty: Ty, value: &Json) -> Option<[u8; 32]> {
     Some(w)
 }
 
-/// The signer of a typed-data action. `None` when the action is not one of the
-/// kinds with a known field list, a field is missing or has the wrong form, the
-/// `signatureChainId` is no hex number, or `sig` is no signature.
-#[must_use]
-pub fn recover_typed(action: &Json, sig: &Signature) -> Option<[u8; 20]> {
-    let kind = action.get("type")?.as_str()?;
-    let (name, fields) = layout(kind)?;
-    let chain_id = u64::from_str_radix(
-        action
-            .get("signatureChainId")?
-            .as_str()?
-            .strip_prefix("0x")?,
-        16,
-    )
-    .ok()?;
-
+/// The EIP-712 digest of a `HyperliquidTransaction:<name>` struct in the
+/// `HyperliquidSignTransaction` domain; `fields` are `(key, solidity type, word)`.
+pub(crate) fn digest(name: &str, chain_id: u64, fields: &[(&str, &str, [u8; 32])]) -> [u8; 32] {
     let mut ty = format!("HyperliquidTransaction:{name}(");
     let mut st = Keccak256::new();
-    let mut words: Vec<[u8; 32]> = Vec::with_capacity(fields.len());
-    for (i, (key, t, width)) in fields.iter().enumerate() {
+    let mut words = Vec::with_capacity(fields.len());
+    for (i, (key, solidity, w)) in fields.iter().enumerate() {
         if i > 0 {
             ty.push(',');
         }
-        ty.push_str(t.name(width));
+        ty.push_str(solidity);
         ty.push(' ');
         ty.push_str(key);
-        words.push(word(*t, action.get(key)?)?);
+        words.push(*w);
     }
     ty.push(')');
     st.update(keccak(ty.as_bytes()));
@@ -277,5 +264,56 @@ pub fn recover_typed(action: &Json, sig: &Signature) -> Option<[u8; 20]> {
     d.update([0x19, 0x01]);
     d.update(domain);
     d.update(struct_hash);
-    recover(&d.finalize().into(), sig)
+    d.finalize().into()
+}
+
+/// The word of an address given as hex text.
+pub(crate) fn address_word(s: &str) -> Option<[u8; 32]> {
+    let b = unhex(s).filter(|b| b.len() == 20)?;
+    let mut w = [0u8; 32];
+    w[12..].copy_from_slice(&b);
+    Some(w)
+}
+
+pub(crate) fn chain_id_of(action: &Json) -> Option<u64> {
+    u64::from_str_radix(
+        action
+            .get("signatureChainId")?
+            .as_str()?
+            .strip_prefix("0x")?,
+        16,
+    )
+    .ok()
+}
+
+/// The signer of a typed-data action. `None` when the action is not one of the
+/// kinds with a known field list, a field is missing or has the wrong form, the
+/// `signatureChainId` is no hex number, or `sig` is no signature.
+#[must_use]
+pub fn recover_typed(action: &Json, sig: &Signature) -> Option<[u8; 20]> {
+    recover_typed_in(action, None, sig)
+}
+
+/// As [`recover_typed`]; `multi_sig` is `(multiSigUser, outerSigner)` for an
+/// action wrapped in a multi-sig envelope: the SDK adds both as address fields
+/// right after `hyperliquidChain`.
+pub(crate) fn recover_typed_in(
+    action: &Json,
+    multi_sig: Option<(&str, &str)>,
+    sig: &Signature,
+) -> Option<[u8; 20]> {
+    let kind = action.get("type")?.as_str()?;
+    let (name, fields) = layout(kind)?;
+    let chain_id = chain_id_of(action)?;
+    let mut out: Vec<(&str, &str, [u8; 32])> = Vec::with_capacity(fields.len() + 2);
+    for (i, (key, t, width)) in fields.iter().enumerate() {
+        out.push((key, t.name(width), word(*t, action.get(key)?)?));
+        if i == 0 {
+            if let Some((user, outer)) = multi_sig {
+                out.push(("payloadMultiSigUser", "address", address_word(user)?));
+                out.push(("outerSigner", "address", address_word(outer)?));
+            }
+        }
+    }
+    recover(&digest(name, chain_id, &out), sig)
 }

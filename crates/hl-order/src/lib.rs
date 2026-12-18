@@ -37,7 +37,9 @@ mod action;
 mod client;
 mod decimal;
 mod ecdsa;
+mod evm;
 mod hex;
+mod multisig;
 mod network;
 mod ordered;
 mod recover;
@@ -50,6 +52,8 @@ pub use client::{
     TransportError,
 };
 pub use decimal::{Decimal8, ParseDecimalError, PxRuleError};
+pub use evm::recover_evm_tx;
+pub use multisig::{recover_multisig_inner, recover_multisig_outer};
 pub use network::{Network, EXCHANGE_PATH, TESTNET_API_URL};
 pub use ordered::{parse_json, Json, OrderedError};
 pub use recover::{connection_id_of, recover_l1, Source};
