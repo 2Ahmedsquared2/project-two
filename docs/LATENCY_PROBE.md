@@ -359,3 +359,66 @@ captured WS frames.
 
 Next: the WS socket client feeding `WsFilter` (stamp at TLS read), then
 the 1 h run on the host.
+
+## Feed lead: mempool against committed, and node age (stdlib Python)
+
+Three read-only scripts in `scripts/`, python3 standard library only. They
+never sign or send anything. `hl-capture` already covers the node-file and
+websocket arms above; these cover what it does not: files it has no parser
+for, and the mempool join.
+
+- `tail_stamp.py --dir <dir>|--file <f> --out <stamped>`: follows the newest
+  file under a directory (numeric order, hour 10 after hour 9; the old file is
+  drained before the switch) and writes `<mono_ns>`, `<wall_ns>` and the line,
+  tab separated, per line. The stamp is taken right after `read` returns, a
+  split line takes the stamp of the read with its newline, no JSON is parsed,
+  nothing is fsynced. Use it on `mempool_txs/{date}`, on `node_order_statuses`
+  and on the consensus log.
+- `join_mempool.py --mempool <stamped> --committed <stamped>`: joins by client
+  order id, then by hash (or signature) for records with no cloid. Prints the
+  lead (committed minus mempool, so positive means the mempool was first) as
+  p10/p50/p90/p99, the share that never landed, the share where the committed
+  line came first, and the coverage (committed cloids seen in the mempool
+  first). Reused ids are excluded and counted; the first 5 s of the mempool
+  file are skipped; items younger than `--grace-s` at the end are
+  "unresolved", not lost. Monotonic stamps from one host, so no clock sync is
+  involved.
+- `local_lag.py <node file>...`: offline, the distribution of
+  `local_time - block_time` per block with a bucket per 10 minutes. This one
+  does include the offset between the node's clock and the chain's.
+
+Things to know before a run:
+
+- `tail_stamp.py` refuses to start when `--out` is the `--file`, lies under
+  `--dir`, or is the same file as an input by link; otherwise it would read its
+  own output. It also refuses an `--out` whose parent directory is the same
+  directory as `--dir` under another spelling (case-insensitive filesystem,
+  bind mount). When it picks the newest file it skips dotfiles and `*.tmp`,
+  and follows only files whose name is all digits; any other name (`README`,
+  `latest`) is not followed and is counted as `skipped_names` in the final
+  stats, so a wrong `--dir` shows up there.
+- With `--dir`, a new file is found at the next rescan (`--rescan-ms`, default
+  100), so its first lines can be stamped up to that much late. On
+  `node_order_statuses/hourly` that adds to the committed stamp at each hour
+  boundary. A partial last line is dropped (counted as `torn_lines`) when the
+  tail switches file or sees a truncation, never glued to the next line.
+- `join_mempool.py` keeps every mempool item in memory (millions for a
+  20-minute run). Run it offline, on a copy, after the node has stopped, not on
+  the node host during a measurement.
+- The stamped copy holds the whole line plus two stamps, like the mempool
+  itself: about 5 to 6 GB for a 20-minute phase B at 4 to 5 MB/s. Budget the
+  disk, and delete the copy when the numbers are written down.
+- The check of the hl-capture websocket arm against the current `trades`
+  channels is not part of these scripts.
+
+Not verified: the layout of a `mempool_txs` line. The node README gives the
+path and nothing else. `join_mempool.mempool_keys` reads cloids only from the
+orders an action places (`action.orders[*].c`, and the order inside `modify`
+and `batchModify`) and a top-level `hash`, `tx_hash` or `signature`; the
+committed side reads `order.cloid`, `order.oid` and an optional event `hash`
+inside an `events` list. Committed lines without that list are reported as
+`committed_unrecognised`. Check both against the first real sample and adjust
+the extractor.
+
+Tests: `python3 -m unittest discover -s scripts/tests` (run by `check.sh`),
+on fixtures with hand-computed leads.
