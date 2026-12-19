@@ -1,0 +1,9 @@
+setup,instance_type,runs_ok,runs_failed,failed_runs,all_n,all_node_first_pct,all_p10,all_p50,all_p90,all_p99,BTC_n,BTC_node_first_pct,BTC_p10,BTC_p50,BTC_p90,BTC_p99,blocks
+batched/off,m8a.4xlarge,1,0,,3591,1.8,-634.6,-258.1,-84.4,31.5,696,1.9,-645.3,-263.6,-76.2,23.0,8402
+batched/on,m8a.4xlarge,1,0,,3446,2.6,-646.0,-267.1,-77.1,81.2,733,3.3,-705.7,-295.1,-52.5,37.8,8451
+batched/unstamped(off),"m8i.4xlarge (assumed, not stamped)",7,0,,26139,5.4,-482.6,-196.5,-34.0,129.7,5361,7.9,-467.9,-179.5,-11.8,121.2,54132
+n/a/unstamped(off),m8a.4xlarge,0,3,"run21_G,run22_G,run23_G",0,,,,,,0,,,,,,0
+n/a/unstamped(off),"m8i.4xlarge (assumed, not stamped)",0,4,"run02_E,run04_D,run05_A,run10_E",0,,,,,,0,,,,,,0
+streaming/off,m8a.4xlarge,1,0,,3093,33.7,-41.0,-20.5,43.4,217.6,583,46.1,-32.9,-6.4,55.0,189.7,4390
+streaming/on,m8a.4xlarge,1,0,,2814,23.2,-48.9,-33.8,29.0,178.7,434,47.5,-46.1,-2.7,55.5,199.6,4355
+streaming/unstamped(off),"m8i.4xlarge (assumed, not stamped)",7,0,,27975,27.8,-61.1,-27.9,45.2,213.4,5657,40.3,-93.9,-12.1,59.4,225.2,42784

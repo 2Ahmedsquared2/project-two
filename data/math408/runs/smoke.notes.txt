@@ -1,0 +1,18 @@
+run=smoke arm=C mode=streaming gossip_variant=pin1 minutes=1 peer_arg=172.111.180.250
+execstart=ExecStart=/home/hl/hl-visor run-non-validator --write-trades --write-fills --write-order-statuses --write-raw-book-diffs --stream-with-block-info --disable-output-file-buffering --replica-cmds-style actions-and-responses
+secs_restart_to_live=450
+utc_end=2026-12-01T23:27:10.523033595Z
+lag_end(lag_block_s lag_write_s height file)=0.265 0.000 1242101856 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261201/23
+peer_by_rx_bytes_end={"top": "172.111.180.250", "conns": [{"remote": "172.111.180.250:4001", "local": "172.31.0.114:51208", "rx_bytes_5s": 5665828, "rx_total": 372575342}]}
+tcp_traffic_end=["2026-12-01T23:26:21.877583831",[[["Out","68.233.33.39",4001],1.4825039019361443],[["In","172.111.180.250",4001],1.3469489286086562],[["Out","3.115.11.228",4001],0.17640876356151863],[["Out","52.195.110.95",4002],7.392777445057615e-6],[["In","52.195.110.95",4002],2.1122183311882713e-6],[["Out","68.233.33.39",4002],1.8330767473157816e-6],[["Out","172.111.180.250",4002],1.6331047852179564e-6],[["In","68.233.33.39",4002],8.665454278337009e-7],[["In","3.115.11.228",4002],7.99888138923313e-7],[["In"
+df_used_kb_free_kb_end=391043928 623581832
+chrony_end=Reference ID : A9FEA97B (169.254.169.123);System time : 0.000000689 seconds slow of NTP time;Last offset : -0.000000202 seconds;RMS offset : 0.000004785 seconds;
+loadavg_end=2.28 2.62 1.29 1/434 19072
+hl_node_cpu_end= 282 17691060    07:32 hl-node;
+cap_rc=0
+cap_stdout={"run": "smoke", "blocks": 609, "with_ws": 450, "ws_frames": 1015, "ws_trades": 1835, "node_lines": 7312, "ws_reconnects": 0}
+cap_stderr=
+csv_head:
+height,block_time,block_time_ms,node_local_time,node_local_time_ns,node_recv_ns,ws_first_recv_ns,lead_ms_vs_recv,lead_ms_vs_node_local_time,n_tids,n_tids_seen_on_ws,node_lines,peer,mode,run
+1242101030,2026-12-01T23:26:08.765670543,1796167568765.67,2026-12-01T23:26:08.995192106,1796167568995191808,1796167568995374454,1796167571550332404,2554.958,2555.141,5,3,10,172.111.180.250,streaming,smoke
+1242101032,2026-12-01T23:26:08.899305345,1796167568899.305,2026-12-01T23:26:09.131105091,1796167569131105024,1796167569131502626,1796167569128377770,-3.125,-2.727,2,2,4,172.111.180.250,streaming,smoke

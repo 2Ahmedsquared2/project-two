@@ -1,0 +1,29 @@
+run=run18_B arm=B mode=batched gossip_variant=pin1 minutes=10 peer_arg=172.111.180.250 plan=v4
+execstart=ExecStart=/home/hl/hl-visor run-non-validator --write-trades --write-fills --write-order-statuses --write-raw-book-diffs --batch-by-block --replica-cmds-style actions-and-responses
+gossip_config={"root_node_ips": [{"Ip": "172.111.180.250"}], "try_new_peers": false, "chain": "Mainnet"}
+hl_visor_restart_at=2026-12-02T03:37:34Z
+live_line=0.254 0.032 1242316108 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/3
+secs_restart_to_live=214 abci_stream_timeouts_since_restart=0
+newest_fills_file=/home/hl/hl/data/node_fills_by_block/hourly/20261202/3
+journal_abci_stream_since_restart= 1 connected to abci stream from 172.111.180.250:4001;
+utc_start=2026-12-02T03:43:13.761319059Z
+lag_start(lag_block_s lag_write_s height file)=0.275 0.037 1242317888 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/3
+peer_by_rx_bytes_start={"top": "172.111.180.250", "conns": [{"remote": "172.111.180.250:4001", "local": "172.31.0.114:34814", "rx_bytes_5s": 6120946, "rx_total": 438923475}]}
+tcp_traffic_start=["2026-12-02T03:42:49.036781834",[[["Out","13.158.11.24",4001],1.4953557560778232],[["In","172.111.180.250",4001],1.4908421578754827],[["Out","18.182.33.179",4001],0.17631642694046357],[["Out","109.123.229.54",4001],0.11776250481947863],[["Out","45.77.130.147",4002],6.770734682950758e-6],[["In","13.158.11.24",4002],5.599718269960919e-6],[["Out","172.111.180.250",4002],2.333215843082947e-6],[["Out","202.130.201.76",4002],1.4741286763566193e-6],[["In","45.77.130.147",4002],1.400845244758778e-6],[[
+df_used_kb_free_kb_start=706332168 308293592
+chrony_start=Reference ID : A9FEA97B (169.254.169.123);System time : 0.000000020 seconds slow of NTP time;Last offset : +0.000001176 seconds;RMS offset : 0.000001708 seconds;
+loadavg_start=2.09 3.13 2.84 2/434 94423
+hl_node_cpu_start= 254 12306840    05:03 hl-node;
+utc_end=2026-12-02T03:53:20.736286020Z
+lag_end(lag_block_s lag_write_s height file)=0.250 0.024 1242326329 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/3
+peer_by_rx_bytes_end={"top": "172.111.180.250", "conns": [{"remote": "172.111.180.250:4001", "local": "172.31.0.114:34814", "rx_bytes_5s": 7191526, "rx_total": 1259334290}]}
+tcp_traffic_end=["2026-12-02T03:52:49.060757359",[[["In","172.111.180.250",4001],1.430884700825433],[["Out","13.158.11.24",4001],1.4308830625105613],[["Out","18.182.33.179",4001],0.17817377659110045],[["Out","54.250.134.157",4001],0.007635591628803595],[["In","13.158.11.24",4002],5.5997249487901575e-6],[["Out","172.111.180.250",4002],2.0998968162501948e-6],[["Out","80.178.145.250",4002],1.666584814075661e-6],[["Out","84.247.153.204",4002],9.66619143931957e-7],[["Out","67.213.123.85",4002],6.999656234516263e-7],
+df_used_kb_free_kb_end=703510168 311115592
+chrony_end=Reference ID : A9FEA97B (169.254.169.123);System time : 0.000002402 seconds slow of NTP time;Last offset : -0.000002869 seconds;RMS offset : 0.000001434 seconds;
+loadavg_end=2.50 1.76 2.14 2/436 95711
+hl_node_cpu_end= 162 16815792    15:10 hl-node;
+cap_rc=0
+cap_stdout={"run": "run18_B", "blocks": 8342, "with_ws": 3870, "ws_frames": 6748, "ws_trades": 12578, "node_lines": 8342, "ws_reconnects": 0}
+cap_stderr=
+lead_stats={"file": "run18_B.csv", "blocks": 8342, "n_with_ws": 3870, "p50": -227.048, "p90": -47.828, "p99": 116.549, "p10": -537.546, "p01": -866.384, "node_first_pct": 4.5}
+apply_summary={"run": "run18_B", "threshold_blocks_per_s": 14.0, "capture_samples": 61, "samples_with_2m_rate": 61, "apply_rate_2m_min": 13.233, "apply_rate_2m_p50": 13.908, "apply_rate_2m_max": 14.525, "dipped_below_14": true, "samples_below_14": 36, "chain_rate_2m_p50": 13.914, "chain_rate_2m_min": 13.231, "apply_minus_chain_2m_min": -0.015, "feed_age_s_min": 0.21, "feed_age_s_p50": 0.273, "feed_age_s_max": 0.422, "sync_samples": 21, "sync_feed_age_s_max": 284.084, "note": "apply = newest block written to node_raw_book_diffs; rates are per 2 min; chain rate = same blocks over their block timestamps"}

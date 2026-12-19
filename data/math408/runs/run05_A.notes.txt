@@ -1,0 +1,6 @@
+FAILED: not live on default peers after 720 s ; last lag line: 70.169 0.061 1242147713 /home/hl/hl/data/node_raw_book_diffs_by_block/hourly/20261202/0
+plan=v4
+gossip_config={"root_node_ips": [{"Ip": "54.250.132.222"}, {"Ip": "35.77.205.141"}, {"Ip": "18.180.40.242"}, {"Ip": "18.180.228.50"}, {"Ip": "13.230.140.239"}, {"Ip": "57.181.193.239"}, {"Ip": "54.199.122.133"}, {"
+execstart=ExecStart=/home/hl/hl-visor run-non-validator --write-trades --write-fills --write-order-statuses --write-raw-book-diffs --batch-by-block --replica-cmds-style actions-and-responses
+hl_visor_restart_at=2026-12-02T00:10:44Z secs_waited=720 abci_stream_timeouts_since_restart=10 peer_full_replies_since_restart=15
+journal_abci_stream_since_restart= 3 connected to abci stream from 52.199.90.55:4001; 3 connected to abci stream from 3.115.11.228:4001; 3 connected to abci stream from 172.238.20.196:4001; 3 connected to abci stream from 172.238.20.148:4001; 3 connected to abci stream from 13.158.225.149:4001; 2 connected to abci stream from 52.193.108.65:4001; 1 connected to abci stream from 64.130.49.60:4001; 1 connected to abci stream from 54.199.122.133:4001;

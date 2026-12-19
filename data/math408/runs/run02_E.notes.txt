@@ -1,0 +1,4 @@
+FAILED: not live on pin3 (206.223.226.137 only) after 480 s ; last lag line: 479.828 479.615 1242112649 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261201/23
+gossip_config={"root_node_ips": [{"Ip": "206.223.226.137"}], "try_new_peers": false, "chain": "Mainnet"}
+execstart=ExecStart=/home/hl/hl-visor run-non-validator --write-trades --write-fills --write-order-statuses --write-raw-book-diffs --stream-with-block-info --disable-output-file-buffering --replica-cmds-style actions-and-responses
+hl_visor_restart_at=2026-12-01T23:39:53Z secs_waited=480 abci_stream_timeouts_since_restart=0

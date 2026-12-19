@@ -1,0 +1,21 @@
+2026-12-02T06:30:27Z orchx start on m8i.4xlarge: deadline 2026-12-02T07:38:00Z
+2026-12-02T06:30:46Z rtt probe: picked [('206.223.226.137', 3.1, 138), ('31.223.196.172', 0.5, 5), ('18.180.228.50', 0.5, 4), ('52.193.108.65', 0.5, 3), ('13.158.36.100', 0.5, 4), ('116.199.229.233', 0.5, 1)]
+2026-12-02T06:30:46Z rotation candidates (fresh list): 206.223.226.137 31.223.196.172 18.180.228.50 52.193.108.65 13.158.36.100 116.199.229.233
+2026-12-02T06:30:46Z set_arm gpin ip=206.223.226.137 restarted hl-visor
+2026-12-02T06:32:08Z rotation: 206.223.226.137 Peer full
+2026-12-02T06:32:21Z set_arm gpin ip=31.223.196.172 restarted hl-visor
+2026-12-02T06:33:28Z rotation: 31.223.196.172 Peer full
+2026-12-02T06:33:41Z set_arm gpin ip=18.180.228.50 restarted hl-visor
+2026-12-02T06:34:48Z rotation: 18.180.228.50 Peer full
+2026-12-02T06:35:01Z set_arm gpin ip=52.193.108.65 restarted hl-visor
+2026-12-02T06:36:08Z rotation: 52.193.108.65 Peer full
+2026-12-02T06:36:22Z set_arm gpin ip=13.158.36.100 restarted hl-visor
+2026-12-02T06:37:29Z rotation: 13.158.36.100 Peer full
+2026-12-02T06:37:42Z set_arm gpin ip=116.199.229.233 restarted hl-visor
+2026-12-02T06:38:49Z rotation: 116.199.229.233 Peer full
+put ox_peer_rotation.tsv 200
+2026-12-02T06:39:02Z set_arm pin1 restarted hl-visor
+2026-12-02T06:48:02Z 172.111.180.250 not live (rc 1, 2807.477 0.909 1242433871 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/6); trying pin2 (fast-peers)
+2026-12-02T06:48:02Z set_arm pin2 restarted hl-visor
+2026-12-02T06:55:02Z FAILED: node not live on pin1 or pin2
+2026-12-02T06:55:02Z orchx end; key file removed (gone); shutting down (instance stop)

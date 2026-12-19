@@ -1,0 +1,3 @@
+runs/run*.csv
+!runs/run*_apply.csv
+runs/smoke*.csv

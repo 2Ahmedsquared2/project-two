@@ -1,0 +1,36 @@
+run=run19_C arm=C mode=streaming gossip_variant=pin2 minutes=8 peer_arg=172.111.180.250 plan=v6
+instance_type=m8a.4xlarge nproc=16 affinity=off node_cpus=all listener_cpus=all shared_restart_with=no
+execstart=ExecStart=/home/hl/hl-visor run-non-validator --write-trades --write-fills --write-order-statuses --write-raw-book-diffs --stream-with-block-info --disable-output-file-buffering --replica-cmds-style actions-and-responses
+gossip_config={"root_node_ips": [{"Ip": "172.111.180.250"}, {"Ip": "206.223.226.137"}], "try_new_peers": false, "chain": "Mainnet"}
+hl_visor_restart_at=2026-12-02T04:33:28Z
+live_line=0.220 0.000 1242364902 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/4
+secs_restart_to_live=331 abci_stream_timeouts_since_restart=0
+newest_fills_file=/home/hl/hl/data/node_fills_streaming/hourly/20261202/4
+journal_abci_stream_since_restart= 1 connected to abci stream from 206.223.226.137:4001; 1 connected to abci stream from 172.111.180.250:4001;
+pinned_peer_ip=n/a arm_gossip_ips=172.111.180.250,206.223.226.137,
+utc_start=2026-12-02T04:41:04.526683864Z
+lag_start(lag_block_s lag_write_s height file)=0.222 0.001 1242366691 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/4
+peer_by_rx_bytes_start={"top": "172.111.180.250", "conns": [{"remote": "172.111.180.250:4001", "local": "172.31.0.114:54954", "rx_bytes_5s": 5791343, "rx_total": 577068633}]}
+tcp_traffic_start=["2026-12-02T04:40:41.577631867",[[["In","172.111.180.250",4001],1.038826513115801],[["Out","52.196.97.132",4001],1.0388256925299812],[["Out","52.196.75.252",4001],0.02009406060833105],[["Out","64.31.51.109",4001],0.0021613645934378946],[["In","52.196.97.132",4002],2.7999113409940484e-6],[["In","64.31.51.109",4002],2.0999332173638393e-6],[["Out","172.111.180.250",4002],1.3999554376451428e-6],[["Out","160.202.131.51",4002],1.3778957392307967e-6],[["Out","52.196.75.252",4002],8.999713749704649e-7]
+df_used_kb_free_kb_start=741202872 273422888
+chrony_start=Reference ID : A9FEA97B (169.254.169.123);System time : 0.000000009 seconds slow of NTP time;Last offset : +0.000007769 seconds;RMS offset : 0.000003592 seconds;
+loadavg_start=1.80 3.51 2.78 1/444 8468
+hl_node_cpu_start= 226 14230504    06:59 hl-node;
+hl_node_affinity_start=0-15 
+hl_node_busiest_threads_start(pcpu psr comm)=48.3 6 main:node handl;32.6 3 hl-node; 8.4 7 hl-node; 8.0 1 hl-node; 7.9 9 hl-node; 7.8 8 hl-node;
+utc_end=2026-12-02T04:49:11.332791731Z
+lag_end(lag_block_s lag_write_s height file)=0.428 0.070 1242373568 /home/hl/hl/data/node_raw_book_diffs_streaming/hourly/20261202/4
+peer_by_rx_bytes_end={"top": "172.111.180.250", "conns": [{"remote": "172.111.180.250:4001", "local": "172.31.0.114:54954", "rx_bytes_5s": 10187083, "rx_total": 1142234722}]}
+tcp_traffic_end=["2026-12-02T04:48:41.597649216",[[["In","172.111.180.250",4001],0.8223893336963873],[["Out","52.195.110.95",4001],0.8223887014883743],[["Out","52.196.97.132",4001],0.8223887006660231],[["In","52.196.97.132",4002],2.799872487647193e-6],[["Out","145.223.40.115",4002],2.6170074942411155e-6],[["Out","45.77.130.147",4002],2.4180374994015484e-6],[["Out","172.111.180.250",4002],2.0999043867334823e-6],[["Out","65.21.82.126",4002],9.666226323015352e-7],[["In","145.223.40.115",4002],7.477164940156216e-7]
+df_used_kb_free_kb_end=751764136 262861624
+chrony_end=Reference ID : A9FEA97B (169.254.169.123);System time : 0.000000229 seconds fast of NTP time;Last offset : +0.000000239 seconds;RMS offset : 0.000002700 seconds;
+loadavg_end=0.61 1.36 1.99 1/439 9488
+hl_node_cpu_end= 143 15145236    15:06 hl-node;
+hl_node_affinity_end=0-15 
+hl_node_busiest_threads_end(pcpu psr comm)=29.0 12 main:node handl;20.1 0 hl-node; 5.1 8 hl-node; 4.9 2 hl-node; 4.8 15 hl-node; 4.8 9 hl-node;
+cap_rc=0
+cap_stdout={"run": "run19_C", "blocks": 4390, "with_ws": 3093, "ws_frames": 5202, "ws_trades": 9398, "node_lines": 42850, "ws_reconnects": 0}
+cap_stderr=
+lead_stats={"file": "run19_C.csv", "blocks": 4390, "n_with_ws": 3093, "p50": -20.493, "p90": 43.374, "p99": 219.604, "p10": -41.035, "p01": -475.981, "node_first_pct": 33.7}
+peer_stream_events_since_restart(utc msg)=04:34:21 gossip_server_connect_to_peer connected to abci stream from 206.223.226.137:4001|04:34:21 error connecting to candidate peer Ip(206.223.226.137) with greeting TcpGreeting { send_abci: false, broadcast_group: Default, id: |04:34:26 gossip_server_connect_to_peer connected to abci stream from 172.111.180.250:4001|
+apply_summary={"run": "run19_C", "threshold_blocks_per_s": 14.0, "capture_samples": 49, "samples_with_2m_rate": 49, "apply_rate_2m_min": 13.617, "apply_rate_2m_p50": 14.142, "apply_rate_2m_max": 14.7, "dipped_below_14": true, "samples_below_14": 16, "chain_rate_2m_p50": 14.143, "chain_rate_2m_min": 13.615, "apply_minus_chain_2m_min": -0.078, "feed_age_s_min": 0.209, "feed_age_s_p50": 0.265, "feed_age_s_max": 0.951, "sync_samples": 93, "sync_feed_age_s_max": 2349.956, "note": "apply = newest block written to node_raw_book_diffs; rates are per 2 min; chain rate = same blocks over their block timestamps"}
