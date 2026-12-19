@@ -25,8 +25,12 @@ never reached a committed line is "never landed" only if it is older than the
 last committed stamp by --grace-s; younger ones are "unresolved_at_end".
 
 The mempool record layout is not documented by Hyperliquid (the node README
-gives a path only). The extractor therefore looks for `c` or `cloid` strings
-anywhere in the record and a top-level `hash`, `tx_hash` or `signature`. If
+gives a path only). The extractor therefore takes cloids only from the orders an action places
+(`action.orders[*].c`, and the order inside `modify` and `batchModify`), so a
+cancel by cloid joins its own committed line by hash and is not mistaken for
+the order. It reads a top-level `hash`, `tx_hash` or `signature`. A committed
+line with no `events` list is counted as `committed_unrecognised`, so a node
+run without the block-info stream shows up as that and not as lost orders. If
 session 1b's raw sample differs, fix `mempool_keys`, and add the sample to the
 tests.
 
@@ -40,7 +44,7 @@ import sys
 
 REPORT_KEYS = (
     "items", "reused_ids", "skipped_start", "unresolved_at_end", "unkeyed_records", "bad_rows",
-    "matched", "matched_by_cloid", "matched_by_hash", "never_landed", "never_landed_share",
+    "committed_unrecognised", "matched", "matched_by_cloid", "matched_by_hash", "never_landed", "never_landed_share",
     "committed_first", "committed_first_share",
     "p10_ms", "p50_ms", "p90_ms", "p99_ms", "min_ms", "max_ms",
     "coverage_n", "coverage_share",
@@ -54,16 +58,27 @@ def nearest_rank(sorted_vals, p):
     return sorted_vals[k - 1]
 
 
-def _walk_cloids(node, out):
-    if isinstance(node, dict):
-        for k, v in node.items():
-            if k in ("c", "cloid") and isinstance(v, str):
-                out.append(v)
-            else:
-                _walk_cloids(v, out)
-    elif isinstance(node, list):
-        for v in node:
-            _walk_cloids(v, out)
+def _order_cloid(order, out):
+    if isinstance(order, dict) and isinstance(order.get("c"), str):
+        out.append(order["c"])
+
+
+def _order_cloids(action, out):
+    """Cloids of the orders an action places: orders[*].c, and the order of a
+    modify or batchModify. Cancels and every other action carry none: they
+    join their own committed line by hash."""
+    if not isinstance(action, dict):
+        return
+    orders = action.get("orders")
+    if isinstance(orders, list):
+        for o in orders:
+            _order_cloid(o, out)
+    _order_cloid(action.get("order"), out)
+    modifies = action.get("modifies")
+    if isinstance(modifies, list):
+        for m in modifies:
+            if isinstance(m, dict):
+                _order_cloid(m.get("order"), out)
 
 
 def mempool_keys(line):
@@ -75,7 +90,7 @@ def mempool_keys(line):
     if not isinstance(rec, dict):
         return None
     cloids = []
-    _walk_cloids(rec, cloids)
+    _order_cloids(rec.get("action"), cloids)
     h = rec.get("hash") or rec.get("tx_hash")
     if not h:
         sig = rec.get("signature")
@@ -85,17 +100,22 @@ def mempool_keys(line):
 
 
 def committed_events(line):
-    """Yield (cloid, oid, hash) for each event of one committed line."""
+    """Return [(cloid, oid, hash)] for the events of one committed line, or
+    None when the line has no `events` list (not the layout we expect)."""
     try:
         rec = json.loads(line)
     except ValueError:
-        return
+        return None
     events = rec.get("events") if isinstance(rec, dict) else None
-    for ev in events or []:
+    if not isinstance(events, list):
+        return None
+    out = []
+    for ev in events:
         if not isinstance(ev, dict):
             continue
         order = ev.get("order") if isinstance(ev.get("order"), dict) else {}
-        yield order.get("cloid"), order.get("oid"), ev.get("hash")
+        out.append((order.get("cloid"), order.get("oid"), ev.get("hash")))
+    return out
 
 
 def stamped_rows(paths, counters):
@@ -110,7 +130,7 @@ def stamped_rows(paths, counters):
 
 
 def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
-    counters = {"bad_rows": 0, "unkeyed_records": 0}
+    counters = {"bad_rows": 0, "unkeyed_records": 0, "committed_unrecognised": 0}
 
     # mempool side: one item per (record, cloid), or per record when it has no cloid
     items = []  # [key, hash, mono_ns]
@@ -140,7 +160,11 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
     last_committed = None
     for mono, line in stamped_rows(committed_paths, counters):
         last_committed = mono if last_committed is None else max(last_committed, mono)
-        for cloid, oid, h in committed_events(line):
+        events = committed_events(line)
+        if events is None:
+            counters["committed_unrecognised"] += 1
+            continue
+        for cloid, oid, h in events:
             if cloid:
                 if cloid not in c_by_cloid or mono < c_by_cloid[cloid]:
                     c_by_cloid[cloid] = mono
@@ -206,6 +230,7 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
         "unresolved_at_end": stat["unresolved_at_end"],
         "unkeyed_records": counters["unkeyed_records"],
         "bad_rows": counters["bad_rows"],
+        "committed_unrecognised": counters["committed_unrecognised"],
         "matched": len(leads),
         "matched_by_cloid": stat["by_cloid"],
         "matched_by_hash": stat["by_hash"],
