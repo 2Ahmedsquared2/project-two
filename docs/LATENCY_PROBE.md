@@ -359,3 +359,39 @@ captured WS frames.
 
 Next: the WS socket client feeding `WsFilter` (stamp at TLS read), then
 the 1 h run on the host.
+
+## Feed lead: mempool against committed, and node age (stdlib Python)
+
+Three read-only scripts in `scripts/`, python3 standard library only. They
+never sign or send anything. `hl-capture` already covers the node-file and
+websocket arms above; these cover what it does not: files it has no parser
+for, and the mempool join.
+
+- `tail_stamp.py --dir <dir>|--file <f> --out <stamped>`: follows the newest
+  file under a directory (numeric order, hour 10 after hour 9; the old file is
+  drained before the switch) and writes `<mono_ns>`, `<wall_ns>` and the line,
+  tab separated, per line. The stamp is taken right after `read` returns, a
+  split line takes the stamp of the read with its newline, no JSON is parsed,
+  nothing is fsynced. Use it on `mempool_txs/{date}`, on `node_order_statuses`
+  and on the consensus log.
+- `join_mempool.py --mempool <stamped> --committed <stamped>`: joins by client
+  order id, then by hash (or signature) for records with no cloid. Prints the
+  lead (committed minus mempool, so positive means the mempool was first) as
+  p10/p50/p90/p99, the share that never landed, the share where the committed
+  line came first, and the coverage (committed cloids seen in the mempool
+  first). Reused ids are excluded and counted; the first 5 s of the mempool
+  file are skipped; items younger than `--grace-s` at the end are
+  "unresolved", not lost. Monotonic stamps from one host, so no clock sync is
+  involved.
+- `local_lag.py <node file>...`: offline, the distribution of
+  `local_time - block_time` per block with a bucket per 10 minutes. This one
+  does include the offset between the node's clock and the chain's.
+
+Not verified: the layout of a `mempool_txs` line. The node README gives the
+path and nothing else. `join_mempool.mempool_keys` reads `c`/`cloid` strings
+anywhere in the record and a top-level `hash`, `tx_hash` or `signature`; the
+committed side reads `order.cloid`, `order.oid` and an optional event `hash`.
+Check both against the first real sample and adjust the extractor.
+
+Tests: `python3 -m unittest discover -s scripts/tests` (run by `check.sh`),
+on fixtures with hand-computed leads.
