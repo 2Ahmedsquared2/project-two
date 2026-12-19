@@ -1,0 +1,8 @@
+{"local_time":"2026-11-19T12:00:00.129","block_time":"2026-11-19T12:00:00.100","block_number":1,"events":[]}
+{"local_time":"2026-11-19T12:00:00.180","block_time":"2026-11-19T12:00:00.170","block_number":2,"events":[]}
+{"local_time":"2026-11-19T12:00:00.300","block_time":"2026-11-19T12:00:00.240","block_number":3,"events":[]}
+not json at all
+{"local_time":"2026-11-19T12:10:00.000","block_time":"2026-11-19T12:09:59.900","block_number":4,"events":[]}
+{"local_time":"2026-11-19T12:10:00.550","block_time":"2026-11-19T12:10:00.500","block_number":5,"events":[]}
+{"local_time":"2026-11-19T12:10:00.560","block_time":"2026-11-19T12:10:00.500","block_number":5,"events":[]}
+{"local_time":"2026-11-19T12:10:01.000000000","block_time":"2026-11-19T12:10:00.990000000","block_number":6,"events":[]}
