@@ -75,7 +75,7 @@ struct RawResp {
 #[serde(deny_unknown_fields)]
 struct RawRes {
     status: String,
-    response: Value,
+    response: StrictValue,
 }
 
 fn outcome(res: RawRes, bundle: usize, action: usize) -> Result<Outcome, BlockError> {
@@ -84,13 +84,14 @@ fn outcome(res: RawRes, bundle: usize, action: usize) -> Result<Outcome, BlockEr
         action,
         why: why.to_owned(),
     };
+    let StrictValue(response) = res.response;
     match res.status.as_str() {
-        "err" => match res.response {
+        "err" => match response {
             Value::String(s) => Ok(Outcome::Err(s)),
             _ => Err(bad("err response is not a string")),
         },
         "ok" => {
-            let Value::Object(mut m) = res.response else {
+            let Value::Object(mut m) = response else {
                 return Err(bad("ok response is not an object"));
             };
             let Some(Value::String(t)) = m.remove("type") else {

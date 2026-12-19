@@ -289,3 +289,88 @@ fn action_payload_equals_the_plain_json_value() {
     assert_eq!(b.bundles[0].actions[1].action, want);
     assert_eq!(b.bundles[0].actions[1].action.to_string(), want.to_string());
 }
+
+// PR 103 security review: the native `response` is decoded as strictly as an
+// action. `p2-node` and `hl-dataset` turn on serde_json's `raw_value`
+// feature, which Cargo unifies into the node build; a plain `Value` then reads
+// an object whose first key is the RawValue marker as a string, and had no
+// depth limit of its own that the test below could rely on.
+
+const OK_RESPONSE: &str = r#"{"type":"order","data":{"statuses":[{"filled":{"totalSz":"1514.0","avgPx":"0.038385","oid":156190414943,"cloid":"0x7192c49bcadb32d394e38617ea99cc09"}}]}}"#;
+
+fn with_response(response: &str) -> String {
+    let line = lines()[0];
+    assert!(line.contains(OK_RESPONSE));
+    line.replacen(OK_RESPONSE, response, 1)
+}
+
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+/// `serde_json` itself reads such an object as the JSON text in its value, so
+/// the expected value is built by hand, not parsed.
+fn marker_object(text: &str) -> serde_json::Value {
+    let mut m = serde_json::Map::new();
+    m.insert(RAW_VALUE_KEY.to_owned(), serde_json::Value::from(text));
+    serde_json::Value::Object(m)
+}
+
+#[test]
+fn response_key_that_is_the_raw_value_marker_stays_a_plain_key() {
+    for text in ["7", "[1,2"] {
+        let resp = format!(r#"{{"type":"order","data":{{"{RAW_VALUE_KEY}":"{text}"}}}}"#);
+        let b = decode_block(&with_response(&resp)).unwrap();
+        let Outcome::Ok { data, .. } = &b.bundles[0].actions[0].outcome else {
+            panic!("not ok");
+        };
+        assert_eq!(data.as_ref(), Some(&marker_object(text)), "{text}");
+    }
+}
+
+/// The marker re-parses its text with a fresh depth count, so two layers of it
+/// hold more levels than the limit allows in one.
+#[test]
+fn response_cannot_hide_depth_in_marker_text() {
+    let inner = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+    let outer_text = format!(
+        r#"{}{{\"{RAW_VALUE_KEY}\":\"{inner}\"}}{}"#,
+        "[".repeat(100),
+        "]".repeat(100)
+    );
+    let resp = format!(r#"{{"type":"order","data":{{"{RAW_VALUE_KEY}":"{outer_text}"}}}}"#);
+    let b = decode_block(&with_response(&resp)).unwrap();
+    let Outcome::Ok { data, .. } = &b.bundles[0].actions[0].outcome else {
+        panic!("not ok");
+    };
+    let Some(serde_json::Value::Object(m)) = data else {
+        panic!("not a plain object: {data:?}");
+    };
+    assert!(m[RAW_VALUE_KEY].is_string());
+}
+
+#[test]
+fn response_nested_past_the_depth_limit_is_an_error() {
+    for depth in [200, 2_420] {
+        let deep = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        let resp = format!(r#"{{"type":"order","data":{deep}}}"#);
+        assert!(
+            matches!(decode_block(&with_response(&resp)), Err(BlockError::Json(_))),
+            "depth {depth}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_key_in_a_response_is_an_error() {
+    for resp in [
+        r#"{"type":"order","type":"cancel","data":{}}"#,
+        r#"{"type":"order","data":{"a":1,"a":2}}"#,
+        r#"{"type":"order","data":{"statuses":[{"x":1,"\u0078":2}]}}"#,
+    ] {
+        match decode_block(&with_response(resp)) {
+            Err(BlockError::Json(e)) => {
+                assert!(e.to_string().contains("duplicate key"), "{resp}: {e}");
+            }
+            other => panic!("{resp}: {other:?}"),
+        }
+    }
+}
