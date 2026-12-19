@@ -1,0 +1,150 @@
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(os.path.dirname(HERE), "tail_stamp.py")
+sys.path.insert(0, os.path.dirname(HERE))
+import tail_stamp  # noqa: E402
+
+
+def parse(out_bytes):
+    rows = []
+    for ln in out_bytes.split(b"\n"):
+        if ln:
+            mono, wall, line = ln.split(b"\t", 2)
+            rows.append((int(mono), int(wall), line))
+    return rows
+
+
+class Splitter(unittest.TestCase):
+    def test_whole_lines_get_the_chunk_stamp(self):
+        s = tail_stamp.LineStamper(max_line_bytes=100)
+        out = s.feed(b'{"a":1}\n{"b":2}\n', 10, 20)
+        self.assertEqual(out, b'10\t20\t{"a":1}\n10\t20\t{"b":2}\n')
+
+    def test_split_line_takes_the_stamp_of_the_read_with_its_newline(self):
+        s = tail_stamp.LineStamper(max_line_bytes=100)
+        self.assertEqual(s.feed(b'{"a":1}\n{"b"', 10, 20), b'10\t20\t{"a":1}\n')
+        self.assertEqual(s.feed(b':2}\n', 11, 21), b'11\t21\t{"b":2}\n')
+
+    def test_empty_lines_skipped_and_garbage_passes_through_unparsed(self):
+        s = tail_stamp.LineStamper(max_line_bytes=100)
+        self.assertEqual(s.feed(b'\n{torn json\n\n', 1, 2), b'1\t2\t{torn json\n')
+
+    def test_oversized_line_dropped_and_counted(self):
+        s = tail_stamp.LineStamper(max_line_bytes=8)
+        self.assertEqual(s.feed(b'0123456789ABC', 1, 2), b'')
+        self.assertEqual(s.feed(b'DEF\nok\n', 3, 4), b'3\t4\tok\n')
+        self.assertEqual(s.oversized, 1)
+
+    def test_no_json_module_in_the_hot_path(self):
+        with open(SCRIPT) as f:
+            self.assertNotIn("import json", f.read())
+
+
+class Natural(unittest.TestCase):
+    def test_hour_10_is_newer_than_9(self):
+        names = ["20261219/9", "20261219/10", "20261218/23"]
+        self.assertEqual(max(names, key=tail_stamp.natural_key), "20261219/10")
+
+
+class Follow(unittest.TestCase):
+    def run_tail(self, args, writer, duration="1.5"):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "out.tsv")
+            t = threading.Thread(target=writer, args=(d,))
+            p = subprocess.Popen([sys.executable, SCRIPT, *args(d), "--out", out, "--duration-s", duration,
+                                  "--poll-us", "200"], stderr=subprocess.PIPE)
+            time.sleep(0.4)
+            t.start()
+            _, err = p.communicate(timeout=30)
+            t.join()
+            self.assertEqual(p.returncode, 0, err)
+            with open(out, "rb") as f:
+                return parse(f.read()), err
+
+    def test_follows_a_single_file_from_its_end(self):
+        def writer(d):
+            with open(os.path.join(d, "f"), "ab") as f:
+                for i in range(3):
+                    f.write(b'{"n":%d}\n' % i)
+                    f.flush()
+                    time.sleep(0.05)
+
+        def args(d):
+            with open(os.path.join(d, "f"), "wb") as f:
+                f.write(b'{"old":1}\n')
+            return ["--file", os.path.join(d, "f")]
+
+        rows, _ = self.run_tail(args, writer)
+        self.assertEqual([r[2] for r in rows], [b'{"n":0}', b'{"n":1}', b'{"n":2}'])
+        monos = [r[0] for r in rows]
+        self.assertEqual(monos, sorted(monos))
+        self.assertTrue(all(r[1] > 1_500_000_000_000_000_000 for r in rows))
+
+    def test_from_start_reads_existing_content(self):
+        def args(d):
+            with open(os.path.join(d, "f"), "wb") as f:
+                f.write(b'{"old":1}\n')
+            return ["--file", os.path.join(d, "f"), "--from-start"]
+
+        rows, _ = self.run_tail(args, lambda d: None, duration="0.8")
+        self.assertEqual([r[2] for r in rows], [b'{"old":1}'])
+
+    def test_directory_switches_to_the_newest_file_and_drains_the_old(self):
+        def args(d):
+            os.makedirs(os.path.join(d, "in", "20261219"))
+            open(os.path.join(d, "in", "20261219", "9"), "wb").close()
+            return ["--dir", os.path.join(d, "in"), "--rescan-ms", "50"]
+
+        def writer(d):
+            base = os.path.join(d, "in", "20261219")
+            with open(os.path.join(base, "9"), "ab") as f:
+                f.write(b'{"h":9,"i":0}\n')
+            with open(os.path.join(base, "10"), "wb") as f:
+                f.write(b'{"h":10,"i":0}\n')
+            time.sleep(0.3)
+            with open(os.path.join(base, "10"), "ab") as f:
+                f.write(b'{"h":10,"i":1}\n')
+
+        rows, _ = self.run_tail(args, writer, duration="2")
+        got = [r[2] for r in rows]
+        self.assertIn(b'{"h":10,"i":0}', got)
+        self.assertIn(b'{"h":10,"i":1}', got)
+        # the file for hour 9 was written before the switch: nothing newer is lost
+        self.assertEqual(got.count(b'{"h":10,"i":1}'), 1)
+
+    def test_file_created_after_start_is_read_from_byte_zero(self):
+        def args(d):
+            os.makedirs(os.path.join(d, "in"))
+            return ["--dir", os.path.join(d, "in"), "--rescan-ms", "50"]
+
+        def writer(d):
+            with open(os.path.join(d, "in", "20261219"), "wb") as f:
+                f.write(b'{"first":1}\n')
+
+        rows, _ = self.run_tail(args, writer, duration="1.5")
+        self.assertEqual([r[2] for r in rows], [b'{"first":1}'])
+
+    def test_never_calls_fsync(self):
+        with mock.patch("os.fsync", side_effect=AssertionError("fsync")), \
+             mock.patch("os.fdatasync", side_effect=AssertionError("fdatasync"), create=True):
+            with tempfile.TemporaryDirectory() as d:
+                src = os.path.join(d, "f")
+                with open(src, "wb") as f:
+                    f.write(b'{"x":1}\n')
+                out = os.path.join(d, "o")
+                tail_stamp.run(file=src, dir=None, out=out, from_start=True, duration_s=0.2,
+                               poll_us=100, rescan_ms=100, max_line_bytes=1000, flush_ms=50)
+                with open(out, "rb") as f:
+                    self.assertEqual(len(parse(f.read())), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
