@@ -258,7 +258,7 @@ pub struct Replay {
     pub blocks_with_unsupported: u64,
     /// Blocks mismatched and resynced from native diffs.
     pub resynced: u64,
-    /// Native diffs the engine could not apply while resyncing.
+    /// Blocks whose native diffs the engine could not apply while resyncing.
     pub resync_errors: u64,
     /// Whether the end-state check against native's translated snapshot ran
     /// (set by the caller; without it the verdict is "per-block outputs
