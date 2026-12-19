@@ -391,7 +391,12 @@ Things to know before a run:
 
 - `tail_stamp.py` refuses to start when `--out` is the `--file`, lies under
   `--dir`, or is the same file as an input by link; otherwise it would read its
-  own output. It skips dotfiles and `*.tmp` when it picks the newest file.
+  own output. It also refuses an `--out` whose parent directory is the same
+  directory as `--dir` under another spelling (case-insensitive filesystem,
+  bind mount). When it picks the newest file it skips dotfiles and `*.tmp`,
+  and follows only files whose name is all digits; any other name (`README`,
+  `latest`) is not followed and is counted as `skipped_names` in the final
+  stats, so a wrong `--dir` shows up there.
 - With `--dir`, a new file is found at the next rescan (`--rescan-ms`, default
   100), so its first lines can be stamped up to that much late. On
   `node_order_statuses/hourly` that adds to the committed stamp at each hour

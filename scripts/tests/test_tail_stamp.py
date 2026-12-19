@@ -54,10 +54,33 @@ class Natural(unittest.TestCase):
         self.assertEqual(max(names, key=tail_stamp.natural_key), "20261219/10")
 
 
-    def test_mixed_names_do_not_raise(self):
-        # a stray name beside numeric ones used to raise TypeError on compare
-        names = ["20261219/10", "README", "20261219/9"]
-        self.assertEqual(max(names, key=tail_stamp.natural_key), "README")
+    def make_tree(self, d, files):
+        for rel in files:
+            full = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            open(full, "wb").close()
+
+    def test_a_stray_name_at_the_root_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.make_tree(d, ["20261219/9", "20261219/10", "README"])
+            self.assertEqual(tail_stamp.newest_file(d), os.path.join(d, "20261219", "10"))
+
+    def test_a_stray_name_beside_the_hour_files_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.make_tree(d, ["20261219/9", "20261219/10", "20261219/latest"])
+            self.assertEqual(tail_stamp.newest_file(d), os.path.join(d, "20261219", "10"))
+
+    def test_skipped_names_are_collected_for_the_stats(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.make_tree(d, ["20261219/10", "20261219/latest", "README", ".hidden"])
+            skipped = set()
+            tail_stamp.newest_file(d, skipped)
+            self.assertEqual(skipped, {os.path.join(d, "20261219", "latest"), os.path.join(d, "README")})
+
+    def test_a_dir_with_no_numeric_file_yields_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.make_tree(d, ["README"])
+            self.assertIsNone(tail_stamp.newest_file(d))
 
     def test_newest_file_ignores_dotfiles_and_tmp(self):
         with tempfile.TemporaryDirectory() as d:
@@ -150,6 +173,64 @@ class OutGuard(unittest.TestCase):
             r = self.run_cli("--file", src, "--out", link, "--from-start")
             self.assertNotEqual(r.returncode, 0)
 
+    def test_refuses_out_outside_dir_that_is_a_hard_link_into_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "in"))
+            inner = os.path.join(d, "in", "10")
+            link = os.path.join(d, "elsewhere.tsv")
+            with open(inner, "wb") as f:
+                f.write(b'{"x":1}\n')
+            os.link(inner, link)
+            r = self.run_cli("--dir", os.path.join(d, "in"), "--out", link, "--from-start")
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("same file", r.stderr)
+            with open(inner, "rb") as f:
+                self.assertEqual(f.read(), b'{"x":1}\n')
+
+    def test_refuses_file_and_out_that_are_the_same_missing_path(self):
+        with tempfile.TemporaryDirectory() as d:
+            x = os.path.join(d, "not-yet")
+            r = self.run_cli("--file", x, "--out", x)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("same path", r.stderr)
+            self.assertFalse(os.path.exists(x))
+
+    def test_refuses_out_whose_parent_is_the_dir_by_another_spelling(self):
+        # case-insensitive filesystems and bind mounts: same directory, other text
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(d, "in")
+            os.makedirs(real)
+            other = os.path.join(d, "IN")
+            if not os.path.exists(other):
+                self.skipTest("case-sensitive filesystem")
+            out = os.path.join(other, "o.tsv")
+            self.assertIn("--out", tail_stamp.check_out(None, real, out))
+
+    def test_refuses_out_whose_parent_is_samefile_as_the_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(d, "in")
+            alias = os.path.join(d, "alias")
+            os.makedirs(real)
+            os.makedirs(alias)
+            real_samefile = os.path.samefile
+
+            def fake(a, b):
+                pair = {os.path.realpath(a), os.path.realpath(b)}
+                if pair == {os.path.realpath(alias), os.path.realpath(real)}:
+                    return True
+                return real_samefile(a, b)
+
+            with mock.patch("os.path.samefile", side_effect=fake):
+                self.assertIn("--out", tail_stamp.check_out(None, real, os.path.join(alias, "o.tsv")))
+
+    def test_dangling_symlink_under_dir_does_not_crash_the_check(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "in"))
+            os.symlink(os.path.join(d, "nowhere"), os.path.join(d, "in", "dangling"))
+            out = os.path.join(d, "o.tsv")
+            open(out, "wb").close()
+            self.assertIsNone(tail_stamp.check_out(None, os.path.join(d, "in"), out))
+
     def test_allows_a_separate_out(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "f")
@@ -229,6 +310,37 @@ class Follow(unittest.TestCase):
         self.assertIn(b'{"h":10,"i":0}', got)
         self.assertIn(b'{"h":10,"i":1}', got)
         self.assertEqual(got.count(b'{"h":10,"i":1}'), 1)
+
+    def test_partial_last_line_of_the_old_file_is_not_glued_to_the_new_file(self):
+        def args(d):
+            os.makedirs(os.path.join(d, "in", "20261219"))
+            open(os.path.join(d, "in", "20261219", "9"), "wb").close()
+            return ["--dir", os.path.join(d, "in"), "--rescan-ms", "50"]
+
+        def writer(d):
+            base = os.path.join(d, "in", "20261219")
+            with open(os.path.join(base, "9"), "ab") as f:
+                f.write(b'{"h":9,"i":0}\n{"h":9,"par')
+            time.sleep(0.2)
+            with open(os.path.join(base, "10"), "wb") as f:
+                f.write(b'{"h":10,"i":0}\n')
+
+        rows, err = self.run_tail(args, writer, duration="2", poll_us="1000")
+        self.assertEqual([r[2] for r in rows], [b'{"h":9,"i":0}', b'{"h":10,"i":0}'])
+        self.assertIn(b"'torn_lines': 1", err)
+
+    def test_stray_names_are_counted_in_the_stats(self):
+        def args(d):
+            os.makedirs(os.path.join(d, "in"))
+            with open(os.path.join(d, "in", "README"), "wb") as f:
+                f.write(b"notes\n")
+            with open(os.path.join(d, "in", "10"), "wb") as f:
+                f.write(b'{"h":10}\n')
+            return ["--dir", os.path.join(d, "in"), "--from-start"]
+
+        rows, err = self.run_tail(args, lambda d: None, duration="0.8")
+        self.assertEqual([r[2] for r in rows], [b'{"h":10}'])
+        self.assertIn(b"'skipped_names': 1", err)
 
     def test_file_created_after_start_is_read_from_byte_zero(self):
         def args(d):

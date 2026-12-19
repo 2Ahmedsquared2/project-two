@@ -90,7 +90,13 @@ class LineStamper:
         return b"".join(out)
 
 
-def newest_file(root):
+def newest_file(root, skipped=None):
+    """Newest numeric-named file under root.
+
+    Only a file whose name is all digits is a candidate (hourly/{date}/{hour},
+    mempool_txs/{date}). Any other name would sort above the real data, so it
+    is left out and, when `skipped` is a set, recorded there.
+    """
     best = None
     for base, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if not ignored(d)]
@@ -98,6 +104,10 @@ def newest_file(root):
             if ignored(name):
                 continue
             full = os.path.join(base, name)
+            if not name.isdigit():
+                if skipped is not None:
+                    skipped.add(full)
+                continue
             key = natural_key(os.path.relpath(full, root))
             if best is None or key > best[0]:
                 best = (key, full)
@@ -121,11 +131,27 @@ def check_out(file, dir, out):
         real_dir = os.path.realpath(dir)
         if os.path.commonpath([real_out, real_dir]) == real_dir:
             return "--out lies under --dir"
+        # the same directory under another spelling (case-insensitive
+        # filesystem, bind mount): the text test above cannot see it
+        parent = os.path.dirname(real_out)
+        while True:
+            try:
+                if os.path.exists(parent) and os.path.samefile(parent, real_dir):
+                    return "--out lies under --dir (same directory by another name)"
+            except OSError:
+                pass
+            up = os.path.dirname(parent)
+            if up == parent:
+                break
+            parent = up
         if os.path.exists(out):
             for base, _dirs, files in os.walk(dir):
                 for name in files:
-                    if os.path.samefile(out, os.path.join(base, name)):
-                        return "--out is the same file as one under --dir"
+                    try:
+                        if os.path.samefile(out, os.path.join(base, name)):
+                            return "--out is the same file as one under --dir"
+                    except OSError:
+                        continue  # removed during the walk, or a dangling link
     return None
 
 
@@ -153,7 +179,8 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
     next_flush = time.monotonic() + flush_s
     # Only a file that already exists at start is read from its end; one that
     # appears later is new, and its first line is wanted.
-    skip_existing = not from_start and (newest_file(dir) if dir else file and os.path.exists(file))
+    skipped = set()  # names under --dir that are not all digits, never followed
+    skip_existing = not from_start and (newest_file(dir, skipped) if dir else file and os.path.exists(file))
 
     def open_file(p, at_end):
         nonlocal fd, pos, path
@@ -189,7 +216,7 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
                 break
             if dir and now >= next_rescan:
                 next_rescan = now + rescan_s
-                newest = newest_file(dir)
+                newest = newest_file(dir, skipped)
                 if newest and newest != path:
                     if fd is not None:
                         drain()  # nothing already written to the old file is lost
@@ -217,7 +244,7 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
     finally:
         sink.flush()
         sink.close()
-    stats.update(lines=stamper.lines, oversized_lines=stamper.oversized, torn_lines=stamper.torn)
+    stats.update(skipped_names=len(skipped), lines=stamper.lines, oversized_lines=stamper.oversized, torn_lines=stamper.torn)
     return stats
 
 
