@@ -54,13 +54,121 @@ class Natural(unittest.TestCase):
         self.assertEqual(max(names, key=tail_stamp.natural_key), "20261219/10")
 
 
+    def test_mixed_names_do_not_raise(self):
+        # a stray name beside numeric ones used to raise TypeError on compare
+        names = ["20261219/10", "README", "20261219/9"]
+        self.assertEqual(max(names, key=tail_stamp.natural_key), "README")
+
+    def test_newest_file_ignores_dotfiles_and_tmp(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "20261219"))
+            for name in ("9", "10", "11.tmp", ".DS_Store"):
+                open(os.path.join(d, "20261219", name), "wb").close()
+            open(os.path.join(d, ".hidden"), "wb").close()
+            self.assertEqual(tail_stamp.newest_file(d), os.path.join(d, "20261219", "10"))
+
+
+class CarryReset(unittest.TestCase):
+    def test_reset_drops_the_partial_line(self):
+        s = tail_stamp.LineStamper(max_line_bytes=100)
+        self.assertEqual(s.feed(b'{"tail-of-old"', 1, 2), b"")
+        s.reset()
+        self.assertEqual(s.feed(b'{"first-of-new"}\n', 3, 4), b'3\t4\t{"first-of-new"}\n')
+        self.assertEqual(s.torn, 1)
+
+    def test_reset_with_nothing_pending_counts_nothing(self):
+        s = tail_stamp.LineStamper(max_line_bytes=100)
+        s.feed(b'{"a":1}\n', 1, 2)
+        s.reset()
+        self.assertEqual(s.torn, 0)
+
+    def test_truncation_does_not_glue_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "f")
+            out = os.path.join(d, "o")
+            with open(src, "wb") as f:
+                f.write(b'{"old":1}\n{"partial"')
+
+            def writer():
+                time.sleep(0.4)
+                with open(src, "wb") as f:
+                    f.write(b'{"new":1}\n')
+
+            t = threading.Thread(target=writer)
+            t.start()
+            tail_stamp.run(file=src, dir=None, out=out, from_start=True, duration_s=1.2,
+                           poll_us=500, rescan_ms=100, max_line_bytes=1000, flush_ms=50)
+            t.join()
+            with open(out, "rb") as f:
+                got = [r[2] for r in parse(f.read())]
+            self.assertEqual(got, [b'{"old":1}', b'{"new":1}'])
+
+
+class OutGuard(unittest.TestCase):
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, SCRIPT, *args, "--duration-s", "0.2"],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_refuses_out_equal_to_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "f")
+            with open(src, "wb") as f:
+                f.write(b'{"x":1}\n')
+            r = self.run_cli("--file", src, "--out", src, "--from-start")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--out", r.stderr)
+            with open(src, "rb") as f:
+                self.assertEqual(f.read(), b'{"x":1}\n')
+
+    def test_refuses_out_under_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "in", "sub"))
+            out = os.path.join(d, "in", "sub", "out.tsv")
+            r = self.run_cli("--dir", os.path.join(d, "in"), "--out", out)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--out", r.stderr)
+            self.assertFalse(os.path.exists(out))
+
+    def test_refuses_out_that_is_the_same_file_by_another_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "f")
+            link = os.path.join(d, "other")
+            with open(src, "wb") as f:
+                f.write(b'{"x":1}\n')
+            os.link(src, link)
+            r = self.run_cli("--file", src, "--out", link, "--from-start")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("same file", r.stderr)
+
+    def test_refuses_out_that_is_a_symlink_to_the_input(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "f")
+            link = os.path.join(d, "sym")
+            with open(src, "wb") as f:
+                f.write(b'{"x":1}\n')
+            os.symlink(src, link)
+            r = self.run_cli("--file", src, "--out", link, "--from-start")
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_allows_a_separate_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "f")
+            with open(src, "wb") as f:
+                f.write(b'{"x":1}\n')
+            out = os.path.join(d, "o")
+            r = self.run_cli("--file", src, "--out", out, "--from-start")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            with open(out, "rb") as f:
+                self.assertEqual([x[2] for x in parse(f.read())], [b'{"x":1}'])
+
+
 class Follow(unittest.TestCase):
-    def run_tail(self, args, writer, duration="1.5"):
+    def run_tail(self, args, writer, duration="1.5", poll_us="200"):
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "out.tsv")
             t = threading.Thread(target=writer, args=(d,))
             p = subprocess.Popen([sys.executable, SCRIPT, *args(d), "--out", out, "--duration-s", duration,
-                                  "--poll-us", "200"], stderr=subprocess.PIPE)
+                                  "--poll-us", poll_us], stderr=subprocess.PIPE)
             time.sleep(0.4)
             t.start()
             _, err = p.communicate(timeout=30)
@@ -113,11 +221,13 @@ class Follow(unittest.TestCase):
             with open(os.path.join(base, "10"), "ab") as f:
                 f.write(b'{"h":10,"i":1}\n')
 
-        rows, _ = self.run_tail(args, writer, duration="2")
+        # A long poll keeps the main loop from reading file 9 before the
+        # switch, so the drain at the switch is the only read that can see it.
+        rows, _ = self.run_tail(args, writer, duration="2", poll_us="300000")
         got = [r[2] for r in rows]
+        self.assertEqual(got.count(b'{"h":9,"i":0}'), 1)
         self.assertIn(b'{"h":10,"i":0}', got)
         self.assertIn(b'{"h":10,"i":1}', got)
-        # the file for hour 9 was written before the switch: nothing newer is lost
         self.assertEqual(got.count(b'{"h":10,"i":1}'), 1)
 
     def test_file_created_after_start_is_read_from_byte_zero(self):

@@ -35,7 +35,13 @@ _DIGITS = re.compile(r"(\d+)")
 
 def natural_key(path):
     """Sort key where 20261219/10 is newer than 20261219/9."""
-    return [int(p) if p.isdigit() else p for p in _DIGITS.split(path) if p]
+    # (0, n) for a number and (1, s) for text, so a stray name never compares int to str
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in _DIGITS.split(path) if p]
+
+
+def ignored(name):
+    """Editor leftovers and hidden files are not node data."""
+    return name.startswith(".") or name.endswith(".tmp")
 
 
 class LineStamper:
@@ -46,7 +52,15 @@ class LineStamper:
         self.carry = b""
         self.dropping = False  # inside an oversized line, skipping to its newline
         self.oversized = 0
+        self.torn = 0  # partial lines dropped at a file switch or truncation
         self.lines = 0
+
+    def reset(self):
+        """The stream changed under us: a pending partial line will never finish."""
+        if self.carry or self.dropping:
+            self.torn += 1
+        self.carry = b""
+        self.dropping = False
 
     def feed(self, chunk, mono_ns, wall_ns):
         prefix = b"%d\t%d\t" % (mono_ns, wall_ns)
@@ -78,13 +92,41 @@ class LineStamper:
 
 def newest_file(root):
     best = None
-    for base, _dirs, files in os.walk(root):
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if not ignored(d)]
         for name in files:
+            if ignored(name):
+                continue
             full = os.path.join(base, name)
             key = natural_key(os.path.relpath(full, root))
             if best is None or key > best[0]:
                 best = (key, full)
     return best[1] if best else None
+
+
+def check_out(file, dir, out):
+    """Return a refusal message when --out could be read back as input, else None.
+
+    Appending to the file being followed makes the tail read its own output;
+    an output under --dir can become the newest file and be followed instead
+    of the node's data.
+    """
+    real_out = os.path.realpath(out)
+    if file:
+        if real_out == os.path.realpath(file):
+            return "--out is the same path as --file"
+        if os.path.exists(out) and os.path.exists(file) and os.path.samefile(out, file):
+            return "--out is the same file as --file"
+    if dir:
+        real_dir = os.path.realpath(dir)
+        if os.path.commonpath([real_out, real_dir]) == real_dir:
+            return "--out lies under --dir"
+        if os.path.exists(out):
+            for base, _dirs, files in os.walk(dir):
+                for name in files:
+                    if os.path.samefile(out, os.path.join(base, name)):
+                        return "--out is the same file as one under --dir"
+    return None
 
 
 def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_bytes, flush_ms):
@@ -118,6 +160,7 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
         if fd is not None:
             os.close(fd)
         fd = os.open(p, os.O_RDONLY)
+        stamper.reset()
         path = p
         pos = os.lseek(fd, 0, os.SEEK_END) if at_end else 0
         stats["files"] += 1
@@ -159,6 +202,7 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
             if fd is not None:
                 if os.fstat(fd).st_size < pos:  # truncated in place
                     pos = os.lseek(fd, 0, os.SEEK_SET)
+                    stamper.reset()
                     stats["truncations"] += 1
                 got = drain()
             else:
@@ -173,7 +217,7 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
     finally:
         sink.flush()
         sink.close()
-    stats.update(lines=stamper.lines, oversized_lines=stamper.oversized)
+    stats.update(lines=stamper.lines, oversized_lines=stamper.oversized, torn_lines=stamper.torn)
     return stats
 
 
@@ -187,10 +231,14 @@ def main(argv=None):
                     help="read the file that exists at start from byte 0 (default: from its end)")
     ap.add_argument("--duration-s", type=float, default=0, help="stop after this long (0: until a signal)")
     ap.add_argument("--poll-us", type=int, default=500, help="sleep between empty reads; 0 busy-polls")
-    ap.add_argument("--rescan-ms", type=int, default=500, help="how often --dir looks for a newer file")
+    ap.add_argument("--rescan-ms", type=int, default=100, help="how often --dir looks for a newer file")
     ap.add_argument("--max-line-bytes", type=int, default=4 << 20, help="longer lines are dropped and counted")
     ap.add_argument("--flush-ms", type=int, default=200, help="how often the output buffer is flushed")
     a = ap.parse_args(argv)
+    problem = check_out(a.file, a.dir, a.out)
+    if problem:
+        print("tail_stamp: refusing to start: %s (%s)" % (problem, a.out), file=sys.stderr)
+        return 2
     stats = run(a.file, a.dir, a.out, a.from_start, a.duration_s, a.poll_us, a.rescan_ms,
                 a.max_line_bytes, a.flush_ms)
     print(stats, file=sys.stderr)
