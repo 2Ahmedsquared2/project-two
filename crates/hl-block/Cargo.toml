@@ -16,3 +16,7 @@ thiserror.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# The node build turns this on (p2-node, hl-dataset); the tests run with it too.
+serde_json = { workspace = true, features = ["raw_value"] }

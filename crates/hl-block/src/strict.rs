@@ -1,4 +1,5 @@
-//! A raw JSON value that rejects repeated object keys.
+//! A raw JSON value that rejects repeated object keys and reads every key as
+//! plain text.
 
 use std::fmt;
 
@@ -8,6 +9,14 @@ use serde_json::{Map, Number, Value};
 /// Decodes to the same [`Value`] `serde_json` would give, except that a key
 /// repeated in an object, at any depth, is an error. `serde_json` keeps the
 /// last one and says nothing.
+///
+/// Used for every free-form value on the line, the actions and the native
+/// responses. It is not `Value`'s own `Deserialize`: with `serde_json`'s
+/// `raw_value` feature on (Cargo unifies it in from `p2-node` and
+/// `hl-dataset`), that one reads an object whose first key is
+/// `$serde_json::private::RawValue` as JSON text and parses the text again with
+/// a fresh depth count. Here every key is a `String`, so the marker is only a
+/// key and the depth limit of the outer parse holds.
 pub(crate) struct StrictValue(pub(crate) Value);
 
 impl<'de> Deserialize<'de> for StrictValue {
@@ -90,7 +99,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
         while let Some(name) = map.next_key::<String>()? {
             let StrictValue(v) = map.next_value()?;
             if out.insert(name, v).is_some() {
-                return Err(A::Error::custom("duplicate key in an action"));
+                return Err(A::Error::custom("duplicate key"));
             }
         }
         Ok(Value::Object(out))
