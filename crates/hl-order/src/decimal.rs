@@ -41,6 +41,13 @@ pub enum PxRuleError {
     /// Rounding up left the `u64` range.
     #[error("rounding overflowed")]
     Overflow,
+    /// The price is 0, or rounds to 0: never a valid price.
+    #[error("price is 0 or rounds to 0")]
+    ZeroPrice,
+    /// A non-zero size smaller than one lot. An error rather than 0, because size
+    /// 0 on a reduce-only order means the whole position.
+    #[error("size is below one lot and rounds to 0")]
+    BelowOneLot,
 }
 
 /// Room for `u64::MAX` units printed as a decimal (20 digits, a dot, a spare).
@@ -158,37 +165,48 @@ impl Decimal8 {
     /// `round(float(f"{px:.5g}"), 6 - szDecimals)`, but on the exact decimal:
     /// first to 5 significant figures, then to `6 - szDecimals` decimals, each
     /// step half-to-even. (On exact ties the float version depends on binary
-    /// representation; the goldens exclude ties.)
+    /// representation; the goldens exclude ties.) A price that is 0 or rounds to
+    /// 0 is [`PxRuleError::ZeroPrice`].
     pub fn round_px_perp(self, sz_decimals: u8) -> Result<Self, PxRuleError> {
         let tick = perp_tick(sz_decimals)?;
         if self.0 == 0 {
-            return Ok(self);
+            return Err(PxRuleError::ZeroPrice);
         }
         let digits = self.0.ilog10() + 1;
         let sig_quantum = 10u64.pow(digits.saturating_sub(MAX_SIG_FIGS));
         let step1 = round_half_even(self.0, sig_quantum)?;
-        Ok(Self(round_half_even(step1, tick)?))
+        match round_half_even(step1, tick)? {
+            0 => Err(PxRuleError::ZeroPrice),
+            units => Ok(Self(units)),
+        }
     }
 
-    /// Whether Hyperliquid accepts this as a perp price: at most `6 - szDecimals`
-    /// decimals, and at most 5 significant figures unless it is an integer.
+    /// Whether this fits Hyperliquid's perp price rules: not 0, at most
+    /// `6 - szDecimals` decimals, and at most 5 significant figures unless it is
+    /// an integer.
     #[must_use]
     pub fn is_valid_px_perp(self, sz_decimals: u8) -> bool {
         let Ok(tick) = perp_tick(sz_decimals) else {
             return false;
         };
-        self.0.is_multiple_of(tick)
+        self.0 != 0
+            && self.0.is_multiple_of(tick)
             && (self.0.is_multiple_of(SCALE) || sig_figs(self.0) <= MAX_SIG_FIGS)
     }
 
     /// Round a size down to the lot `10^-szDecimals` (down, so a notional target
-    /// is never exceeded; the probe sizes for ~$12 so it stays above $10).
+    /// is never exceeded; the probe sizes for ~$12 so it stays above $10). A
+    /// non-zero size below one lot is [`PxRuleError::BelowOneLot`]; 0 stays 0.
     pub fn floor_to_lot(self, sz_decimals: u8) -> Result<Self, PxRuleError> {
         let lot = lot(sz_decimals)?;
+        if self.0 != 0 && self.0 < lot {
+            return Err(PxRuleError::BelowOneLot);
+        }
         Ok(Self(self.0 - self.0 % lot))
     }
 
-    /// Whether this size is a whole number of lots `10^-szDecimals`.
+    /// Whether this size is a whole number of lots `10^-szDecimals`. True for 0,
+    /// which only a reduce-only order may have; the signer checks that.
     #[must_use]
     pub fn is_valid_sz(self, sz_decimals: u8) -> bool {
         lot(sz_decimals).is_ok_and(|lot| self.0.is_multiple_of(lot))

@@ -13,6 +13,16 @@
 //! needs bundle lengths the contract does not pass), no seed book (callers
 //! resync from native diffs), no signer recovery (native's `user` is used),
 //! and translation allocates per block (timing here is not a speed claim).
+//!
+//! Two more gaps after a resync, because `Engine::resync` gets only native's
+//! raw book diffs, which carry neither fact:
+//! - No cloids: an order that native's diffs add is not found by a later
+//!   `cancelByCloid`, so that block is Unsupported.
+//! - The oid counter is one past the largest oid that came to rest. Oids
+//!   native spent on later legs that did not rest (IOC, rejects) are missing
+//!   from it, so later oids can be too low and their blocks diverge.
+//!
+//! Closing them needs the block's order statuses or responses in the contract.
 
 use hl_exec::{
     Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, Oid, OrderRef, OrderReq,
@@ -44,7 +54,9 @@ pub struct AssetGrid {
 pub struct HlExecEngine {
     inner: hl_exec::Engine,
     grids: Vec<AssetGrid>,
-    /// Native diffs `resync` could not apply (the engine state is then unspecified).
+    /// Blocks whose native diffs `resync` could not apply. The engine is then
+    /// at the start of that block, or, when a diff could not be converted
+    /// (unknown coin, off the grid, no side), as `execute_block` left it.
     pub resync_errors: u64,
 }
 

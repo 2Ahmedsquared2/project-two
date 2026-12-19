@@ -64,6 +64,16 @@ equals the SDK's `float_to_wire` (8 decimals max, trailing zeros stripped).
   representation; we are deterministic there.
 - Size: a multiple of `10^-szDecimals`. `floor_to_lot` rounds down, so the probe
   should size for about $12 notional to stay above the $10 minimum after flooring.
+- Price 0 is never valid: rounding to it is an error, and `sign_l1` refuses it.
+  Size 0 is valid on a reduce-only order only, where it means the whole position;
+  `sign_l1` refuses it on any other order. `floor_to_lot` returns an error for a
+  non-zero size below one lot, so a small reduce-only order cannot turn into a
+  full close. Source: the responses in 10,000 recorded mainnet blocks (heights
+  1256340000 to 1256349999). All 144 limit orders with price 0 got "Order has
+  invalid price.". Of those with a non-zero price and size 0, all 29 that were not
+  reduce-only got "Order has zero size."; of the 53 reduce-only ones, 6 filled, 8
+  rested and 39 were refused for other reasons. That size 0 means the whole
+  position is our reading of these, not checked against a position.
 - Spot rules (`8 - szDecimals` decimals) are not implemented.
 
 ## Golden vectors
