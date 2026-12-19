@@ -308,7 +308,16 @@ fn run(acts: &[Act]) -> Result<(), String> {
                     }],
                 );
                 let st = out.statuses_of(0)[0];
-                if rb.get(r::Oid(oid.0)).is_some() {
+                let live = rb.get(r::Oid(oid.0)).is_some();
+                if live && sz == 0 {
+                    // `Book::modify` takes a leg its caller has checked, as
+                    // book-check's replay does. A refused one changes nothing:
+                    // the books are compared below.
+                    if st != OrderStatus::Rejected(RejectReason::ZeroSize) || e.next_oid() != before
+                    {
+                        return Err(format!("act {i} {a:?}: ours {st:?} for size 0"));
+                    }
+                } else if live {
                     let ord = r::Order {
                         oid: r::Oid(before.0),
                         side: rside(side(bid)),
@@ -319,9 +328,7 @@ fn run(acts: &[Act]) -> Result<(), String> {
                     if !m.cancelled || !same_outcome(st, &m.placed, rt) {
                         return Err(format!("act {i} {a:?}: ours {st:?} theirs {m:?}"));
                     }
-                    if sz > 0 {
-                        placed.push((before, owner, cloid));
-                    }
+                    placed.push((before, owner, cloid));
                 } else if st != OrderStatus::Rejected(RejectReason::ModifyUnknownOrder)
                     || e.next_oid() != before
                 {

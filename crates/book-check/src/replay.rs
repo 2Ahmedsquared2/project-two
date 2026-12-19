@@ -416,9 +416,14 @@ impl Replayer {
     /// The new leg is validated before anything else. A leg rejected per order
     /// (tick/lot, unknown asset or tif) changes nothing: a modify's old order
     /// keeps its place, oid and cloid, and no oid is consumed.
-    // TODO(INFERENCE-§4.5-modify): that a rejected modify leaves the original
-    // resting is INFERENCE (`ACTION_ORDERING.md` §4.5: the exchange returns a
-    // per-order error for the modify); confirm against node order statuses.
+    // Native does the same: it checks the new order on its own, then cancels
+    // the old order, then places the new one. Mainnet blocks
+    // 1256340000..=1256359999 hold 532,496 refused modify legs; counting old
+    // orders later seen alive / gone, zero size keeps the old order (proven,
+    // 2 / 0) and a post-only order that would cross has cancelled it (proven,
+    // 0 / 258; `Book::modify` does that). Tick and lot size keep it (likely:
+    // no case in those blocks, but the same kind of check as zero size).
+    // Unknown asset or tif keeping it is INFERENCE.
     fn place_leg(&mut self, owner: Owner, wire: &OrderWire, old: Option<(u32, Oid)>) {
         let leg = match self.validate(wire) {
             Checked::Rejected => return,
