@@ -980,8 +980,10 @@ take_snapshot() { # take_snapshot LABEL [true] : l4/LABEL-<height in the file>.j
   t0="$(now_ms)"
   curl -s -f -m "$SNAP_TIMEOUT_S" -X POST "$INFO_URL" -H 'content-type: application/json' -d "$(snapshot_body "$tmp" "${2:-false}")" > /dev/null || rc=$?
   ms=$(($(now_ms) - t0))
+  # Native writes indented JSON, one token a line: "[" then the height, then "[".
+  # The closing "]]" is already read with whitespace removed; the height needs the same.
   if ((rc == 0)) && [ -s "$tmp" ] && [ "$(tail -c 8 "$tmp" | tr -d '[:space:]' | tail -c 2)" = "]]" ]; then
-    SNAP_H="$(head -c 60 "$tmp" | sed -n '1s/^[[:space:]]*\[[[:space:]]*\([0-9][0-9]*\)[[:space:]]*,.*/\1/p')"
+    SNAP_H="$(head -c 200 "$tmp" | tr -d '[:space:]' | sed -n 's/^\[\([0-9][0-9]*\),.*/\1/p')"
   fi
   if [ -n "$SNAP_H" ]; then
     mv "$tmp" "$SESSION_DIR/l4/$1-$SNAP_H.json"
