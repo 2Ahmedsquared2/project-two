@@ -11,7 +11,7 @@ use serde_json::{Map, Number, Value};
 /// last one and says nothing.
 ///
 /// Used for every free-form value on the line, the actions and the native
-/// responses. It is not `Value`'s own `Deserialize`: with serde_json's
+/// responses. It is not `Value`'s own `Deserialize`: with `serde_json`'s
 /// `raw_value` feature on (Cargo unifies it in from `p2-node` and
 /// `hl-dataset`), that one reads an object whose first key is
 /// `$serde_json::private::RawValue` as JSON text and parses the text again with
