@@ -353,7 +353,10 @@ fn response_nested_past_the_depth_limit_is_an_error() {
         let deep = format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
         let resp = format!(r#"{{"type":"order","data":{deep}}}"#);
         assert!(
-            matches!(decode_block(&with_response(&resp)), Err(BlockError::Json(_))),
+            matches!(
+                decode_block(&with_response(&resp)),
+                Err(BlockError::Json(_))
+            ),
             "depth {depth}"
         );
     }
