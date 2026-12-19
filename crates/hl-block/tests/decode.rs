@@ -259,6 +259,9 @@ fn duplicate_key_in_an_action_is_an_error() {
         // Below the top level: in an order, and in an object inside it.
         (r#""a":170,"#, r#""a":170,"a":170,"#),
         (r#"{"tif":"Ioc"}"#, r#"{"tif":"Alo","tif":"Ioc"}"#),
+        // Apart from the first copy, and an empty key.
+        (r#""a":170,"b":true,"#, r#""a":170,"b":true,"a":1,"#),
+        (r#""grouping":"na""#, r#""":1,"grouping":"na","":2"#),
     ] {
         let bad = lines()[0].replacen(from, to, 1);
         assert_ne!(bad, lines()[0]);

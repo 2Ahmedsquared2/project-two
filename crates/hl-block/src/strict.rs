@@ -76,9 +76,17 @@ impl<'de> Visitor<'de> for StrictVisitor {
         Ok(Value::Array(out))
     }
 
+    // The seen-keys set is the map being built: `insert` already searches for
+    // the key, so a repeat costs one `is_some` and no second structure. Same
+    // loop as `serde_json`'s own `Value` visitor, which drops the old value
+    // silently; keys are open-ended here, so a fixed key list or bitset would
+    // miss repeats in payloads. `next_key` then `next_value` is cheaper
+    // than `next_entry`, which builds a tuple per pair (measured, see PR 103).
+    #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut out = Map::new();
-        while let Some((name, StrictValue(v))) = map.next_entry::<String, _>()? {
+        while let Some(name) = map.next_key::<String>()? {
+            let StrictValue(v) = map.next_value()?;
             if out.insert(name, v).is_some() {
                 return Err(A::Error::custom("duplicate key in an action"));
             }
