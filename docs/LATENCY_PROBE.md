@@ -387,11 +387,33 @@ for, and the mempool join.
   `local_time - block_time` per block with a bucket per 10 minutes. This one
   does include the offset between the node's clock and the chain's.
 
+Things to know before a run:
+
+- `tail_stamp.py` refuses to start when `--out` is the `--file`, lies under
+  `--dir`, or is the same file as an input by link; otherwise it would read its
+  own output. It skips dotfiles and `*.tmp` when it picks the newest file.
+- With `--dir`, a new file is found at the next rescan (`--rescan-ms`, default
+  100), so its first lines can be stamped up to that much late. On
+  `node_order_statuses/hourly` that adds to the committed stamp at each hour
+  boundary. A partial last line is dropped (counted as `torn_lines`) when the
+  tail switches file or sees a truncation, never glued to the next line.
+- `join_mempool.py` keeps every mempool item in memory (millions for a
+  20-minute run). Run it offline, on a copy, after the node has stopped, not on
+  the node host during a measurement.
+- The stamped copy holds the whole line plus two stamps, like the mempool
+  itself: about 5 to 6 GB for a 20-minute phase B at 4 to 5 MB/s. Budget the
+  disk, and delete the copy when the numbers are written down.
+- The check of the hl-capture websocket arm against the current `trades`
+  channels is not part of these scripts.
+
 Not verified: the layout of a `mempool_txs` line. The node README gives the
-path and nothing else. `join_mempool.mempool_keys` reads `c`/`cloid` strings
-anywhere in the record and a top-level `hash`, `tx_hash` or `signature`; the
-committed side reads `order.cloid`, `order.oid` and an optional event `hash`.
-Check both against the first real sample and adjust the extractor.
+path and nothing else. `join_mempool.mempool_keys` reads cloids only from the
+orders an action places (`action.orders[*].c`, and the order inside `modify`
+and `batchModify`) and a top-level `hash`, `tx_hash` or `signature`; the
+committed side reads `order.cloid`, `order.oid` and an optional event `hash`
+inside an `events` list. Committed lines without that list are reported as
+`committed_unrecognised`. Check both against the first real sample and adjust
+the extractor.
 
 Tests: `python3 -m unittest discover -s scripts/tests` (run by `check.sh`),
 on fixtures with hand-computed leads.
