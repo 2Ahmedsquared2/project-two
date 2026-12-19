@@ -1296,4 +1296,36 @@ expect "N3: the page says a refusal in step 2 puts the tune back" 0 0 "refus.*tu
 expect "S3: the page names the left-over tune state" 0 0 "p2-tune.state" "$pagetext"
 expect "S5: the page says native runs as a user that could become root" 0 0 "become root" "$pagetext"
 
+# ---- the height in a book snapshot ----
+# Native writes indented JSON, one token a line: "[" then "  <height>," then "[".
+# A compact "[height,[...]]" is still accepted. No height, or no closing "]]", is refused.
+shome="$work/snapheight"
+node_home snapheight
+take_one() { # take_one BODY : curl writes BODY as the snapshot file; print the height and what was kept
+  printf '%s' "$1" > "$shome/body"
+  rm -rf "$shome/session1"
+  fn "$shome" 'curl() { o="$(printf "%s" "$*" | sed "s/.*\"outPath\":\"\([^\"]*\)\".*/\1/")"; cat "$HOME/body" > "$o"; }
+    take_snapshot start; printf "H=%s\n" "$SNAP_H"; ls "$SESSION_DIR/l4"; echo "--"; cat "$SESSION_DIR/snapshots.txt"'
+}
+pretty="$(printf '[\n  1262940466,\n  [\n  ]\n]\n')"
+compact='[1262940466,[]]'
+no_height="$(printf '[\n  [\n  ]\n]\n')"
+no_end="$(printf '[\n  1262940466,\n  [\n')"
+out="$(take_one "$pretty")"; rc=$?
+expect "a pretty-printed snapshot is accepted with its height" 0 "$rc" "^H=1262940466\$" "$out"
+expect "and kept under that height" 0 0 "start-1262940466.json" "$out"
+expect "and recorded as that height" 0 0 "start height 1262940466" "$out"
+refute "a pretty-printed snapshot is not a bad file" "start.bad" "$out"
+out="$(take_one "$compact")"; rc=$?
+expect "a compact snapshot is still accepted with its height" 0 "$rc" "^H=1262940466\$" "$out"
+expect "and the compact file is kept under that height" 0 0 "start-1262940466.json" "$out"
+out="$(take_one "$no_height")"; rc=$?
+expect "a snapshot with no height is refused" 0 "$rc" "^H=\$" "$out"
+expect "a snapshot with no height is kept as a bad file" 0 0 "start.bad" "$out"
+expect "a snapshot with no height is recorded as failed" 0 0 "start FAILED" "$out"
+out="$(take_one "$no_end")"; rc=$?
+expect "a snapshot with no end is refused" 0 "$rc" "^H=\$" "$out"
+expect "a snapshot with no end is kept as a bad file" 0 0 "start.bad" "$out"
+expect "a snapshot with no end is recorded as failed" 0 0 "start FAILED" "$out"
+
 exit "$fail"
