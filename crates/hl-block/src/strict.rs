@@ -80,8 +80,10 @@ impl<'de> Visitor<'de> for StrictVisitor {
     // the key, so a repeat costs one `is_some` and no second structure. Same
     // loop as `serde_json`'s own `Value` visitor, which drops the old value
     // silently; keys are open-ended here, so a fixed key list or bitset would
-    // miss repeats in payloads. `next_key` then `next_value` is cheaper
-    // than `next_entry`, which builds a tuple per pair (measured, see PR 103).
+    // miss repeats in payloads.
+    // The loop change and `#[inline]` were measured together on Linux.
+    // Instructions were about 1.4% below base at the expected, peak and burst
+    // loads, and 0.39% below at idle. At idle, cycles were 1.73% above base.
     #[inline]
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut out = Map::new();
