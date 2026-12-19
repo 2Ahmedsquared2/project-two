@@ -212,3 +212,80 @@ fn far_future_time_is_an_error() {
     );
     assert!(parse_time_ns("2554-07-21T23:34:33.709551616").is_err());
 }
+
+// Audit 2026-12-13, B11: a line that is not UTF-8 is one bad line, not the end
+// of the file.
+
+#[test]
+fn reader_continues_after_a_line_that_is_not_utf8() {
+    let l = lines();
+    let mut input = format!("{}\n", l[0]).into_bytes();
+    input.extend_from_slice(b"\xff\xfe\n");
+    input.extend_from_slice(format!("{}\n{}\n", l[1], l[2]).as_bytes());
+    let got: Vec<_> = Reader::new(input.as_slice()).collect();
+    assert_eq!(got.len(), 4, "{got:?}");
+    let e = got[1].as_ref().unwrap_err();
+    assert_eq!(e.line, 2);
+    assert!(matches!(e.error, BlockError::Utf8(_)), "{e}");
+    for (i, want) in [(0, l[0]), (2, l[1]), (3, l[2])] {
+        assert_eq!(got[i].as_ref().unwrap(), &decode_block(want).unwrap());
+    }
+}
+
+#[test]
+fn reader_reports_a_last_line_that_is_not_utf8_without_newline() {
+    let mut input = format!("{}\n", lines()[0]).into_bytes();
+    input.extend_from_slice(b"\xff");
+    let got: Vec<_> = Reader::new(input.as_slice()).collect();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[1].as_ref().unwrap_err().line, 2);
+}
+
+// Audit 2026-12-13, B12: a repeated key inside an action is an error, at any
+// depth, not "the last one wins".
+
+#[test]
+fn duplicate_key_in_an_action_is_an_error() {
+    for (from, to) in [
+        (
+            r#""type":"cancel","cancels""#,
+            r#""type":"order","type":"cancel","cancels""#,
+        ),
+        // The same key with its first letter written as a JSON unicode escape.
+        (
+            r#""type":"cancel","cancels""#,
+            r#""type":"order","\u0074ype":"cancel","cancels""#,
+        ),
+        // Below the top level: in an order, and in an object inside it.
+        (r#""a":170,"#, r#""a":170,"a":170,"#),
+        (r#"{"tif":"Ioc"}"#, r#"{"tif":"Alo","tif":"Ioc"}"#),
+        // Apart from the first copy, and an empty key.
+        (r#""a":170,"b":true,"#, r#""a":170,"b":true,"a":1,"#),
+        (r#""grouping":"na""#, r#""":1,"grouping":"na","":2"#),
+    ] {
+        let bad = lines()[0].replacen(from, to, 1);
+        assert_ne!(bad, lines()[0]);
+        match decode_block(&bad) {
+            Err(BlockError::Json(e)) => {
+                assert!(e.to_string().contains("duplicate key"), "{to}: {e}");
+            }
+            other => panic!("{to}: {other:?}"),
+        }
+    }
+}
+
+/// The duplicate check changes nothing else: every JSON kind decodes to the
+/// same value `serde_json` gives.
+#[test]
+fn action_payload_equals_the_plain_json_value() {
+    let action = r#"{"type":"cancel","n":null,"t":true,"f":false,"u":18446744073709551615,
+        "i":-9223372036854775808,"big":18446744073709551616,"frac":-0.038385,"exp":1e-7,
+        "s":"a\"é😀","e":{},"l":[],"nest":[[{"k":[1,"2",null]},{"k":2}],{"a":{"a":1}}]}"#;
+    let from = r#"{"type":"cancel","cancels":[{"a":3,"o":156190414000}]}"#;
+    let line = lines()[0].replacen(from, action, 1);
+    assert_ne!(line, lines()[0]);
+    let b = decode_block(&line).unwrap();
+    let want: serde_json::Value = serde_json::from_str(action).unwrap();
+    assert_eq!(b.bundles[0].actions[1].action, want);
+    assert_eq!(b.bundles[0].actions[1].action.to_string(), want.to_string());
+}

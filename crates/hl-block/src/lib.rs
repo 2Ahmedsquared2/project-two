@@ -8,9 +8,9 @@
 //! (blocks 1232430001..=1232432000: top-level `height`, `isFrontend`, null
 //! `user`). Everything else is still checked strictly:
 //! that is why every envelope here rejects unknown fields, and an action
-//! without a string `type` is an error. Action payloads and response data are
-//! kept as raw JSON: the engine decodes the ones it executes, the census counts
-//! all of them, so nothing is skipped silently.
+//! without a string `type` or with a repeated key is an error. Action payloads
+//! and response data are kept as raw JSON: the engine decodes the ones it
+//! executes, the census counts all of them, so nothing is skipped silently.
 //!
 //! One line = one block:
 //! `{"abci_block": {time, round, parent_round, proposer, hardfork,
@@ -26,6 +26,7 @@ use serde_json::Value;
 
 pub mod census;
 mod raw;
+mod strict;
 mod text;
 
 pub use text::{normalize_message, parse_time_ns, TimeError};
@@ -156,6 +157,9 @@ pub enum BlockError {
     /// Not the expected JSON shape (includes unknown fields).
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    /// The line is not valid UTF-8.
+    #[error("not UTF-8: {0}")]
+    Utf8(#[from] std::str::Utf8Error),
     /// Different number of response bundles and action bundles.
     #[error("{bundles} action bundles but {responses} response bundles")]
     BundleCount {
@@ -223,11 +227,22 @@ pub struct LineError {
     pub error: BlockError,
 }
 
-/// Iterates the blocks of a `replica_cmds` file. Blank lines are skipped; an
-/// I/O error ends the iteration after it is reported once.
+impl LineError {
+    /// True when reading the input failed, false when the line was read but
+    /// did not decode.
+    #[must_use]
+    pub fn is_io(&self) -> bool {
+        matches!(&self.error, BlockError::Json(e) if e.is_io())
+    }
+}
+
+/// Iterates the blocks of a `replica_cmds` file. Blank lines are skipped; a
+/// line that fails to decode, not UTF-8 included, is one error and the next
+/// line is read. An I/O error ([`LineError::is_io`]) ends the iteration after
+/// it is reported once.
 pub struct Reader<R> {
     inner: R,
-    buf: String,
+    buf: Vec<u8>,
     line: u64,
     done: bool,
 }
@@ -237,7 +252,7 @@ impl<R: BufRead> Reader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner,
-            buf: String::new(),
+            buf: Vec::new(),
             line: 0,
             done: false,
         }
@@ -251,14 +266,15 @@ impl<R: BufRead> Iterator for Reader<R> {
         while !self.done {
             self.buf.clear();
             self.line += 1;
-            match self.inner.read_line(&mut self.buf) {
+            match self.inner.read_until(b'\n', &mut self.buf) {
                 Ok(0) => self.done = true,
                 Ok(_) => {
-                    let l = self.buf.trim_end_matches(['\n', '\r']);
-                    if l.trim().is_empty() {
-                        continue;
-                    }
-                    return Some(decode_block(l).map_err(|error| LineError {
+                    let block = match std::str::from_utf8(&self.buf) {
+                        Ok(l) if l.trim().is_empty() => continue,
+                        Ok(l) => decode_block(l.trim_end_matches(['\n', '\r'])),
+                        Err(e) => Err(e.into()),
+                    };
+                    return Some(block.map_err(|error| LineError {
                         line: self.line,
                         error,
                     }));

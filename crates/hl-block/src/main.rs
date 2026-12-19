@@ -33,16 +33,22 @@ fn walk(p: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn feed<R: std::io::BufRead>(c: &mut Census, r: R, name: &str) {
+/// Adds every block and decode error of `r`; false when reading it failed.
+#[must_use]
+fn feed<R: std::io::BufRead>(c: &mut Census, r: R, name: &str) -> bool {
     for item in Reader::new(r) {
         match item {
             Ok(b) => c.add(&b),
             Err(e) => {
                 eprintln!("{name}: {e}");
+                if e.is_io() {
+                    return false;
+                }
                 c.add_error(&e.error.to_string());
             }
         }
     }
+    true
 }
 
 fn main() -> ExitCode {
@@ -60,7 +66,9 @@ fn main() -> ExitCode {
     let mut c = Census::default();
     for i in inputs {
         if i == "-" {
-            feed(&mut c, std::io::stdin().lock(), "-");
+            if !feed(&mut c, std::io::stdin().lock(), "-") {
+                return ExitCode::from(2);
+            }
             continue;
         }
         let mut files = Vec::new();
@@ -70,11 +78,12 @@ fn main() -> ExitCode {
         }
         for f in files {
             match std::fs::File::open(&f) {
-                Ok(fh) => feed(
-                    &mut c,
-                    BufReader::with_capacity(1 << 20, fh),
-                    &f.display().to_string(),
-                ),
+                Ok(fh) => {
+                    let r = BufReader::with_capacity(1 << 20, fh);
+                    if !feed(&mut c, r, &f.display().to_string()) {
+                        return ExitCode::from(2);
+                    }
+                }
                 Err(e) => {
                     eprintln!("{}: {e}", f.display());
                     return ExitCode::from(2);
