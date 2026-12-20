@@ -44,6 +44,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::account::{AccountCapacity, AccountRules, Accounts, UserId};
 use crate::book::{Book, BookError, NewOrder, Restored, Taker};
 use crate::types::{
     ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, MinValue,
@@ -94,6 +95,10 @@ pub struct EngineConfig {
     pub stp: bool,
     /// ALO priority tail window in ms (docs: 400). 0 disables priority placement.
     pub alo_priority_window_ms: u64,
+    /// Room reserved for the account tables.
+    pub accounts: AccountCapacity,
+    /// The account rules we could only guess. Nothing reads them yet.
+    pub rules: AccountRules,
 }
 
 impl Default for EngineConfig {
@@ -101,6 +106,8 @@ impl Default for EngineConfig {
         Self {
             stp: true,
             alo_priority_window_ms: 400,
+            accounts: AccountCapacity::default(),
+            rules: AccountRules::default(),
         }
     }
 }
@@ -167,6 +174,8 @@ pub struct Engine {
     min_value: Vec<Option<MinValue>>,
     /// Per book, from [`UserAction::ReferencePrices`]. Not block state either.
     clear_sz: Vec<Option<Sz>>,
+    /// Block state: journaled, undone by `resync` with the books.
+    accounts: Accounts,
     out: BlockOutcome,
     touched: Vec<u32>,
     touched_mark: Vec<bool>,
@@ -235,6 +244,8 @@ impl Engine {
             touched_mark: vec![false; books.len()],
             min_value: vec![None; books.len()],
             clear_sz: vec![None; books.len()],
+            // Sized on their own: users are not spread evenly over assets.
+            accounts: Accounts::with_capacity(config.accounts, books.len(), cap.events_per_block),
             books,
             by_asset,
             oids: HashMap::with_capacity_and_hasher(cap.orders, Fx::default()),
@@ -473,6 +484,7 @@ impl Engine {
         }
         self.touched.clear();
         self.cloid_journal.clear();
+        self.accounts.begin();
         self.block_start_oid = self.next_oid;
         self.out.clear(block_time_ms);
     }
@@ -929,7 +941,30 @@ impl Engine {
                 None => cloids.remove(&k),
             };
         }
+        self.accounts.undo();
         self.next_oid = self.block_start_oid;
+    }
+
+    /// The account tables.
+    #[must_use]
+    pub fn accounts(&self) -> &Accounts {
+        &self.accounts
+    }
+
+    /// The account tables, for loading them and for the driver's own
+    /// changes; a change made after a block started is undone by `resync`.
+    pub fn accounts_mut(&mut self) -> &mut Accounts {
+        &mut self.accounts
+    }
+
+    /// After [`Engine::resync`]: our account state for the block is undone,
+    /// native's is not known. Marks each of `users` (everyone the block
+    /// touched) as unknown, so no account check answers for them until they
+    /// are loaded again. Ids never given are skipped.
+    pub fn resync_accounts(&mut self, users: &[UserId]) {
+        for &u in users {
+            self.accounts.mark_unknown(u);
+        }
     }
 
     /// The resting order an `Update` or `Remove` names, if user, side and
@@ -1044,7 +1079,7 @@ impl Engine {
     /// Check every book's invariants and that the indexes match the books.
     #[must_use]
     pub fn check_invariants(&self) -> bool {
-        if !self.books.iter().all(Book::check_invariants) {
+        if !self.books.iter().all(Book::check_invariants) || !self.accounts.check_invariants() {
             return false;
         }
         let live: usize = self.books.iter().map(Book::order_count).sum();
