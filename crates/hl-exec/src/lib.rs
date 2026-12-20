@@ -14,6 +14,7 @@
 //!
 //! No floats, no `unsafe` (the workspace forbids it).
 
+pub mod account;
 pub mod book;
 pub mod decimal;
 pub mod engine;
