@@ -38,8 +38,10 @@ What the script expects from the aws side, and how the script checks it.
 | The shutdown behaviour of `<INSTANCE>` reads `stop`, not `terminate`: the timer powers off from inside, and `terminate` would delete the disk | not checked by the script; step 1 prints the reminder |
 | Nobody outside reaches port 3001 of `<SG>`; 4001 and 4002 are let in. Read the rule, write it down, change nothing. Report it if it differs | the script does not test the port. It refuses to start native without `--port-3001-closed`, which is the operator's word |
 | After boot, `--preflight` prints `a power-off is scheduled 240 min after boot` | preflight fails without a scheduled power-off |
-| An upload role is on the machine. It may write `session1-*` keys of `<BUCKET>` | not checked by the script. Without it the data stays on the disk |
+| An upload role is on the machine. It may write `session1-*` keys of `<BUCKET>` | not checked by the script (the aws agent's upload test, runbook step 5). Without it the data stays on the disk |
 | The `aws` command is installed on the machine, for the upload | not checked by the script |
+| `host/p2-s1-sudoers-rm.service` is installed in `/etc/systemd/system`, enabled, and the machine was rebooted once after that. It removes the temporary sudo grant at every boot | preflight: the installed file equals the committed one byte for byte, `systemctl is-enabled` says enabled, and `/run/p2-s1-sudoers-rm.done` exists (`/run` is empty after every boot, so the unit ran at this boot). `systemd-analyze verify` runs when the tool is there |
+| `$SESSION1_DIR/upload.conf` holds `bucket=`, `prefix=session1-<UTC>`, `aws_config=<PATH>` and optionally `profile=` (default `up`): names only, no secret | not checked by preflight. Without it the host copies nothing and stops nothing at the end, and the aws agent must |
 | The session is driven with `aws ssm send-command`. The `session-manager-plugin` is not installed on the Mac | not checked by the script |
 | The Mac has 10 GB free | not checked by the script; step 1 prints the reminder |
 | The code is at the exact commit (end of this page). The repo is public, so no credential is needed | step 1 writes `git rev-parse HEAD` to `steps.log`. It does not compare it |
@@ -337,6 +339,7 @@ A stop writes `STOPPED.txt`, stops native, packs and exits 3. What is kept:
 | not at the tip within 5 minutes, no readable timing line, the newest one over 60 s old, or no file grows in 60 s | step 3 |
 | no new block for 5 minutes | step 4 |
 | native does not stop within 300 s | step 5 |
+| 45 GB sent since step 1 (transmit bytes of `/proc/net/dev`, `lo` left out; the count is written to `net_sent_start` in step 1) | while the script waits |
 
 "While the script waits" is every 30 seconds in a wait for the tip and every
 minute in steps 4 and 5. Steps 1 and 3 check once or twice as well. It is not
@@ -368,10 +371,36 @@ Four other ends:
   other. The exit says that a must-have item is missing. After a stop condition
   the exit stays 3, and `RECORDING.txt` says the same.
 
-**After every end the machine is still on and billed**, until the `aws` agent
-stops it or the timer does, 400 minutes after boot. A reboot starts the 240, 330
-and 400 minutes again, so the `aws` agent keeps its own deadline, counted from the
-first start.
+**After every end of steps 1 to 7 the machine is still on and billed**, until the
+host stops itself (next section), the `aws` agent stops it or the timer does, 400
+minutes after boot. A reboot starts the 240, 330 and 400 minutes again, so the
+`aws` agent keeps its own deadline, counted from the first start.
+
+## The host uploads and stops itself
+
+Nobody has to be awake at the end. After step 7, and after a stop (exit 3), a failed
+pack (exit 4) or an incomplete recording (exit 5), `session1.sh` runs
+`host/session1_post.sh`, when `$SESSION1_DIR/upload.conf` exists. In order, each
+step written to `post.txt`, a failure written and the next step still run:
+
+1. copy `SHA256SUMS`, `records.tgz`, `STATUS.txt` and `RECORDING.txt` to
+   `s3://<BUCKET>/<prefix>/`, each with `--checksum-algorithm SHA256`;
+2. the raw `session1-*.tar.*`, only when it is under 50 GB and the machine has been
+   up under 375 minutes (the power-off is at 400); otherwise `post.txt` says it
+   stays on the disk;
+3. `systemctl enable hl-visor.service`, left inactive;
+4. `shutdown -h +2`;
+5. remove `/etc/sudoers.d/90-session1` and check that `sudo -n true` is refused;
+6. copy `post.txt` last. It is the done marker: it exists in the bucket only when
+   the host got to its end. The power-off is 2 minutes away by then.
+
+The prefix must start with `session1-`; any other is refused and nothing is copied,
+but 3 to 5 still run. Without `upload.conf` the host does none of it, and the aws
+agent copies and stops the machine as before. The boot unit
+`host/p2-s1-sudoers-rm.service` is the second guard for the sudo grant: it removes
+the file at every boot, early (`DefaultDependencies=no`, before `sysinit.target`, no
+ordering on the network), and writes `/run/p2-s1-sudoers-rm.done` so that preflight
+can see it ran at this boot.
 
 ## If the sync cannot finish
 
@@ -409,7 +438,11 @@ Step 7 writes to `<NODE_HOME>/session1/out`:
   archive instead; before the tip it stays on the disk.
 - `SHA256SUMS`.
 
-Each archive is read back on the machine before it counts. Then:
+Each archive is read back on the machine before it counts. With an `upload.conf`
+the host has copied them by now (above) and the aws agent only verifies S3: the
+file count and sizes, the checksum of the large file, `post.txt` present and no
+unfinished multipart upload; then it deletes the temporary volume. Without an
+`upload.conf`:
 
 1. Upload each file and read it back **before the machine stops**. `run.log` prints
    these lines with the real names. The second command must print the hash that
