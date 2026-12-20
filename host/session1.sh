@@ -12,9 +12,12 @@
 #
 #        host/session1.sh replay DIR              later, on any machine: build our tools and replay the recording in DIR
 #
-# The paid session only records: steps 1 to 5, then 7 (pack and check). Then comes
-# the upload. The replay is no step of it (there is no step 6): DIR holds the files
-# of out/ (session1-<utc>.tar.zst, records.tgz, SHA256SUMS), results go to DIR/replay.
+# The paid session records: steps 1 to 5, then 7 (pack and check). Then the host
+# uploads and stops itself (session1_post.sh), when $SESSION1_DIR/upload.conf
+# exists; the aws agent only installs host/p2-s1-sudoers-rm.service (preflight
+# checks it), writes upload.conf and the grant, and later verifies S3. Without
+# upload.conf the aws agent uploads. The replay is no step of it (there is no
+# step 6): DIR holds the files of out/ (session1-<utc>.tar.zst, records.tgz, SHA256SUMS), results go to DIR/replay.
 #
 # This script runs no AWS command. Starting and stopping the machine, reading
 # the security group rule and the copy to the bucket are printed as MANUAL steps
@@ -121,6 +124,12 @@ TIMER_FAILS=0
 LAST_MAJFLT=""
 LAST_MAJFLT_AT=0
 MAJ_STREAK=0
+UNIT_NAME=p2-s1-sudoers-rm.service # the boot unit that removes the sudo grant (host/p2-s1-sudoers-rm.service)
+UNIT_DIR=/etc/systemd/system       # where it is installed
+UNIT_MARKER=p2-s1-sudoers-rm.done  # what it writes under RUN_DIR once it has run at this boot
+RUN_DIR=/run                       # empty after every boot
+NETDEV="${SESSION1_NETDEV:-/proc/net/dev}"
+SENT_STOP_BYTES=45000000000        # stop condition: this many bytes sent since the session start (the limit is 45 GB)
 
 usage() {
   cat <<'EOF'
@@ -332,10 +341,31 @@ halt() { # halt REASON : stop native, pack what exists, exit 3
   exit 3
 }
 
+sent_bytes() { # bytes sent on every interface but lo, since the machine booted (the transmit column of /proc/net/dev); 1 when unreadable
+  [ -r "$NETDEV" ] || return 1
+  awk -F: '$2 != "" && $1 !~ /^ *lo$/ { split($2, a, " "); s += a[9] } END { printf "%.0f\n", s }' "$NETDEV"
+}
+record_net_baseline() { # step 1: the count the 45 GB are measured from; a second go keeps the first
+  local b
+  if [ -s "$SESSION_DIR/net_sent_start" ]; then return 0; fi
+  if b="$(sent_bytes)"; then echo "$b" > "$SESSION_DIR/net_sent_start"
+  else status "ATTENTION: $NETDEV cannot be read: the 45 GB stop on sent traffic does not work in this session"; fi
+}
+sent_since_start() { # bytes sent since step 1; the counter starts again at a reboot, then all of it counts
+  local base now
+  base="$(cat "$SESSION_DIR/net_sent_start" 2> /dev/null || true)"
+  case "$base" in "" | *[!0-9]*) return 0 ;; esac
+  now="$(sent_bytes)" || return 0
+  if ((now < base)); then base=0; fi
+  echo $((now - base))
+}
+
 check_stops() {
   if ((WRAPUP == 1)); then return 0; fi
-  local mins free avail mf now
+  local mins free avail mf now sent
   keep_timer
+  sent="$(sent_since_start)"
+  if [ -n "$sent" ] && ((sent >= SENT_STOP_BYTES)); then halt "sent traffic $((sent / 1000000000)) GB since the start has reached the limit of $((SENT_STOP_BYTES / 1000000000)) GB"; fi
   mins="$(elapsed_min)"
   if ((mins > TOTAL_STOP_MIN)); then halt "total time ${mins} min since boot is over ${TOTAL_STOP_MIN} min"; fi
   free="$(free_gb)"
@@ -599,6 +629,7 @@ preflight() {
   pf_zstd
   pf_clock
   pf_timer
+  pf_boot_unit
   pf_binary
   pf_native_times
   pf_states
@@ -654,6 +685,23 @@ pf_timer() { # alone, this sees what the machine set at boot; in a real run, wha
   after=$(((at - $(now_ms) / 1000 + $(uptime_s) + 30) / 60))
   if ((after > AUTO_STOP_MIN)); then pf_fail "the power-off is scheduled $after min after boot, past the limit of ${AUTO_STOP_MIN}"
   else pf_ok "a power-off is scheduled $after min after boot"; fi
+}
+
+have_analyze() { command -v systemd-analyze > /dev/null; }
+pf_boot_unit() { # the unit that takes the sudo grant away at every boot: as committed, enabled, and run at THIS boot
+  local installed="$UNIT_DIR/$UNIT_NAME" good=1
+  if [ ! -e "$installed" ]; then
+    pf_fail "boot unit $UNIT_NAME is not installed in $UNIT_DIR (the aws agent copies host/$UNIT_NAME there, enables it and reboots once)"; return 0
+  fi
+  if ! cmp -s "$installed" "$here/$UNIT_NAME"; then pf_fail "boot unit $UNIT_NAME differs from host/$UNIT_NAME in this repo"; good=0; fi
+  if [ "$(systemctl is-enabled "$UNIT_NAME" 2> /dev/null || true)" != enabled ]; then pf_fail "boot unit $UNIT_NAME is not enabled (systemctl is-enabled)"; good=0; fi
+  if [ ! -e "$RUN_DIR/$UNIT_MARKER" ]; then pf_fail "boot unit $UNIT_NAME has not run at this boot: $RUN_DIR/$UNIT_MARKER is missing (reboot once after installing it)"; good=0; fi
+  if have_analyze; then
+    if ! systemd-analyze verify "$installed" > /dev/null 2>&1; then pf_fail "systemd-analyze verify of $installed fails"; good=0; fi
+  else
+    pf_skip "systemd-analyze verify of the boot unit (systemd-analyze is not installed)"
+  fi
+  if ((good == 1)); then pf_ok "boot unit $UNIT_NAME is installed as committed, enabled, and ran at this boot"; fi
 }
 
 pf_units() {
@@ -783,6 +831,7 @@ step1() {
   fi
   check "disk free is at least ${MIN_FREE_GB} GB on the data volume" check_stops
   check "MemAvailable is at least ${MIN_AVAIL_MB} MB" check_stops
+  check "the bytes sent so far (/proc/net/dev) into net_sent_start: the 45 GB stop counts from it" record_net_baseline
   check "the commit this runs from: git rev-parse HEAD, into steps.log" log_commit
   cmd free -m
   cmd df -h "$HL_HOME"
@@ -1243,6 +1292,7 @@ step7() {
   manual "write hours run (this session's elapsed time is in steps.log) and the bill estimate in the spend record and the ledger"
   put steps.log "step 7 end $(date -u +%FT%TZ); session over"
   STEP7_DONE=1
+  post_session
   say ""
   if ((PACK_FAILED == 1)); then
     status "ATTENTION: PACK FAILED, see pack.txt"
@@ -1257,6 +1307,16 @@ step7() {
   say "SESSION OVER: the recording is packed. Next comes the upload: hand the MANUAL lines above to the aws agent."
   say "The replay is not part of the session: later, on any machine, 'host/session1.sh replay <folder with the files of out/>'."
   if ((INCOMPLETE == 1 && HALTED == 0)); then exit 5; fi
+}
+
+post_session() { # at every ending: copy, power off in 2 min, take the sudo grant away (session1_post.sh); only with an upload.conf
+  if ((DRY == 1)); then plan "bash $here/session1_post.sh   (only when $SESSION_DIR/upload.conf exists)"; return 0; fi
+  if [ ! -s "$SESSION_DIR/upload.conf" ]; then
+    say "post session: no upload.conf in $SESSION_DIR, so nothing is copied and the machine is not stopped from here: the aws agent copies and stops it."
+    return 0
+  fi
+  say "post session: copying to the bucket from upload.conf, then power-off in 2 min (details in $SESSION_DIR/post.txt)"
+  bash "$here/session1_post.sh" || status "ATTENTION: a step after the session did not work, see post.txt"
 }
 
 limited() { # limited RESERVE_S CMD... : CMD, stopped when step 7 has only RESERVE_S left

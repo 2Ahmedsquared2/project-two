@@ -75,7 +75,9 @@ exit 0'
 stub uname 'if [ -n "$T_LINUX" ]; then echo Linux; else exec /usr/bin/uname "$@"; fi'
 stub pgrep 'exit 1'
 stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ ! -e "$HOME/unit-broken" ]'
-stub systemctl 'echo "systemctl $*" >> "$HOME/calls"'
+stub systemctl 'if [ "$1" = is-enabled ]; then echo "${T_ENABLED:-enabled}"; [ "${T_ENABLED:-enabled}" = enabled ]; exit; fi # a read, not logged
+echo "systemctl $*" >> "$HOME/calls"'
+stub systemd-analyze '[ "$T_VERIFY" != fail ]'
 stub nice 'echo "nice $*" >> "$HOME/calls"; shift 2; exec "$@"'
 for n in free nproc pkill; do stub "$n" 'exit 0'; done
 
@@ -90,6 +92,9 @@ newest_files() {
   if [ -n "$l" ]; then ls -t $l | head -n "$2"; fi
 }
 SCHED_FILE="$HOME/scheduled"
+UNIT_DIR="$HOME/unit"                                   # where the boot unit is installed
+RUN_DIR="$HOME/run"                                     # stands for /run
+NETDEV="$HOME/netdev"                                   # stands for /proc/net/dev
 uptime_s() { cat "$HOME/up"; }                          # the test moves this clock
 now_ms() { echo $(((1800000000 + $(uptime_s)) * 1000)); } # booted at 1800000000
 avail_mb() { echo 9000; }
@@ -127,6 +132,9 @@ EOF
 [ "$1" = native-times ] && grep -q apply_duration "$2"
 EOF
   chmod +x "$h/hl-node" "$h/bin/p2-node"
+  mkdir -p "$h/unit" "$h/run" # the boot unit installed as committed, and the marker it wrote at this boot
+  cp "$here/p2-s1-sudoers-rm.service" "$h/unit/" 2> /dev/null || echo "[Unit]" > "$h/unit/p2-s1-sudoers-rm.service"
+  : > "$h/run/p2-s1-sudoers-rm.done"
   echo '{"height":7,"block_time":"2026-12-01T00:00:00.5","begin_block_wall_time":"2026-12-01T00:00:00.6","apply_duration":0.01}' > "$h/hl/data/node_fast_block_times/hourly/20261201/5"
   echo good > "$h/hl/data/periodic_abci_states/20261201/10000.rmp"
 }
@@ -589,6 +597,7 @@ expect "native runs in its own unit" 0 0 "--unit=visor-A .*append:$d/session1/vi
 refute "step 2 builds nothing" "cargo build" "$call"
 stub cargo 'echo "cargo $*" >> "$HOME/calls"'
 mkdir -p "$d/host"; for n in capture-host.sh tune.sh; do printf '#!/bin/sh\n' > "$d/host/$n"; chmod +x "$d/host/$n"; done
+cp "$here/p2-s1-sudoers-rm.service" "$d/host/"
 rm "$d/calls"
 out="$(fn "$d" "$polls"'here="$HOME/host"; step1')"; expect "step 1 runs" 0 $? "STEP 1" "$out"
 refute "step 1 builds nothing" "cargo build" "$(cat "$d/calls" 2> /dev/null)"
@@ -1327,5 +1336,178 @@ out="$(take_one "$no_end")"; rc=$?
 expect "a snapshot with no end is refused" 0 "$rc" "^H=\$" "$out"
 expect "a snapshot with no end is kept as a bad file" 0 0 "start.bad" "$out"
 expect "a snapshot with no end is recorded as failed" 0 0 "start FAILED" "$out"
+
+# ---- the unattended end: boot unit, its preflight check, the post script, the sent-bytes stop ----
+unit="$here/p2-s1-sudoers-rm.service"
+unittext="$(cat "$unit" 2> /dev/null)"
+expect "U1: the boot unit is committed and is a oneshot" 0 0 "^Type=oneshot" "$unittext"
+expect "U1: no default dependencies, so no cycle with the early boot" 0 0 "^DefaultDependencies=no" "$unittext"
+expect "U1: after the local file systems" 0 0 "^After=local-fs.target" "$unittext"
+expect "U1: before sysinit" 0 0 "^Before=sysinit.target" "$unittext"
+refute "U1: no ordering on the network" "network" "$unittext"
+expect "U1: wanted by sysinit" 0 0 "^WantedBy=sysinit.target" "$unittext"
+expect "U1: it removes the grant" 0 0 "^ExecStart=.*rm -f /etc/sudoers.d/90-session1" "$unittext"
+expect "U1: it writes a marker under /run afterwards" 0 0 "^ExecStartPost=.*/run/p2-s1-sudoers-rm.done" "$unittext"
+
+# the preflight check of the installed unit
+node_home pu
+out="$(fn "$work/pu" preflight)"
+expect "U2: a good unit passes" 0 $? "ok: .*p2-s1-sudoers-rm" "$out"
+rm "$work/pu/unit/p2-s1-sudoers-rm.service"
+out="$(fn "$work/pu" preflight)"; pf_refuses "U2: unit not installed" "p2-s1-sudoers-rm.*not installed" "$out" $?
+echo "[Unit]" > "$work/pu/unit/p2-s1-sudoers-rm.service"
+out="$(fn "$work/pu" preflight)"; pf_refuses "U2: unit differs from the committed one" "p2-s1-sudoers-rm.*differs" "$out" $?
+cp "$unit" "$work/pu/unit/" 2> /dev/null
+printf '\n' >> "$work/pu/unit/p2-s1-sudoers-rm.service"
+out="$(fn "$work/pu" preflight)"; pf_refuses "U2: one added byte is a difference" "differs" "$out" $?
+cp "$unit" "$work/pu/unit/" 2> /dev/null
+out="$(T_ENABLED=disabled fn "$work/pu" preflight)"; pf_refuses "U2: unit not enabled" "p2-s1-sudoers-rm.*not enabled" "$out" $?
+rm "$work/pu/run/p2-s1-sudoers-rm.done"
+out="$(fn "$work/pu" preflight)"; pf_refuses "U2: no marker, the unit has not run at this boot" "p2-s1-sudoers-rm.*not run at this boot" "$out" $?
+: > "$work/pu/run/p2-s1-sudoers-rm.done"
+out="$(T_VERIFY=fail fn "$work/pu" preflight)"; pf_refuses "U2: systemd-analyze verify fails" "systemd-analyze" "$out" $?
+out="$(fn "$work/pu" 'have_analyze() { false; }; preflight')"
+expect "U2: without systemd-analyze the verify is skipped with a note" 0 $? "PREFLIGHT PASSED" "$out"
+expect "U2: and the note says so" 0 0 "systemd-analyze" "$out"
+
+# the sent-bytes stop
+netfile() { # netfile HOME TX : a /proc/net/dev with TX sent on eth0 (lo is not counted)
+  printf 'Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: 1000 10 0 0 0 0 0 0 99999999999 10 0 0 0 0 0 0\n  eth0: 5000 10 0 0 0 0 0 0 %s 10 0 0 0 0 0 0\n' "$2" > "$1/netdev"
+}
+node_home nt
+netfile "$work/nt" 7000
+out="$(fn "$work/nt" 'sent_bytes')"
+expect "S1: sent bytes are the transmit bytes of every interface but lo" 0 $? "^7000$" "$out"
+mkdir -p "$work/nt/session1"
+out="$(fn "$work/nt" 'record_net_baseline; record_net_baseline; cat "$SESSION_DIR/net_sent_start"')"
+expect "S1: step 1 writes the baseline" 0 $? "^7000$" "$out"
+netfile "$work/nt" 9000
+out="$(fn "$work/nt" 'record_net_baseline; cat "$SESSION_DIR/net_sent_start"')"
+expect "S1: a second go keeps the first baseline" 0 $? "^7000$" "$out"
+rm "$work/nt/netdev"; rm -f "$work/nt/session1/net_sent_start"
+out="$(fn "$work/nt" "$stops"'sched 400; at_min 100; record_net_baseline; ls "$SESSION_DIR"; check_stops; echo STILL-HERE')"
+expect "S1: an unreadable /proc/net/dev is said, not fatal" 0 $? "ATTENTION.*45 GB stop" "$out"
+expect "S1: and the checks go on" 0 0 "STILL-HERE" "$out"
+refute "S1: and no baseline is written" "net_sent_start" "$out"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+expect "S1: the dry run lists the baseline" 0 $? "bytes sent" "$out"
+sentcase() { # sentcase TX : check_stops with the baseline 1,000,000,000 and TX sent now
+  netfile "$work/nt" "$1"
+  fn "$work/nt" "$stops"'sched 400; at_min 100; mkdir -p "$SESSION_DIR"; echo 1000000000 > "$SESSION_DIR/net_sent_start"; check_stops; echo PAST'
+}
+out="$(sentcase 45999999999)"; rc=$?
+expect "S1: 1 byte under 45 GB sent is no stop" 0 "$rc" PAST "$out"
+out="$(sentcase 46000000000)"; rc=$?
+expect "S1: 45 GB sent halts the session" 3 "$rc" "STOP CONDITION.*sent.*45" "$out"
+refute "S1: and goes no further" PAST "$out"
+rm "$work/nt/session1/net_sent_start"
+out="$(netfile "$work/nt" 90000000000; rm -f "$work/nt/session1/net_sent_start"; fn "$work/nt" "$stops"'sched 400; at_min 100; check_stops; echo PAST')"; rc=$?
+expect "S1: no baseline, no stop" 0 "$rc" PAST "$out"
+
+# the post script, with aws, sudo and the clock as stubs
+pstubs="$work/pstubs"; mkdir "$pstubs"
+pstub() { printf '#!/bin/sh\n%s\n' "$2" > "$pstubs/$1"; chmod +x "$pstubs/$1"; }
+pstub aws 'echo "aws $*" >> "$HOME/calls"; echo "env $AWS_CONFIG_FILE $AWS_PROFILE" >> "$HOME/awsenv"
+case "$*" in *"$T_AWS_FAIL"*) [ -n "$T_AWS_FAIL" ] && exit 1 ;; esac
+exit 0'
+pstub sudo 'echo "sudo $*" >> "$HOME/calls"
+shift
+case "$1" in
+  true) [ -e "$SESSION1_SUDOERS" ] ;;
+  rm) [ -e "$HOME/rm-broken" ] && exit 1; exec rm "$2" "$3" ;;
+  shutdown) [ -e "$HOME/shutdown-broken" ] && exit 1; exit 0 ;;
+  *) exit 0 ;;
+esac'
+post="$here/session1_post.sh"
+post_home() { # post_home NAME : a finished session with its out/ files and an upload.conf
+  local h="$work/$1"
+  mkdir -p "$h/session1/out" "$h/proc" "$h/sd"
+  echo "x" > "$h/session1/out/SHA256SUMS"; echo "x" > "$h/session1/out/records.tgz"
+  echo "x" > "$h/session1/out/session1-20261220T010000Z.tar.zst"
+  echo "x" > "$h/session1/STATUS.txt"; echo "x" > "$h/session1/RECORDING.txt"
+  printf 'bucket=test-bucket\nprefix=session1-20261220T000000Z\naws_config=%s/s1-aws.cfg\nprofile=up\n' "$h" > "$h/session1/upload.conf"
+  echo "13000.50 1000.0" > "$h/proc/uptime"
+  echo grant > "$h/sd/90-session1"
+}
+run_post() { # run_post HOME : the post script on that home
+  HOME="$1" SESSION1_DIR="$1/session1" SESSION1_PROC="$1/proc" SESSION1_SUDOERS="$1/sd/90-session1" PATH="$pstubs:$PATH" bash "$post" 2>&1
+}
+dests() { grep '^aws ' "$1/calls" | awk '{print $5}' | sed 's|s3://test-bucket/session1-20261220T000000Z/||' | tr '\n' ' '; }
+sudo_lines() { grep '^sudo ' "$1/calls" | sed 's|'"$1"'/sd/||' | tr '\n' '|'; }
+post_home pg
+out="$(run_post "$work/pg")"; rc=$?
+expect "P1: a good ending exits 0" 0 "$rc" "" "$out"
+expect "P1: the uploads go in order, post.txt last" 0 0 "^SHA256SUMS records.tgz STATUS.txt RECORDING.txt session1-20261220T010000Z.tar.zst post.txt $" "$(dests "$work/pg")"
+expect "P1: visor enabled, shutdown in 2 min, grant removed, then checked" 0 0 "^sudo -n systemctl enable hl-visor.service|sudo -n shutdown -h +2|sudo -n rm -f 90-session1|sudo -n true|$" "$(sudo_lines "$work/pg")"
+n="$(grep -c -- '--checksum-algorithm SHA256' "$work/pg/calls")"; [ "$n" = 6 ] && ok "P1: all 6 copies ask for the SHA256 checksum" || bad "P1: all 6 copies ask for the SHA256 checksum ($n)"
+expect "P1: aws gets the config path and the profile" 0 0 "^env $work/pg/s1-aws.cfg up$" "$(head -n1 "$work/pg/awsenv")"
+[ ! -e "$work/pg/sd/90-session1" ] && ok "P1: the grant file is gone" || bad "P1: the grant file is gone"
+expect "P1: post.txt says the grant is refused now" 0 0 "sudo -n true.*refused" "$(cat "$work/pg/session1/post.txt")"
+expect "P1: post.txt names each upload" 0 0 "upload records.tgz: ok" "$(cat "$work/pg/session1/post.txt")"
+# a failed upload does not stop the rest
+for bad_one in SHA256SUMS records.tgz tar.zst; do
+  post_home pf1; out="$(T_AWS_FAIL=$bad_one run_post "$work/pf1")"; rc=$?
+  expect "P2: a failed $bad_one makes the exit 1" 1 "$rc" "" "$out"
+  expect "P2: ($bad_one) the failure is written" 0 0 "upload .*$bad_one.*FAILED" "$(cat "$work/pf1/session1/post.txt")"
+  expect "P2: ($bad_one) the shutdown is still scheduled" 0 0 "sudo -n shutdown -h +2" "$(cat "$work/pf1/calls")"
+  [ ! -e "$work/pf1/sd/90-session1" ] && ok "P2: ($bad_one) the grant is still removed" || bad "P2: ($bad_one) the grant is still removed"
+  expect "P2: ($bad_one) the other uploads were tried" 0 0 "post.txt" "$(dests "$work/pf1")"
+done
+post_home pf2; out="$(T_AWS_FAIL=s3:// run_post "$work/pf2")"; rc=$?
+expect "P2: every upload failed" 1 "$rc" "" "$out"
+expect "P2: the shutdown is still scheduled" 0 0 "sudo -n shutdown -h +2" "$(cat "$work/pf2/calls")"
+[ ! -e "$work/pf2/sd/90-session1" ] && ok "P2: the grant is still removed" || bad "P2: the grant is still removed"
+post_home pf3; : > "$work/pf3/shutdown-broken"; run_post "$work/pf3" > /dev/null
+[ ! -e "$work/pf3/sd/90-session1" ] && ok "P2: a failed shutdown does not keep the grant" || bad "P2: a failed shutdown does not keep the grant"
+expect "P2: it is written" 0 0 "shutdown.*FAILED" "$(cat "$work/pf3/session1/post.txt")"
+post_home pf4; : > "$work/pf4/rm-broken"; out="$(run_post "$work/pf4")"; rc=$?
+expect "P2: a grant that cannot be removed is written and fails" 1 "$rc" "" "$out"
+expect "P2: with the check that sudo still works" 0 0 "sudo -n true.*FAILED.*still" "$(cat "$work/pf4/session1/post.txt")"
+# the prefix and the config
+post_home pp; printf 'bucket=test-bucket\nprefix=other-20261220\naws_config=%s/s1-aws.cfg\n' "$work/pp" > "$work/pp/session1/upload.conf"
+out="$(run_post "$work/pp")"; rc=$?
+expect "P3: a prefix not starting with session1- is refused" 1 "$rc" "prefix" "$out"
+[ "$(grep -c '^aws ' "$work/pp/calls" 2> /dev/null)" = 0 ] && ok "P3: no aws call for it" || bad "P3: no aws call for it"
+expect "P3: the shutdown and the removal still happen" 0 0 "sudo -n shutdown -h +2" "$(cat "$work/pp/calls")"
+[ ! -e "$work/pp/sd/90-session1" ] && ok "P3: the grant is removed" || bad "P3: the grant is removed"
+post_home pq; printf 'bucket=test-bucket\nprefix=session1-../x\naws_config=%s/c\n' "$work/pq" > "$work/pq/session1/upload.conf"
+run_post "$work/pq" > /dev/null
+[ ! -e "$work/pq/calls" ] || [ "$(grep -c '^aws ' "$work/pq/calls")" = 0 ] && ok "P3: a prefix with .. is refused" || bad "P3: a prefix with .. is refused"
+# no upload.conf: no aws call at all, from the post script or from session1.sh
+post_home pn; rm "$work/pn/session1/upload.conf"
+out="$(run_post "$work/pn")"; rc=$?
+expect "P4: the post script without upload.conf refuses" 2 "$rc" "upload.conf" "$out"
+[ ! -e "$work/pn/calls" ] && ok "P4: it calls nothing, no aws and no sudo" || bad "P4: it calls nothing"
+out="$(PATH="$pstubs:$PATH" SESSION1_SUDOERS="$work/pn/sd/90-session1" fn "$work/pn" 'post_session')"; rc=$?
+expect "P4: post_session without upload.conf does nothing" 0 "$rc" "no upload.conf" "$out"
+[ ! -e "$work/pn/calls" ] && ok "P4: and calls no aws" || bad "P4: and calls no aws"
+# the raw archive: under 50 GB and under 375 min of uptime
+post_home pr; truncate -s 49999999999 "$work/pr/session1/out/session1-20261220T010000Z.tar.zst"
+run_post "$work/pr" > /dev/null
+expect "P5: a raw archive of 50 GB less 1 byte is uploaded" 0 0 "tar.zst" "$(dests "$work/pr")"
+post_home pr2; truncate -s 50000000000 "$work/pr2/session1/out/session1-20261220T010000Z.tar.zst"
+run_post "$work/pr2" > /dev/null
+refute "P5: a raw archive of 50 GB is not" "tar.zst" "$(dests "$work/pr2")"
+expect "P5: and it is written" 0 0 "raw archive.*skipped.*50 GB" "$(cat "$work/pr2/session1/post.txt")"
+expect "P5: the small files still went" 0 0 "^SHA256SUMS records.tgz STATUS.txt RECORDING.txt post.txt $" "$(dests "$work/pr2")"
+post_home pu1; echo "22499.99 1.0" > "$work/pu1/proc/uptime"; run_post "$work/pu1" > /dev/null
+expect "P5: 374 min 59 s up: the raw archive goes" 0 0 "tar.zst" "$(dests "$work/pu1")"
+post_home pu2; echo "22500.00 1.0" > "$work/pu2/proc/uptime"; run_post "$work/pu2" > /dev/null
+refute "P5: 375 min up: it does not" "tar.zst" "$(dests "$work/pu2")"
+expect "P5: and it is written" 0 0 "raw archive.*skipped.*375 min" "$(cat "$work/pu2/session1/post.txt")"
+# session1.sh runs it at every ending
+for ending in 'step7' 'halt "test"'; do
+  post_home pe; rm -f "$work/pe/calls"
+  out="$(PATH="$pstubs:$PATH" SESSION1_SUDOERS="$work/pe/sd/90-session1" SESSION1_PROC="$work/pe/proc" fn "$work/pe" "$wrap$clock$ending")"
+  expect "P6: $ending ends with the post script" 0 0 "post.txt" "$(dests "$work/pe")"
+  expect "P6: ($ending) and the shutdown" 0 0 "^shutdown -h +2$" "$(cat "$work/pe/calls")"
+done
+post_home pe; echo oops > "$work/pe/session1/out/SHA256SUMS"
+out="$(T_TAR=fail PATH="$pstubs:$PATH" SESSION1_SUDOERS="$work/pe/sd/90-session1" SESSION1_PROC="$work/pe/proc" fn "$work/pe" "$wrap$clock step7")"; rc=$?
+expect "P6: a failed pack (exit 4) still ends with the post script" 4 "$rc" "PACK FAILED" "$out"
+expect "P6: and the shutdown" 0 0 "^shutdown -h +2$" "$(cat "$work/pe/calls")"
+# docs
+expect "D1: the page says the host uploads and stops itself" 0 0 "upload.conf" "$(tr '\n' ' ' < "$page")"
+expect "D1: the page names the boot unit" 0 0 "p2-s1-sudoers-rm" "$(tr '\n' ' ' < "$page")"
 
 exit "$fail"
