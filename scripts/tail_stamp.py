@@ -93,13 +93,16 @@ class LineStamper:
 def newest_file(root, skipped=None):
     """Newest numeric-named file under root.
 
-    Only a file whose name is all digits is a candidate (hourly/{date}/{hour},
-    mempool_txs/{date}). Any other name would sort above the real data, so it
-    is left out and, when `skipped` is a set, recorded there.
+    Only a file whose name, and every directory between it and root, is all
+    digits is a candidate (hourly/{date}/{hour}, mempool_txs/{date}). Any other
+    name would sort above the real data, so it is left out and, when `skipped`
+    is a set, recorded there.
     """
     best = None
     for base, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if not ignored(d)]
+        if skipped is not None:
+            skipped.update(os.path.join(base, d) for d in dirs if not d.isdigit() and not ignored(d))
+        dirs[:] = [d for d in dirs if d.isdigit()]
         for name in files:
             if ignored(name):
                 continue
