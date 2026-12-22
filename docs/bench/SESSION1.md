@@ -38,10 +38,10 @@ What the script expects from the aws side, and how the script checks it.
 | The shutdown behaviour of `<INSTANCE>` reads `stop`, not `terminate`: the timer powers off from inside, and `terminate` would delete the disk | not checked by the script; step 1 prints the reminder |
 | Nobody outside reaches port 3001 of `<SG>`; 4001 and 4002 are let in. Read the rule, write it down, change nothing. Report it if it differs | the script does not test the port. It refuses to start native without `--port-3001-closed`, which is the operator's word |
 | After boot, `--preflight` prints `a power-off is scheduled 240 min after boot` | preflight fails without a scheduled power-off |
-| An upload role is on the machine. It may write `session1-*` keys of `<BUCKET>` | not checked by the script (the aws agent's upload test, runbook step 5). Without it the data stays on the disk |
-| The `aws` command is installed on the machine, for the upload | not checked by the script |
+| An upload role is on the machine. It may write `session1-*` keys of `<BUCKET>` | step 1 copies a small test file there and refuses when that fails |
+| The `aws` command is on the `PATH` of `<NODE_USER>` | step 1, before the test file |
 | `host/p2-s1-sudoers-rm.service` is installed in `/etc/systemd/system`, enabled, and the machine was rebooted once after that. It removes the temporary sudo grant at every boot | preflight: the installed file equals the committed one byte for byte, `systemctl is-enabled` says enabled, and `/run/p2-s1-sudoers-rm.done` exists (`/run` is empty after every boot, so the unit ran at this boot). `systemd-analyze verify` runs when the tool is there |
-| `$SESSION1_DIR/upload.conf` holds `bucket=`, `prefix=session1-<UTC>`, `aws_config=<PATH>` and optionally `profile=` (default `up`): names only, no secret | not checked by preflight. Without it the host copies nothing and stops nothing at the end, and the aws agent must |
+| `$SESSION1_DIR/upload.conf` holds `bucket=`, `prefix=session1-<UTC>`, `aws_config=<PATH>` and optionally `profile=` (default `up`): names only, no secret. The AWS config file has `multipart_chunksize = 64MB` under `s3 =` | step 1 of the real run, not `--preflight`. A missing or wrong file exits 2; another part size is a warning |
 | The session is driven with `aws ssm send-command`. The `session-manager-plugin` is not installed on the Mac | not checked by the script |
 | The Mac has 10 GB free | not checked by the script; step 1 prints the reminder |
 | The code is at the exact commit (end of this page). The repo is public, so no credential is needed | step 1 writes `git rev-parse HEAD` to `steps.log`. It does not compare it |
@@ -147,6 +147,13 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
    runs in its own unit, `visor-A`, and from step 5 on `visor-B`. A lost
    connection stops neither.
 
+   Step 1 checks `upload.conf`, looks for `aws` and copies a small test file,
+   `upload-test.txt`, to the prefix. When that fails it exits 2: native is not
+   started, the timer goes back to 240 minutes, and `STATUS.txt` and
+   `upload-test.log` say why. `--upload-unchecked` skips this. Then nobody knows
+   whether the recording can leave the disk, so use it only when somebody will
+   copy it by hand.
+
 ### Watch it
 
 ```
@@ -198,7 +205,7 @@ one. To go on, run the next steps the same way, one after the other. Wait until
 
 | Step | What it does | Budget |
 |---|---|---|
-| 1 | preflight, disk and memory, commit, host record, `tune.sh --hugepages 0` | 20 min |
+| 1 | preflight, the test upload, disk and memory, commit, host record, `tune.sh --hugepages 0` | 20 min |
 | 2 | start native on flag set A, record its hash and version, wait for the tip | 90 min |
 | 3 | check: at the tip, files grow, a timing line reads; keep the `meta` answers and the memory figures | 10 min |
 | 4 | capture A: 120 minutes at the tip, with the book snapshots | 120 min |
@@ -371,8 +378,8 @@ Four other ends:
   condition names. Step 7 still runs, once, and `STATUS.txt` names the step and
   says what step 7 ended with (0 = packed). If step 7 itself died half way, it
   runs once more. Check `STATUS.txt` before you run anything again.
-- **Exit 2, refused.** A flag is missing, preflight failed, the timer could not be
-  set, or `--only` found no earlier run. This run started nothing and packed
+- **Exit 2, refused.** A flag is missing, preflight or the test upload failed, the
+  timer could not be set, or `--only` found no earlier run. This run started nothing and packed
   nothing. If preflight fails before native ever ran, the script sets the timer
   back to 240 minutes after boot.
 - **Exit 4, `PACK FAILED`.** The bad archive is removed and the raw files stay.

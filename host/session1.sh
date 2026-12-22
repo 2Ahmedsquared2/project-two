@@ -8,6 +8,7 @@
 #                                                 the real run, on the Tokyo host, after Ahmed said yes
 #                                                 and after port 3001 was seen closed from outside
 #        add --only N to run one step again (1..5, 7) after a stop or a crash
+#        add --upload-unchecked to start without a working upload: step 1 refuses without one
 #        add --detach to the real run: it goes on as the systemd unit session1 when the connection drops
 #
 #        host/session1.sh replay DIR              later, on any machine: build our tools and replay the recording in DIR
@@ -15,7 +16,8 @@
 # The paid session records: steps 1 to 5, then 7 (pack and check). Then the host
 # uploads and stops itself (session1_post.sh), when $SESSION1_DIR/upload.conf
 # exists; the aws agent only installs host/p2-s1-sudoers-rm.service (preflight
-# checks it), writes upload.conf and the grant, and later verifies S3. Without
+# checks it), writes upload.conf and the grant, and later verifies S3. Step 1
+# uploads a test file and refuses when that fails. With --upload-unchecked and no
 # upload.conf the aws agent uploads. The replay is no step of it (there is no
 # step 6): DIR holds the files of out/ (session1-<utc>.tar.zst, records.tgz, SHA256SUMS), results go to DIR/replay.
 #
@@ -118,6 +120,7 @@ REAL=0
 PREFLIGHT=0
 DETACH=0
 PORT_CLOSED=0
+UPLOAD_UNCHECKED=0 # 1 = step 1 does not ask for a working upload
 PF_FAILED=0
 ONLY=""
 REPLAY_DIR=""
@@ -148,7 +151,7 @@ usage() {
   cat <<'EOF'
 usage: host/session1.sh --dry-run
        host/session1.sh --preflight
-       host/session1.sh --i-have-ahmeds-yes --port-3001-closed [--detach] [--only N]
+       host/session1.sh --i-have-ahmeds-yes --port-3001-closed [--upload-unchecked] [--detach] [--only N]
        host/session1.sh replay DIR
 --dry-run prints every step, its commands and budget and changes nothing.
 --preflight checks on the host what can be checked before native runs; it only
@@ -156,6 +159,9 @@ reads, and exits 2 when something is missing.
 The real run starts native and needs Ahmed's yes for the paid session.
 --port-3001-closed says that the inbound rule was read and lets nobody reach port
 3001: native answers requests there that write files. Only --only 7 goes without it.
+Step 1 uploads a small test file with the names in upload.conf and refuses when
+that fails. --upload-unchecked goes on without: the recording may then stay on
+this disk only.
 --detach starts it as the systemd unit session1 and returns: a dropped
 connection does not stop it. Its output goes to run.log in the session directory.
 replay DIR works on a saved recording, on any machine: it checks the hashes,
@@ -176,6 +182,7 @@ parse_args() {
       --i-have-ahmeds-yes) REAL=1; shift ;;
       --detach) DETACH=1; shift ;;
       --port-3001-closed) PORT_CLOSED=1; shift ;;
+      --upload-unchecked) UPLOAD_UNCHECKED=1; shift ;;
       --only)
         if (($# < 2)); then usage >&2; exit 2; fi
         ONLY="$2"; shift 2 ;;
@@ -842,6 +849,7 @@ step1() {
   else
     put start_epoch "<epoch seconds now>"
   fi
+  check "the upload works: upload.conf is valid, aws is on PATH, a small test file goes to the bucket (session1_post.sh --test-upload); else exit 2, before anything starts; --upload-unchecked skips this" step1_upload
   check "disk free is at least ${MIN_FREE_GB} GB on the data volume" check_stops
   check "MemAvailable is at least ${MIN_AVAIL_MB} MB" check_stops
   check "the bytes sent so far (/proc/net/dev) into net_sent_start: the 45 GB stop counts from it" record_net_baseline
@@ -858,6 +866,12 @@ step1() {
 log_commit() { put steps.log "commit $(git -C "$REPO_DIR" rev-parse HEAD 2> /dev/null || echo unknown)"; }
 
 step1_preflight() { if ! (preflight); then refuse_session; fi; }
+step1_upload() { # at the end nobody is there to repair it: what the upload needs is tried now, from where it will run
+  if ((UPLOAD_UNCHECKED == 1)); then status "ATTENTION: --upload-unchecked: the upload was not tried. The recording may stay on this disk only"; return 0; fi
+  if bash "$here/session1_post.sh" --test-upload; then status "the test upload worked (upload-test.log)"; return 0; fi
+  status "ATTENTION: REFUSED: the test upload failed (the reason is above and in upload-test.log). Native was not started. Repair $SESSION_DIR/upload.conf, or add --upload-unchecked"
+  refuse_session
+}
 
 step2() {
   step_begin 2 "Start native (flag set A), record binary hash and version, wait for the tip" "$B2"
@@ -1687,6 +1701,7 @@ main() {
   if ((DETACH == 1)); then
     local again=(--i-have-ahmeds-yes)
     if ((PORT_CLOSED == 1)); then again+=(--port-3001-closed); fi
+    if ((UPLOAD_UNCHECKED == 1)); then again+=(--upload-unchecked); fi
     if [ -n "$ONLY" ]; then again+=(--only "$ONLY"); fi
     detach "${again[@]}"
     exit 0

@@ -4,6 +4,9 @@
 # session1.sh runs this at every ending (SESSION OVER, exit 3, 4 and 5), only when
 # $SESSION1_DIR/upload.conf exists. Page: docs/bench/SESSION1.md.
 #
+# session1_post.sh --test-upload   step 1 of session1.sh: check upload.conf and aws,
+#   copy one small file to the prefix, and do nothing else. Its record is upload-test.log.
+#
 # upload.conf holds names only, one key=value a line (no secrets):
 #   bucket=<BUCKET>
 #   prefix=session1-<UTC>        must start with session1-
@@ -30,6 +33,11 @@ SMALL_MAX_S=180    # one small file: a network that hangs must not use up the ti
 CONF="$SESSION_DIR/upload.conf"
 POST="$SESSION_DIR/post.txt"
 here="$(cd "$(dirname "$0")" && pwd)"
+case "$#:${1:-}" in
+  0:) ;;
+  1:--test-upload) POST="$SESSION_DIR/upload-test.log" ;;
+  *) echo "session1_post.sh: takes nothing or --test-upload" >&2; exit 2 ;;
+esac
 FAILED=0
 CONF_OK=0 # 1 once upload.conf has passed the checks
 
@@ -53,6 +61,8 @@ conf_ok() { # the three names are well formed; the prefix has to be one of this 
   fi
   if ! grep -Eq '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$' <<< "$BUCKET"; then failed "upload.conf: bucket '$BUCKET' is not a bucket name: nothing is copied"; return 1; fi
   if [ -z "$AWS_CFG" ]; then failed "upload.conf: no aws_config: nothing is copied"; return 1; fi
+  if [ ! -r "$AWS_CFG" ]; then failed "upload.conf: aws_config '$AWS_CFG' cannot be read: nothing is copied"; return 1; fi
+  if ! command -v aws > /dev/null; then failed "aws is not on PATH ($PATH): nothing is copied"; return 1; fi
 }
 
 up() { # up FILE [MAX_S] : copy one file under the prefix, with the SHA256 checksum; the result, size and checksum go to post.txt
@@ -111,6 +121,15 @@ remove_grant() {
 }
 
 mkdir -p "$SESSION_DIR"
+if [ "${1:-}" = --test-upload ]; then
+  if ! conf_ok; then exit 1; fi
+  if ! grep -Eq '^[[:space:]]*multipart_chunksize[[:space:]]*=[[:space:]]*64MB[[:space:]]*$' "$AWS_CFG"; then
+    record "WARNING: no 'multipart_chunksize = 64MB' in $AWS_CFG: the checksum of a large file in post.txt will not be the one S3 shows"
+  fi
+  record "test upload before the session" > "$SESSION_DIR/upload-test.txt"
+  up "$SESSION_DIR/upload-test.txt"
+  exit "$FAILED"
+fi
 record "post-session start; up $(uptime_min) min"
 upload_all
 enable_visor
