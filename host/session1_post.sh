@@ -7,7 +7,8 @@
 # upload.conf holds names only, one key=value a line (no secrets):
 #   bucket=<BUCKET>
 #   prefix=session1-<UTC>        must start with session1-
-#   aws_config=<PATH>            an AWS config file whose profile may write the prefix
+#   aws_config=<PATH>            an AWS config file whose profile may write the prefix,
+#                                with multipart_chunksize = 64MB (the checksums in post.txt count on it)
 #   profile=up                   optional, default up
 #
 # Every step writes its result to post.txt and a failure does not stop the next one:
@@ -24,9 +25,11 @@ RAW_MAX_UP_MIN=375        # and so does one when the machine has been up this lo
 SHUTDOWN_IN_MIN=2
 POWER_OFF_MIN=400  # the timer session1.sh set, from boot: what is not copied by then is cut off, and so are the steps after it
 UPLOAD_END_MIN=388 # no copy runs longer than this after boot
+SUM_END_MIN=396    # nor the checksum of a copied file: 2 min for the steps after it, and the power-off 2 min later
 SMALL_MAX_S=180    # one small file: a network that hangs must not use up the time of the raw archive
 CONF="$SESSION_DIR/upload.conf"
 POST="$SESSION_DIR/post.txt"
+here="$(cd "$(dirname "$0")" && pwd)"
 FAILED=0
 CONF_OK=0 # 1 once upload.conf has passed the checks
 
@@ -52,8 +55,8 @@ conf_ok() { # the three names are well formed; the prefix has to be one of this 
   if [ -z "$AWS_CFG" ]; then failed "upload.conf: no aws_config: nothing is copied"; return 1; fi
 }
 
-up() { # up FILE [MAX_S] : copy one file under the prefix, with the SHA256 checksum; the result goes to post.txt
-  local f="$1" rc=0 left
+up() { # up FILE [MAX_S] : copy one file under the prefix, with the SHA256 checksum; the result, size and checksum go to post.txt
+  local f="$1" rc=0 left sum
   if [ ! -s "$f" ]; then failed "upload $(basename "$f"): FAILED, no such file or empty"; return 0; fi
   left="$(left_s "$UPLOAD_END_MIN")"
   if ((left > ${2:-$SMALL_MAX_S})); then left="${2:-$SMALL_MAX_S}"; fi
@@ -61,7 +64,11 @@ up() { # up FILE [MAX_S] : copy one file under the prefix, with the SHA256 check
   # INT, not TERM: aws then ends its multipart upload instead of leaving it unfinished in the bucket.
   AWS_CONFIG_FILE="$AWS_CFG" AWS_PROFILE="$PROFILE" timeout -k 20 -s INT "$left" aws s3 cp "$f" "s3://$BUCKET/$PREFIX/$(basename "$f")" --checksum-algorithm SHA256 --only-show-errors || rc=$?
   if ((rc != 0)); then failed "upload $(basename "$f"): FAILED (exit $rc; 124 or 137 = stopped after $left s)"; return 0; fi
-  record "upload $(basename "$f"): ok"
+  left="$(left_s "$SUM_END_MIN")"
+  if ((left < 1)) || ! sum="$(timeout -k 5 "$left" python3 -I "$here/session1_input.py" s3sum "$f")"; then
+    sum="$(($(wc -c < "$f"))) bytes, checksum NOT computed: compare a download with SHA256SUMS"
+  fi
+  record "upload $(basename "$f"): ok, $sum"
 }
 
 uptime_min() { echo $(($(cut -d. -f1 "$PROC/uptime") / 60)); }

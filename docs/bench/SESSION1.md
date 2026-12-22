@@ -406,6 +406,13 @@ step written to `post.txt`, a failure written and the next step still run:
 6. copy `post.txt` last. It is the done marker: it exists in the bucket only when
    the host got to its end. The power-off is 2 minutes away by then.
 
+For each copied file `post.txt` has the size and the SHA256 as S3 shows it: of the
+whole file under 8 MiB, else of its 64 MB parts, with `-<parts>` at the end. So the
+copy can be checked when the machine is off. A small file has at most 180 seconds
+and the raw archive until 388 minutes after boot. What runs over is stopped and
+written as `FAILED`, so steps 3 to 6 fit before the power-off. A checksum not done
+by minute 396 is written as `NOT computed`.
+
 The prefix must start with `session1-`; any other is refused and nothing is copied,
 but 3 to 5 still run. Without `upload.conf` the host does none of it, and the aws
 agent copies and stops the machine as before. The boot unit

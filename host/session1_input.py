@@ -5,11 +5,14 @@ cut    write blocks, diffs, statuses and block times of exactly H0 < h <= H1
 dexs   print the dex names of a saved perpDexs answer, one per line
 check  list what a recording holds and what is missing, one line per item
 books  print coins (perps plus spot pairs) times check snapshots
+s3sum  print the size of a file and the SHA256 that S3 shows for its upload
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import re
 import sys
@@ -400,6 +403,20 @@ def books(meta: Path, spot: Path, checks: int) -> int:
     return checks * sum(len(json.loads(p.read_text())["universe"]) for p in (meta, spot))
 
 
+def s3sum(path: Path) -> str:
+    """What S3 holds for a file the aws command sent: a file of 8 MiB or more goes in parts (multipart_chunksize
+    of the AWS config, 64MB there), and its checksum is the SHA256 of the parts' SHA256s, then -NUMBER OF PARTS."""
+    size = path.stat().st_size
+    if size < 8 << 20:
+        return f"{size} bytes, SHA256 {base64.b64encode(hashlib.sha256(path.read_bytes()).digest()).decode()}"
+    parts = []
+    with path.open("rb") as f:
+        while part := f.read(64 << 20):
+            parts.append(hashlib.sha256(part).digest())
+    whole = base64.b64encode(hashlib.sha256(b"".join(parts)).digest()).decode()
+    return f"{size} bytes, SHA256 {whole}-{len(parts)}"
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="job", required=True)
@@ -421,6 +438,8 @@ def main() -> int:
     b.add_argument("meta", type=Path)
     b.add_argument("spot_meta", type=Path)
     b.add_argument("checks", type=int)
+    u = sub.add_parser("s3sum")
+    u.add_argument("file", type=Path)
     a = p.parse_args()
     try:
         if a.job == "cut":
@@ -430,6 +449,8 @@ def main() -> int:
             return 1 if gone else 0
         elif a.job == "base":
             print(base_state(a.session)[1])
+        elif a.job == "s3sum":
+            print(s3sum(a.file))
         elif a.job == "dexs":
             print("\n".join(dexs(a.perp_dexs)))
         else:
