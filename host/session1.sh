@@ -91,6 +91,16 @@ FLAGS_A=(--write-order-statuses --write-raw-book-diffs --write-fills --write-mis
 FLAGS_B=(--write-raw-book-diffs --write-fills
   --batch-by-block --replica-cmds-style actions-and-responses --serve-info --disable-output-file-buffering)
 
+# The folders native writes under ~/hl/data, KEY:FOLDER. The only list of these names: capture, check, pack and replay
+# take them from here, and the tests hold the fixtures and the page to it. --batch-by-block adds _by_block to four of them.
+DATASETS=(blocks:replica_cmds diffs:node_raw_book_diffs_by_block statuses:node_order_statuses_by_block
+  times:node_fast_block_times fills:node_fills_by_block misc:misc_events_by_block)
+data_dir() { # data_dir KEY : the folder of one kind of data
+  local d
+  for d in "${DATASETS[@]}"; do if [ "${d%%:*}" = "$1" ]; then echo "${d#*:}"; return 0; fi; done
+  echo "session1.sh: no dataset '$1'" >&2; return 1
+}
+
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$here/.." && pwd)"
 BIN="$REPO_DIR/target/release"
@@ -1076,7 +1086,7 @@ USERS_WANTED=20
 user_answers() { # users-TYPE.jsonl for users of the newest fills, from the local node only
   local f t u a n=0 got=0 types="clearinghouseState spotClearinghouseState userAbstraction userRateLimit userFees"
   for t in $types; do : > "$SESSION_DIR/users-$t.jsonl"; done
-  f="$(newest_file "$HL_HOME/data/node_fills")"
+  f="$(newest_file "$HL_HOME/data/$(data_dir fills)")"
   if [ -n "$f" ]; then
     for u in $(tail -n 500 "$f" | grep -oE '\["0x[0-9a-fA-F]{40}"' | tr -d '["' | awk -v n="$USERS_WANTED" '!seen[$0]++ && c++ < n'); do
       n=$((n + 1))
@@ -1183,7 +1193,7 @@ list_expected() {
   local d
   {
     echo "== $(date -u +%FT%TZ)"
-    for d in replica_cmds node_raw_book_diffs node_order_statuses node_fills misc_events node_fast_block_times periodic_abci_states; do
+    for d in "${DATASETS[@]#*:}" periodic_abci_states; do
       echo "-- $d: $(files_since "$HL_HOME/data/$d" "$SESSION_DIR/capture-A.start" | wc -l) files changed in the window"
       files_since "$HL_HOME/data/$d" "$SESSION_DIR/synced.marker" | xargs -r ls -l
     done
@@ -1332,7 +1342,7 @@ check_recording() { # RECORDING.txt; a missing must-have or a check that did not
     INCOMPLETE=1; echo "MISSING must   everything: the node never reached the tip" | tee "$out"; return 0
   fi
   mkdir -p "$lists"
-  for d in blocks:replica_cmds diffs:node_raw_book_diffs statuses:node_order_statuses times:node_fast_block_times fills:node_fills misc:misc_events; do
+  for d in "${DATASETS[@]}"; do
     recorded_files "${d#*:}" > "$lists/${d%%:*}.list"
   done
   timeout -k "$KILL_S" "$CHECK_S" python3 -I "$here/session1_input.py" check --session "$SESSION_DIR" --lists "$lists" \
@@ -1447,7 +1457,7 @@ pack_session() { # never stops half way: what fails sets PACK_FAILED, the rest i
   : > "$raw"
   if [ -e "$SESSION_DIR/synced.marker" ]; then synced=1; fi
   if ((synced == 1)); then
-    for d in replica_cmds node_raw_book_diffs node_order_statuses node_fills misc_events node_fast_block_times; do
+    for d in "${DATASETS[@]#*:}"; do
       recorded_files "$d" >> "$raw"
     done
     for d in abci l4; do
@@ -1557,8 +1567,8 @@ build_input() {
   else
     put replay.log "window: $((h1 - h0)) blocks ($REPLAY_BLOCKS wanted)"
   fi
-  for d in blocks:replica_cmds diffs:node_raw_book_diffs statuses:node_order_statuses times:node_fast_block_times; do
-    data_files "$HL_HOME/data/${d#*:}" > "$in/${d%%:*}.list"
+  for d in blocks diffs statuses times; do
+    data_files "$HL_HOME/data/$(data_dir "$d")" > "$in/$d.list"
   done
   tool cut "$T_CUT" python3 -I "$here/session1_input.py" cut --h0 "$h0" --h1 "$h1" --lists "$in" --out "$in"
   d="$(grep '^measured twice' "$SESSION_DIR/tool-cut.log" || true)"

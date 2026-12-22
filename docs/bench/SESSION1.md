@@ -239,10 +239,10 @@ from a node run that way. Say so wherever they are quoted.
 | Data | Path |
 |---|---|
 | blocks with responses | `replica_cmds/{start_time}/{date}/{height}` |
-| book diffs | `node_raw_book_diffs/hourly/{date}/{hour}` |
-| order statuses (set A only) | `node_order_statuses/hourly/{date}/{hour}` |
-| fills | `node_fills/hourly/{date}/{hour}` |
-| misc events (set A only) | `misc_events/hourly/{date}/{hour}` |
+| book diffs | `node_raw_book_diffs_by_block/hourly/{date}/{hour}` |
+| order statuses (set A only) | `node_order_statuses_by_block/hourly/{date}/{hour}` |
+| fills | `node_fills_by_block/hourly/{date}/{hour}` |
+| misc events (set A only) | `misc_events_by_block/hourly/{date}/{hour}` |
 | time per block | `node_fast_block_times/hourly/{date}/{hour}` |
 | states | `periodic_abci_states/{date}/{height}.rmp`; linked into `session1/abci` as they appear |
 
