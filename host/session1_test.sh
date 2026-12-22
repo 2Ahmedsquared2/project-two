@@ -1481,6 +1481,16 @@ expect "P1: aws gets the config path and the profile" 0 0 "^env $work/pg/s1-aws.
 [ ! -e "$work/pg/sd/90-session1" ] && ok "P1: the grant file is gone" || bad "P1: the grant file is gone"
 expect "P1: post.txt says the grant is refused now" 0 0 "sudo -n true.*refused" "$(cat "$work/pg/session1/post.txt")"
 expect "P1: post.txt names each upload" 0 0 "upload records.tgz: ok" "$(cat "$work/pg/session1/post.txt")"
+# size and the SHA256 that S3 shows, worked out here with other tools than the script's
+b64() { shasum -a 256 | cut -d' ' -f1 | xxd -r -p | base64; }
+expect "P7: post.txt has the size and the checksum of a small file" 0 0 "upload records.tgz: ok, 2 bytes, SHA256 $(echo x | b64)\$" "$(cat "$work/pg/session1/post.txt")"
+s3sum() { python3 -I "$here/session1_input.py" s3sum "$1" 2>&1; }
+big="$work/big"; { head -c 67108864 /dev/zero; printf y; } > "$big"
+parts="$({ head -c 67108864 /dev/zero | shasum -a 256; printf y | shasum -a 256; } | cut -d' ' -f1 | xxd -r -p | b64)"
+[ "$(s3sum "$big")" = "67108865 bytes, SHA256 $parts-2" ] && ok "P7: a file of 64 MiB and 1 byte is two parts" || bad "P7: a file of 64 MiB and 1 byte is two parts: $(s3sum "$big"), wanted $parts-2"
+head -c 8388608 /dev/zero > "$big"; [ "$(s3sum "$big")" = "8388608 bytes, SHA256 $(shasum -a 256 "$big" | cut -d' ' -f1 | xxd -r -p | b64)-1" ] && ok "P7: 8 MiB goes as one part" || bad "P7: 8 MiB goes as one part: $(s3sum "$big")"
+head -c 8388607 /dev/zero > "$big"; [ "$(s3sum "$big")" = "8388607 bytes, SHA256 $(b64 < "$big")" ] && ok "P7: 1 byte less goes whole" || bad "P7: 1 byte less goes whole: $(s3sum "$big")"
+rm "$big"
 # every copy has a time limit, and all of them end before the power-off at 400 min
 limit() { grep "^timeout .* aws s3 cp .*/$2 s3" "$1/calls" | sed 's/^timeout -k 20 -s INT \([0-9]*\) .*/\1/'; } # limit HOME FILE
 [ "$(limit "$work/pg" records.tgz)" = 180 ] && ok "P8: a small file has 180 s" || bad "P8: a small file has 180 s: $(limit "$work/pg" records.tgz)"
@@ -1532,6 +1542,7 @@ out="$(PATH="$pstubs:$PATH" SESSION1_SUDOERS="$work/pn/sd/90-session1" fn "$work
 expect "P4: post_session without upload.conf does nothing" 0 "$rc" "no upload.conf" "$out"
 [ ! -e "$work/pn/calls" ] && ok "P4: and calls no aws" || bad "P4: and calls no aws"
 # the raw archive: under 50 GB and under 375 min of uptime
+pstub python3 'echo "0 bytes, SHA256 stub"' # 50 GB are not read here
 post_home pr; truncate -s 49999999999 "$work/pr/session1/out/session1-20261220T010000Z.tar.zst"
 run_post "$work/pr" > /dev/null
 expect "P5: a raw archive of 50 GB less 1 byte is uploaded" 0 0 "tar.zst" "$(dests "$work/pr")"
@@ -1540,6 +1551,7 @@ run_post "$work/pr2" > /dev/null
 refute "P5: a raw archive of 50 GB is not" "tar.zst" "$(dests "$work/pr2")"
 expect "P5: and it is written" 0 0 "raw archive.*skipped.*50 GB" "$(cat "$work/pr2/session1/post.txt")"
 expect "P5: the small files still went" 0 0 "^SHA256SUMS records.tgz STATUS.txt RECORDING.txt pack.txt post.txt $" "$(dests "$work/pr2")"
+rm "$pstubs/python3"
 post_home pu1; echo "22499.99 1.0" > "$work/pu1/proc/uptime"; run_post "$work/pu1" > /dev/null
 expect "P5: 374 min 59 s up: the raw archive goes" 0 0 "tar.zst" "$(dests "$work/pu1")"
 post_home pu2; echo "22500.00 1.0" > "$work/pu2/proc/uptime"; run_post "$work/pu2" > /dev/null
