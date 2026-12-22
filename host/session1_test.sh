@@ -1442,6 +1442,7 @@ expect "S1: no baseline, no stop" 0 "$rc" PAST "$out"
 pstubs="$work/pstubs"; mkdir "$pstubs"
 pstub() { printf '#!/bin/sh\n%s\n' "$2" > "$pstubs/$1"; chmod +x "$pstubs/$1"; }
 pstub aws 'echo "aws $*" >> "$HOME/calls"; echo "env $AWS_CONFIG_FILE $AWS_PROFILE" >> "$HOME/awsenv"
+case "$3" in */STATUS.txt | */pack.txt) cp "$3" "$HOME/sent-${3##*/}" ;; esac
 case "$*" in *"$T_AWS_FAIL"*) [ -n "$T_AWS_FAIL" ] && exit 1 ;; esac
 exit 0'
 pstub sudo 'echo "sudo $*" >> "$HOME/calls"
@@ -1458,7 +1459,7 @@ post_home() { # post_home NAME : a finished session with its out/ files and an u
   mkdir -p "$h/session1/out" "$h/proc" "$h/sd"
   echo "x" > "$h/session1/out/SHA256SUMS"; echo "x" > "$h/session1/out/records.tgz"
   echo "x" > "$h/session1/out/session1-20261220T010000Z.tar.zst"
-  echo "x" > "$h/session1/STATUS.txt"; echo "x" > "$h/session1/RECORDING.txt"
+  echo "x" > "$h/session1/STATUS.txt"; echo "x" > "$h/session1/RECORDING.txt"; echo "x" > "$h/session1/pack.txt"
   printf 'bucket=test-bucket\nprefix=session1-20261220T000000Z\naws_config=%s/s1-aws.cfg\nprofile=up\n' "$h" > "$h/session1/upload.conf"
   echo "13000.50 1000.0" > "$h/proc/uptime"
   echo grant > "$h/sd/90-session1"
@@ -1471,9 +1472,9 @@ sudo_lines() { grep '^sudo ' "$1/calls" | sed 's|'"$1"'/sd/||' | tr '\n' '|'; }
 post_home pg
 out="$(run_post "$work/pg")"; rc=$?
 expect "P1: a good ending exits 0" 0 "$rc" "" "$out"
-expect "P1: the uploads go in order, post.txt last" 0 0 "^SHA256SUMS records.tgz STATUS.txt RECORDING.txt session1-20261220T010000Z.tar.zst post.txt $" "$(dests "$work/pg")"
+expect "P1: the uploads go in order, post.txt last" 0 0 "^SHA256SUMS records.tgz STATUS.txt RECORDING.txt pack.txt session1-20261220T010000Z.tar.zst post.txt $" "$(dests "$work/pg")"
 expect "P1: visor enabled, shutdown in 2 min, grant removed, then checked" 0 0 "^sudo -n systemctl enable hl-visor.service|sudo -n shutdown -h +2|sudo -n rm -f 90-session1|sudo -n true|$" "$(sudo_lines "$work/pg")"
-n="$(grep -c -- '--checksum-algorithm SHA256' "$work/pg/calls")"; [ "$n" = 6 ] && ok "P1: all 6 copies ask for the SHA256 checksum" || bad "P1: all 6 copies ask for the SHA256 checksum ($n)"
+n="$(grep -c '^aws .*--checksum-algorithm SHA256' "$work/pg/calls")"; [ "$n" = 7 ] && ok "P1: all 7 copies ask for the SHA256 checksum" || bad "P1: all 7 copies ask for the SHA256 checksum ($n)"
 expect "P1: aws gets the config path and the profile" 0 0 "^env $work/pg/s1-aws.cfg up$" "$(head -n1 "$work/pg/awsenv")"
 [ ! -e "$work/pg/sd/90-session1" ] && ok "P1: the grant file is gone" || bad "P1: the grant file is gone"
 expect "P1: post.txt says the grant is refused now" 0 0 "sudo -n true.*refused" "$(cat "$work/pg/session1/post.txt")"
@@ -1523,7 +1524,7 @@ post_home pr2; truncate -s 50000000000 "$work/pr2/session1/out/session1-20261220
 run_post "$work/pr2" > /dev/null
 refute "P5: a raw archive of 50 GB is not" "tar.zst" "$(dests "$work/pr2")"
 expect "P5: and it is written" 0 0 "raw archive.*skipped.*50 GB" "$(cat "$work/pr2/session1/post.txt")"
-expect "P5: the small files still went" 0 0 "^SHA256SUMS records.tgz STATUS.txt RECORDING.txt post.txt $" "$(dests "$work/pr2")"
+expect "P5: the small files still went" 0 0 "^SHA256SUMS records.tgz STATUS.txt RECORDING.txt pack.txt post.txt $" "$(dests "$work/pr2")"
 post_home pu1; echo "22499.99 1.0" > "$work/pu1/proc/uptime"; run_post "$work/pu1" > /dev/null
 expect "P5: 374 min 59 s up: the raw archive goes" 0 0 "tar.zst" "$(dests "$work/pu1")"
 post_home pu2; echo "22500.00 1.0" > "$work/pu2/proc/uptime"; run_post "$work/pu2" > /dev/null
@@ -1540,6 +1541,14 @@ post_home pe; echo oops > "$work/pe/session1/out/SHA256SUMS"
 out="$(T_TAR=fail PATH="$pstubs:$PATH" SESSION1_SUDOERS="$work/pe/sd/90-session1" SESSION1_PROC="$work/pe/proc" fn "$work/pe" "$wrap$clock step7")"; rc=$?
 expect "P6: a failed pack (exit 4) still ends with the post script" 4 "$rc" "PACK FAILED" "$out"
 expect "P6: and the shutdown" 0 0 "^shutdown -h +2$" "$(cat "$work/pe/calls")"
+expect "P9: the uploaded STATUS.txt has the failed pack" 0 0 "ATTENTION.*PACK FAILED" "$(cat "$work/pe/sent-STATUS.txt")"
+expect "P9: and its last line the outcome" 0 0 "step 7 is over: pack FAILED, recording complete, the session went to its end" "$(tail -n 1 "$work/pe/sent-STATUS.txt")"
+expect "P9: pack.txt says why" 0 0 "FAILED: " "$(cat "$work/pe/sent-pack.txt" 2> /dev/null)"
+rm -rf "$work/pe"; post_home pe
+out="$(PATH="$pstubs:$PATH" SESSION1_SUDOERS="$work/pe/sd/90-session1" SESSION1_PROC="$work/pe/proc" fn "$work/pe" "$wrap$clock"'check_recording() { INCOMPLETE=1; echo "MISSING must x" > "$SESSION_DIR/RECORDING.txt"; }; halt test')"; rc=$?
+expect "P9: a stop with an incomplete recording" 3 "$rc" "RECORDING INCOMPLETE" "$out"
+expect "P9: the uploaded STATUS.txt has both" 0 0 "step 7 is over: pack good, recording INCOMPLETE, the session stopped early" "$(tail -n 1 "$work/pe/sent-STATUS.txt")"
+
 # docs
 expect "D1: the page says the host uploads and stops itself" 0 0 "upload.conf" "$(tr '\n' ' ' < "$page")"
 expect "D1: the page names the boot unit" 0 0 "p2-s1-sudoers-rm" "$(tr '\n' ' ' < "$page")"
