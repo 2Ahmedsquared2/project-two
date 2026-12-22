@@ -699,3 +699,28 @@ fn gtc_partial_fill_then_rest_answers_filled_with_the_filled_part() {
         .iter()
         .any(|x| matches!(x.raw_book_diff, DiffKind::New { .. }) && x.oid == 1));
 }
+
+/// Docs: with `a: true` native places the new order whether or not the old one
+/// was there. No recorded case, so no answer of ours.
+#[test]
+fn always_place_modify_of_a_missing_order_is_unsupported() {
+    let mut single = modify(&json!(77), "99", "0.02", "Alo");
+    single["a"] = json!(true);
+    let batch = json!({"type":"batchModify","a":true,"modifies":[
+        {"oid": 77, "order": single["order"]}]});
+    for action in [single, batch] {
+        let mut e = engine();
+        assert_eq!(run(&mut e, A, &action).0, ActionResult::Unsupported);
+    }
+}
+
+#[test]
+fn modify_into_a_crossing_alo_removes_the_old_order() {
+    let mut e = engine();
+    run(&mut e, B, &order(false, "101", "0.01", "Gtc"));
+    run(&mut e, B, &order(true, "99", "0.01", "Gtc"));
+    run(&mut e, A, &order(true, "98", "0.01", "Gtc"));
+    let (_, d) = run(&mut e, A, &modify(&json!(2), "101", "0.01", "Alo"));
+    assert_eq!(d.len(), 1);
+    assert_eq!((d[0].oid, &d[0].raw_book_diff), (2, &DiffKind::Remove));
+}
