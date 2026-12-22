@@ -77,7 +77,11 @@ stub pgrep 'exit 1'
 stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ ! -e "$HOME/unit-broken" ]'
 stub systemctl 'if [ "$1" = is-enabled ]; then echo "${T_ENABLED:-enabled}"; [ "${T_ENABLED:-enabled}" = enabled ]; exit; fi # a read, not logged
 echo "systemctl $*" >> "$HOME/calls"'
-stub systemd-analyze '[ "$T_VERIFY" != fail ]'
+stub systemd-analyze 'case "$T_VERIFY" in
+  other) echo "/lib/systemd/system/other.service:23: Unknown key name in section Service, ignoring." >&2; exit 1 ;;
+  ours) echo "/lib/systemd/system/other.service:23: Unknown key name" >&2; echo "p2-s1-sudoers-rm.service: Command /usr/bin/rm is not executable" >&2; exit 1 ;;
+  fail) exit 1 ;;
+esac'
 stub nice 'echo "nice $*" >> "$HOME/calls"; shift 2; exec "$@"'
 for n in free nproc pkill; do stub "$n" 'exit 0'; done
 
@@ -1401,6 +1405,13 @@ rm "$work/pu/run/p2-s1-sudoers-rm.done"
 out="$(fn "$work/pu" preflight)"; pf_refuses "U2: no marker, the unit has not run at this boot" "p2-s1-sudoers-rm.*not run at this boot" "$out" $?
 : > "$work/pu/run/p2-s1-sudoers-rm.done"
 out="$(T_VERIFY=fail fn "$work/pu" preflight)"; pf_refuses "U2: systemd-analyze verify fails" "systemd-analyze" "$out" $?
+out="$(T_VERIFY=other fn "$work/pu" preflight)"
+expect "U2: verify complains about another unit only, and the marker is there: a warning" 0 $? "WARNING.*other units.*other.service:23" "$out"
+expect "U2: and the unit is ok" 0 0 "ok: boot unit" "$out"
+out="$(T_VERIFY=ours fn "$work/pu" preflight)"; pf_refuses "U2: verify names our unit too" "systemd-analyze" "$out" $?
+rm "$work/pu/run/p2-s1-sudoers-rm.done"
+out="$(T_VERIFY=other fn "$work/pu" preflight)"; pf_refuses "U2: another unit, but no marker of ours" "systemd-analyze" "$out" $?
+: > "$work/pu/run/p2-s1-sudoers-rm.done"
 out="$(fn "$work/pu" 'have_analyze() { false; }; preflight')"
 expect "U2: without systemd-analyze the verify is skipped with a note" 0 $? "PREFLIGHT PASSED" "$out"
 expect "U2: and the note says so" 0 0 "systemd-analyze" "$out"
