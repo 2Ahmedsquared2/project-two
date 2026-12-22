@@ -20,7 +20,12 @@ serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion = { workspace = true }
 hl-block = { path = "../hl-block" }
+
+[[bench]]
+name = "adapter"
+harness = false
 
 [lints]
 workspace = true
