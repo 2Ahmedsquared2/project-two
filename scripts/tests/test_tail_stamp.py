@@ -70,6 +70,13 @@ class Natural(unittest.TestCase):
             self.make_tree(d, ["20261219/9", "20261219/10", "20261219/latest"])
             self.assertEqual(tail_stamp.newest_file(d), os.path.join(d, "20261219", "10"))
 
+    def test_a_stray_directory_is_not_followed_and_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.make_tree(d, ["20261219/10", "old/30", "20261219/copy/40"])
+            skipped = set()
+            self.assertEqual(tail_stamp.newest_file(d, skipped), os.path.join(d, "20261219", "10"))
+            self.assertEqual(skipped, {os.path.join(d, "old"), os.path.join(d, "20261219", "copy")})
+
     def test_skipped_names_are_collected_for_the_stats(self):
         with tempfile.TemporaryDirectory() as d:
             self.make_tree(d, ["20261219/10", "20261219/latest", "README", ".hidden"])
