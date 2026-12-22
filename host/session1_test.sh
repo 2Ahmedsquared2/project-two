@@ -509,6 +509,7 @@ refute "nor the lists of the check" "session1/check" "$raw"
 rec="$(names "$c/out/records.tgz")"
 expect "records.tgz has the log" 0 0 "steps.log" "$rec"
 expect "and the host record" 0 0 "host-before/cpu.txt" "$rec"
+expect "D3: records.tgz has the raw archive's file list, for the check from outside" 0 0 "/data/$FILLS/hourly/d/3" "$(/usr/bin/tar -xzOf "$c/out/records.tgz" ./raw.list 2>&1)"
 refute "and no raw data" "replica_cmds\|\.rmp\|check/" "$rec"
 expect "its size is printed" 0 0 "records.tgz.*[0-9] bytes" "$out"
 (cd "$c/out" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1) && [ "$(wc -l < "$c/out/SHA256SUMS")" -eq 2 ] && ok "SHA256SUMS holds for both archives" || bad "SHA256SUMS holds for both archives"
@@ -1631,5 +1632,9 @@ expect "D1: the page names the boot unit" 0 0 "p2-s1-sudoers-rm" "$(tr '\n' ' ' 
 pagetext="$(tr '\n' ' ' < "$page")"
 expect "D2: the page says step 1 tries the upload and names the override" 0 0 "test file.*--upload-unchecked" "$pagetext"
 expect "D2: the page says how long a missing folder is waited for" 0 0 "no new file for 3 minutes" "$pagetext"
+expect "D3: the temporary volume goes only after the raw archive is in S3" 0 0 "temporary volume may be deleted only when" "$pagetext"
+for d in "$DIFFS" "$STATUSES" "$FILLS" "$MISC"; do
+  sed -n '/temporary volume may be deleted only when/,/^## /p' "$page" | grep -q "$d" && ok "D3: with $d in its file list" || bad "D3: with $d in its file list"
+done
 
 exit "$fail"
