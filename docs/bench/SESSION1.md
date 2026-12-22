@@ -466,9 +466,29 @@ Step 7 writes to `<NODE_HOME>/session1/out`:
 
 Each archive is read back on the machine before it counts. With an `upload.conf`
 the host has copied them by now (above) and the aws agent only verifies S3: the
-file count and sizes, the checksum of the large file, `post.txt` present and no
-unfinished multipart upload; then it deletes the temporary volume. Without an
-`upload.conf`:
+file count, `post.txt` present, no unfinished multipart upload, and for each file
+the size and checksum of its line in `post.txt`:
+
+```
+aws s3 cp s3://<BUCKET>/<PREFIX>/post.txt - --region <REGION>
+aws s3api head-object --bucket <BUCKET> --key <PREFIX>/<FILE> --checksum-mode ENABLED --query '[ContentLength,ChecksumSHA256]' --region <REGION>
+```
+
+**The temporary volume may be deleted only when** both of these were seen, because
+it holds the only other copy:
+
+- the raw `session1-<utc>.tar.*` is in S3 with the size and checksum of `post.txt`
+  (an archive that was skipped, failed or `NOT computed` does not count);
+- its file list has files in all four `_by_block` folders. The list is `raw.list`
+  in `records.tgz`; step 7 read the archive back and found as many files. Each of
+  these must print more than 0:
+
+  ```
+  for d in node_raw_book_diffs_by_block node_order_statuses_by_block node_fills_by_block misc_events_by_block; do echo "$d $(tar -xzOf records.tgz ./raw.list | grep -c "/data/$d/")"; done
+  ```
+
+If one of them fails, keep the volume and say so. Without an `upload.conf` (the
+session ran with `--upload-unchecked`) the same holds for the volume, and:
 
 1. Upload each file and read it back **before the machine stops**. `run.log` prints
    these lines with the real names. The second command must print the hash that
@@ -578,7 +598,7 @@ stand-ins for native, systemd and the tools. Files named here are in
 | Native writes a diffs line for every block, also an empty one | `RECORDING.txt`, the `diffs` line |
 | `replica_cmds` and the diffs give a block the same time | `RECORDING.txt`, the `blocks` line: if not, heights are missing there |
 | The check of the recording fits its 300 s, and the pack its 30 min | `RECORDING.txt` and `pack.txt` |
-| The raw capture fits the disk, and its upload fits its 30 min | `pack.txt` for the size; `uptime` against 400 minutes |
+| The raw capture fits the disk, is under 50 GB, and its upload fits its 30 min | `pack.txt` for the size; `post.txt` for the upload |
 | Native writes a new file in every must-have folder within 3 minutes at the tip | `accept.txt`, `STATUS.txt` |
 | Today's price per hour | the `aws` agent, before the yes |
 
