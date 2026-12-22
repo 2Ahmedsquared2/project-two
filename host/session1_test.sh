@@ -112,6 +112,16 @@ printf "USEC=%s\nMODE=poweroff\n" "$(((1800000000 + $(cat "$HOME/up") + m * 60) 
 fn() { # fn HOME CODE : run CODE in a fresh bash that has sourced the script
   HOME="$1" SESSION1_DIR="$1/session1" S1="$script" PATH="$stubs:$PATH" "$BASH" -c "$replaced$2" 2>&1
 }
+# The folders under ~/hl/data: the fixtures take them from the script's one list. That list is held to the names a real
+# host had with --batch-by-block (2026-12-19), written out here: fixtures with names of their own once hid wrong ones.
+seen="replica_cmds node_raw_book_diffs_by_block node_order_statuses_by_block node_fast_block_times node_fills_by_block misc_events_by_block"
+folder() { local d; d="$(fn "$work/home" "data_dir $1")" || d="$(tr ' ' '\n' <<< "$seen" | grep "$1")"; echo "$d"; } # a script without the list gets the real name
+DIFFS="$(folder diffs)" STATUSES="$(folder statuses)" FILLS="$(folder fills)" MISC="$(folder misc)"
+export DIFFS STATUSES FILLS MISC # for the code that fn runs
+[ "$(fn "$work/home" 'echo "${DATASETS[*]#*:}"')" = "$seen" ] && ok "F1: the script's folder names are those of a real host" || bad "F1: the script's folder names are those of a real host: $(fn "$work/home" 'echo "${DATASETS[*]#*:}"')"
+rows="$(sed -n '/^| Data | Path |/,/^$/p' "$here/../docs/bench/SESSION1.md" | sed -n 's/^|[^|]*| `\([a-z_]*\)\/.*/\1/p' | tr '\n' ' ')"
+[ "$(tr ' ' '\n' <<< "$rows" | sort | xargs)" = "$(tr ' ' '\n' <<< "$seen periodic_abci_states" | sort | xargs)" ] && ok "F1: and the page's table has the same" || bad "F1: and the page's table has the same: $rows"
+
 node_home() { # node_home NAME : a home with the files a machine that ran native before has
   local h="$work/$1" d
   mkdir -p "$h/bin"; echo 420 > "$h/up"; printf 'USEC=%s\nMODE=poweroff\n' "$(((1800000000 + 240 * 60) * 1000000))" > "$h/scheduled" # as set at boot
@@ -472,8 +482,8 @@ export COPYFILE_DISABLE=1
 k="$work/pack"; c="$k/session1"
 packed() { # a finished session: one raw file from the catch-up, two from after the tip
   rm -rf "$k"; node_home pack
-  mkdir -p "$c/abci" "$c/l4" "$c/check" "$c/host-before" "$k/hl/data/replica_cmds/s/d" "$k/hl/data/node_fills/hourly/d"
-  echo old > "$k/hl/data/replica_cmds/s/d/100"; echo new > "$k/hl/data/replica_cmds/s/d/200"; echo fill > "$k/hl/data/node_fills/hourly/d/3"
+  mkdir -p "$c/abci" "$c/l4" "$c/check" "$c/host-before" "$k/hl/data/replica_cmds/s/d" "$k/hl/data/$FILLS/hourly/d"
+  echo old > "$k/hl/data/replica_cmds/s/d/100"; echo new > "$k/hl/data/replica_cmds/s/d/200"; echo fill > "$k/hl/data/$FILLS/hourly/d/3"
   touch -t 202612010000 "$c/start_marker"
   touch -t 202612010100 "$k/hl/data/replica_cmds/s/d/100" "$k/hl/data/node_fast_block_times/hourly/20261201/5"
   touch -t 202612010200 "$c/synced.marker" "$c/capture-A.start"
@@ -765,12 +775,12 @@ converts() { # converts MISMATCHES OUT_OF_RANGE GAPS : a good run, with the stat
   printf 'for a; do o="$a"; done; echo data > "$o"; printf "{\\n  \\"gap_blocks\\": %s,\\n  \\"orig_sz_mismatches\\": %s,\\n  \\"unknown_coin_diffs\\": 41,\\n  \\"checks_out_of_range\\": %s,\\n  \\"examples\\": []\\n}\\n"' "$3" "$1" "$2"
 }
 six() { # six CODE
-  rm -rf "$g"; node_home six; mkdir -p "$g/session1/abci" "$g/session1/l4" "$g/hl/data/replica_cmds/s/d" "$g/hl/data/node_raw_book_diffs/hourly/d" "$g/hl/data/node_order_statuses/hourly/d"
+  rm -rf "$g"; node_home six; mkdir -p "$g/session1/abci" "$g/session1/l4" "$g/hl/data/replica_cmds/s/d" "$g/hl/data/$DIFFS/hourly/d" "$g/hl/data/$STATUSES/hourly/d"
   touch -t 202612010100 "$g/session1/synced.marker" "$g/session1/capture-A.start"
   echo "14 20" > "$g/session1/l4/PAIR"; echo "[14,[]]" > "$g/session1/l4/start-14.json"; echo "[20,[]]" > "$g/session1/l4/second-20.json"
   cp "$g/hl-node" "$g/session1/hl-node.bin"; shasum -a 256 "$g/hl-node" > "$g/session1/binary-hash.txt"; echo good > "$g/session1/abci/10000.rmp"
   lines 10 30
-  cp "$w/b" "$g/hl/data/replica_cmds/s/d/10"; cp "$w/d" "$g/hl/data/node_raw_book_diffs/hourly/d/0"; cp "$w/d" "$g/hl/data/node_order_statuses/hourly/d/0"; cp "$w/t" "$g/hl/data/node_fast_block_times/hourly/20261201/5"
+  cp "$w/b" "$g/hl/data/replica_cmds/s/d/10"; cp "$w/d" "$g/hl/data/$DIFFS/hourly/d/0"; cp "$w/d" "$g/hl/data/$STATUSES/hourly/d/0"; cp "$w/t" "$g/hl/data/node_fast_block_times/hourly/20261201/5"
   echo '{"universe":[{"name":"A"},{"name":"B"}]}' > "$g/session1/info-meta.json"
   echo '{"universe":[{"name":"X"}],"tokens":[]}' > "$g/session1/info-spotMeta.json"
   echo '[null,{"name":"dexa"},{"name":"dexb"}]' > "$g/session1/info-perpDexs.json"
@@ -822,7 +832,7 @@ expect "and the reason is recorded" 0 0 "no snapshot pair" "$(cat "$S/replay.log
 out="$(six 'echo "14 30000" > "$SESSION_DIR/l4/PAIR";')"; expect "a window longer than the replay's time limit allows is not replayed" 0 $? "WENT-ON" "$out"
 expect "and that is recorded" 0 0 "29986 blocks" "$(cat "$S/replay.log")"
 refute "no tool ran on it" "^p2-node replay" "$(cat "$g/calls")"
-twice='d2="$HL_HOME/data/node_raw_book_diffs/hourly/d"; t2="$HL_HOME/data/node_fast_block_times/hourly/20261201"; grep ":17.123" "$d2/0" | sed "$E" > "$d2/1"; grep ":17.123" "$t2/5" | sed "s/0\.01/0.02/" > "$t2/6";'
+twice='d2="$HL_HOME/data/$DIFFS/hourly/d"; t2="$HL_HOME/data/node_fast_block_times/hourly/20261201"; grep ":17.123" "$d2/0" | sed "$E" > "$d2/1"; grep ":17.123" "$t2/5" | sed "s/0\.01/0.02/" > "$t2/6";'
 out="$(E='s/"x"/"y"/' six "$twice")"; expect "a height recorded twice: the window is replayed" 0 $? "WENT-ON failed=0" "$out"
 expect "the log lists it as measured twice" 0 0 "measured twice, left out of native's speed figures: 17$" "$(cat "$S/replay.log")"
 expect "the replay ran" 0 0 "^p2-node replay" "$(cat "$g/calls")"
@@ -848,10 +858,10 @@ if grep -q -- '"--expect-books"' "$src/book-check/src/main.rs" 2> /dev/null; the
 r="$work/rec"; S="$r/session1"
 recording() { # a session of 6 blocks with everything; what a test removes after it is missing
   rm -rf "$r"; node_home rec; lines 10 30
-  mkdir -p "$S/l4" "$S/abci"; for n in replica_cmds/s/d node_raw_book_diffs/hourly/d node_order_statuses/hourly/d node_fills/hourly/d misc_events/hourly/d; do mkdir -p "$r/hl/data/$n"; done
+  mkdir -p "$S/l4" "$S/abci"; for n in replica_cmds/s/d $DIFFS/hourly/d $STATUSES/hourly/d $FILLS/hourly/d $MISC/hourly/d; do mkdir -p "$r/hl/data/$n"; done
   touch -t 202612010100 "$S/synced.marker" "$S/capture-A.start"
   cp "$w/b" "$r/hl/data/replica_cmds/s/d/10"; cp "$w/t" "$r/hl/data/node_fast_block_times/hourly/20261201/5"
-  for n in node_raw_book_diffs node_order_statuses node_fills misc_events; do cp "$w/d" "$r/hl/data/$n/hourly/d/0"; done
+  for n in $DIFFS $STATUSES $FILLS $MISC; do cp "$w/d" "$r/hl/data/$n/hourly/d/0"; done
   echo 14 > "$S/l4/START"; echo "14 20" > "$S/l4/PAIR"; for n in start-14 second-20 triggers-15; do echo "[14,[]]" > "$S/l4/$n.json"; done
   echo good > "$S/abci/10.rmp"; echo good > "$S/abci/20.rmp"
   for n in meta meta-dexa; do echo '{"universe":[{"name":"A"}],"marginTables":[]}' > "$S/info-$n.json"; done
@@ -871,9 +881,9 @@ lacks() { # lacks NAME RC TEXT CODE : the recording after CODE
   recording; (cd "$S" && eval "$4"); out="$(fn "$r" "$rec7")"; expect "$1" "$2" $? "$3" "$out"
 }
 D="$r/hl/data"
-lacks "no node_fills" 5 "MISSING must *node_fills" 'rm -r "$D/node_fills"'
+lacks "no fills" 5 "MISSING must *fills" 'rm -r "$D/$FILLS"'
 expect "it is in the list at the end, and the session is over" 0 0 "SESSION OVER" "$(sed -n '/RECORDING INCOMPLETE/,$p' <<<"$out")"
-lacks "no order statuses" 5 "MISSING must *node_order_statuses" 'rm -r "$D/node_order_statuses"'
+lacks "no order statuses" 5 "MISSING must *order statuses" 'rm -r "$D/$STATUSES"'
 lacks "a gap in the blocks" 5 "MISSING must *blocks of every.*5 of 6 heights; MISSING: 17" 'grep -v ":17.123" "$w/b" > "$D/replica_cmds/s/d/10"'
 lacks "a gap in the block times" 5 "MISSING must *native's block times.*5 of 6 heights; MISSING: 17" 'grep -v ":17.123" "$w/t" > "$D/node_fast_block_times/hourly/20261201/5"'
 lacks "the first height is missing" 5 "MISSING must *native's block times" 'grep -v ":15.123" "$w/t" > "$D/node_fast_block_times/hourly/20261201/5"'
@@ -888,7 +898,7 @@ lacks "no trigger snapshot" 0 "MISSING should *snapshot with trigger" 'rm l4/tri
 lacks "no user answers" 0 "MISSING should *answers for users" ': > users-userFees.jsonl'
 recording; out="$(fn "$r" "$clock"'timeout() { case "$*" in *" check --session"*) return 124 ;; esac; while [ "$1" = -k ]; do shift 2; done; shift; "$@"; }; cmd_soft() { :; }; kill() { :; }; native_pid() { :; }; step7')"
 expect "a check that does not finish is not a pass" 5 $? "^ *NOT CHECKED.*exit 124" "$out"
-recording; out="$(fn "$r" "rm -r $D/node_fills; $clock"'cmd_soft() { :; }; kill() { :; }; native_pid() { :; }; halt test')"
+recording; out="$(fn "$r" "rm -r $D/$FILLS; $clock"'cmd_soft() { :; }; kill() { :; }; native_pid() { :; }; halt test')"
 expect "after a stop condition the exit stays 3" 3 $? "RECORDING INCOMPLETE" "$out"
 echo a > "$D/periodic_abci_states/20261201/9.rmp"; touch -t 202612010030 "$D/periodic_abci_states/20261201/9.rmp"; echo b > "$D/periodic_abci_states/20261201/21.rmp"
 rm "$D/periodic_abci_states/20261201/10000.rmp"; rm -r "$S/abci" "$S/capture-A.start"; touch -t 202612010100 "$r/then"
@@ -898,24 +908,24 @@ out="$(fn "$r" 'last_height() { echo 1; }; link_state_before() { touch -r "$HOME
 rewrite() { # rewrite FILE EXPR SECONDS DIR : what a restarted native writes again, as a later file
   sed -n "/:$3\\.123/p" "$w/$1" | sed "$2" > "$D/$4"
 }
-blocks2=replica_cmds/s/d/11; diffs2=node_raw_book_diffs/hourly/d/1; times2=node_fast_block_times/hourly/20261201/6
+blocks2=replica_cmds/s/d/11; diffs2=$DIFFS/hourly/d/1; times2=node_fast_block_times/hourly/20261201/6
 lacks "heights twice, equal" 0 "^ok *must *diffs of every.*written twice, equal, taken once: 17-18" 'rewrite d "s/\"x\"/\"y\"/" "1[78]" "$diffs2"'
 lacks "blocks twice, equal" 0 "^ok *must *blocks of every.*written twice, equal, taken once: 17" 'rewrite b "" 17 "$blocks2"'
 lacks "diffs twice, different" 5 "^DIFFERS must *diffs of every.*WRITTEN TWICE, DIFFERENT, both kept: 17-18" 'rewrite d "s/\[\]/[1]/" "1[78]" "$diffs2"'
 expect "it is named again at the end" 0 0 "DIFFERS must.*17-18" "$(sed -n '/RECORDING INCOMPLETE. /,$p' <<<"$out")"
 expect "and counted" 0 0 "^RECORDING INCOMPLETE.*1 with heights written twice and DIFFERENT" "$out"
 raw="$(ls "$S"/out/session1-*.tar.*)"; case "$raw" in *.zst) un=zstd ;; *) un=gzip ;; esac
-[ "$("$un" -q -dc "$raw" | tar -xOf - "${D#/}/node_raw_book_diffs/hourly/d/0" "${D#/}/$diffs2" | grep -c ':17.123')" = 2 ] && ok "the raw archive keeps both lines" || bad "the raw archive keeps both lines"
+[ "$("$un" -q -dc "$raw" | tar -xOf - "${D#/}/$DIFFS/hourly/d/0" "${D#/}/$diffs2" | grep -c ':17.123')" = 2 ] && ok "the raw archive keeps both lines" || bad "the raw archive keeps both lines"
 lacks "blocks twice, different" 5 "^DIFFERS must *blocks of every.*DIFFERENT, both kept: 17" 'rewrite b "s/{}}/{\"a\":1}}/" 17 "$blocks2"'
 lacks "block times twice, another time" 0 "^ok *must *native's block times.*6 of 6 heights; measured twice, left out of native's speed figures: 17" 'rewrite t "s/0\.01/0.02/" 17 "$times2"'
-lacks "a height out of order" 0 "^ok *must *diffs of every.*out of order: 16" '{ grep -v ":16.123" "$w/d"; grep ":16.123" "$w/d"; } > "$D/node_raw_book_diffs/hourly/d/0"'
-lacks "all four at once, each with its heights" 5 "^DIFFERS must *diffs of every.*MISSING: 15; WRITTEN TWICE, DIFFERENT, both kept: 18; written twice, equal, taken once: 19; out of order: 16" '{ grep -v ":1[56].123" "$w/d"; grep ":16.123" "$w/d"; } > "$D/node_raw_book_diffs/hourly/d/0"; { grep ":18.123" "$w/d" | sed "s/\[\]/[1]/"; grep ":19.123" "$w/d"; } > "$D/$diffs2"'
-lacks "order statuses twice, different" 0 "^ok *must *node_order_statuses.*written twice, different, the first taken: 17" 'rewrite d "s/\[\]/[1]/" 17 node_order_statuses/hourly/d/1'
-lacks "order statuses of some heights" 0 "^ok *must *node_order_statuses.*no line for: 17" 'grep -v ":17.123" "$w/d" > "$D/node_order_statuses/hourly/d/0"'
+lacks "a height out of order" 0 "^ok *must *diffs of every.*out of order: 16" '{ grep -v ":16.123" "$w/d"; grep ":16.123" "$w/d"; } > "$D/$DIFFS/hourly/d/0"'
+lacks "all four at once, each with its heights" 5 "^DIFFERS must *diffs of every.*MISSING: 15; WRITTEN TWICE, DIFFERENT, both kept: 18; written twice, equal, taken once: 19; out of order: 16" '{ grep -v ":1[56].123" "$w/d"; grep ":16.123" "$w/d"; } > "$D/$DIFFS/hourly/d/0"; { grep ":18.123" "$w/d" | sed "s/\[\]/[1]/"; grep ":19.123" "$w/d"; } > "$D/$diffs2"'
+lacks "order statuses twice, different" 0 "^ok *must *order statuses.*written twice, different, the first taken: 17" 'rewrite d "s/\[\]/[1]/" 17 $STATUSES/hourly/d/1'
+lacks "order statuses of some heights" 0 "^ok *must *order statuses.*no line for: 17" 'grep -v ":17.123" "$w/d" > "$D/$STATUSES/hourly/d/0"'
 # Users of the newest fills, from the local node.
 stub curl 'case "$*" in *api.hyperliquid*) echo PUBLIC >> "$HOME/calls" ;; *\"user\":*) echo "$*" >> "$HOME/calls"; echo "{\"v\":1}" ;; *) exit 7 ;; esac'
 a1="0x$(printf 'a%.0s' {1..40})"; a2="0x$(printf 'b%.0s' {1..40})"
-printf '{"events":[["%s",{"hash":"0x1"}],["%s",{}],["%s",{}]]}\n' "$a1" "$a2" "$a1" > "$D/node_fills/hourly/d/0" 2> /dev/null || { mkdir -p "$D/node_fills/hourly/d"; printf '{"events":[["%s",{"hash":"0x1"}],["%s",{}],["%s",{}]]}\n' "$a1" "$a2" "$a1" > "$D/node_fills/hourly/d/0"; }
+printf '{"events":[["%s",{"hash":"0x1"}],["%s",{}],["%s",{}]]}\n' "$a1" "$a2" "$a1" > "$D/$FILLS/hourly/d/0" 2> /dev/null || { mkdir -p "$D/$FILLS/hourly/d"; printf '{"events":[["%s",{"hash":"0x1"}],["%s",{}],["%s",{}]]}\n' "$a1" "$a2" "$a1" > "$D/$FILLS/hourly/d/0"; }
 rm -f "$r/calls"; out="$(fn "$r" user_answers)"
 expect "two users, five answers each" 0 0 "user answers: 10 for 2 users" "$(cat "$S/snapshots.txt" 2> /dev/null)"
 refute "no address goes to the public API" PUBLIC "$(cat "$r/calls")"
@@ -1083,20 +1093,20 @@ packed; out="$(fn "$k" "$seven$tar1 step7")"; pack_fails "tar's exit 1 with nati
 # The stretch from the state file to the window: the check covers it and the pack holds it.
 g="$r"; r="$work/rec"; S="$r/session1"; D="$r/hl/data"; lines 10 30
 lacks "a missing block between the state file and the window" 5 "MISSING must *blocks from the state file.*MISSING: 12" 'grep -v ":12.123" "$w/b" > "$D/replica_cmds/s/d/10"'
-lacks "missing diffs between the state file and the window" 5 "MISSING must *diffs from the state file.*MISSING: 13" 'grep -v ":13.123" "$w/d" > "$D/node_raw_book_diffs/hourly/d/0"'
-before_tip='cd "$D/node_raw_book_diffs/hourly/d"; grep ":1[0-4]\.123" "$w/d" > 5; grep -v ":1[0-4]\.123" "$w/d" > 6; echo old > 3; echo old > 4; rm 0
+lacks "missing diffs between the state file and the window" 5 "MISSING must *diffs from the state file.*MISSING: 13" 'grep -v ":13.123" "$w/d" > "$D/$DIFFS/hourly/d/0"'
+before_tip='cd "$D/$DIFFS/hourly/d"; grep ":1[0-4]\.123" "$w/d" > 5; grep -v ":1[0-4]\.123" "$w/d" > 6; echo old > 3; echo old > 4; rm 0
   touch -t 202612010005 3; touch -t 202612010010 4; touch -t 202612010030 5; touch -t 202612010020 "$S/abci/10.rmp"'
 lacks "an hourly file that closed between the state and the tip counts" 0 "^ok *must *diffs from the state file.*4 of 4 heights" "$before_tip"
 raw="$(PATH="$stubs:$PATH"; for a in "$S"/out/session1-*.tar.zst; do zstd -q -dc "$a" | /usr/bin/tar -tf -; done 2>&1)"
-expect "and it is in the raw archive" 0 0 "node_raw_book_diffs/hourly/d/5" "$raw"
-refute "the catch-up before it is not" "node_raw_book_diffs/hourly/d/3" "$raw"
+expect "and it is in the raw archive" 0 0 "$DIFFS/hourly/d/5" "$raw"
+refute "the catch-up before it is not" "$DIFFS/hourly/d/3" "$raw"
 lacks "a window the replay would refuse is a must-have" 5 "MISSING must *window not over" 'echo "14 30000" > l4/PAIR'
 # Round 2, N5: three places where the code was right and no test held it there.
-closed_before='cd "$D/node_raw_book_diffs/hourly/d"; grep ":1[0-4]\.123" "$w/d" > 4; grep -v ":1[0-4]\.123" "$w/d" > 5; echo old > 3; rm 0
+closed_before='cd "$D/$DIFFS/hourly/d"; grep ":1[0-4]\.123" "$w/d" > 4; grep -v ":1[0-4]\.123" "$w/d" > 5; echo old > 3; rm 0
   touch -t 202612010005 3; touch -t 202612010010 4; touch -t 202612010030 5; touch -t 202612010020 "$S/abci/10.rmp"'
 lacks "the hourly file closed before the state is the one that holds its first heights" 0 "^ok *must *diffs from the state file.*4 of 4 heights" "$closed_before"
-lacks "statuses that stop halfway through the window are not ok" 5 "MISSING must *node_order_statuses.*only heights" 'echo "14 2020" > l4/PAIR'
-lacks "fills that stop halfway through the window are not ok" 5 "MISSING must *node_fills.*only heights" 'echo "14 2020" > l4/PAIR'
+lacks "statuses that stop halfway through the window are not ok" 5 "MISSING must *order statuses.*only heights" 'echo "14 2020" > l4/PAIR'
+lacks "fills that stop halfway through the window are not ok" 5 "MISSING must *fills.*only heights" 'echo "14 2020" > l4/PAIR'
 recording; out="$(fn "$r" "$clock"'timeout() { case "$*" in *" check --session"*) echo "ok      must   one"; return 124 ;; esac; while [ "$1" = -k ]; do shift 2; done; shift; "$@"; }; cmd_soft() { :; }; kill() { :; }; native_pid() { :; }; step7')"
 expect "an incomplete recording is in STATUS.txt" 5 $? "ATTENTION.*RECORDING INCOMPLETE" "$out"
 python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import session1_input as si; from pathlib import Path
@@ -1509,5 +1519,6 @@ expect "P6: and the shutdown" 0 0 "^shutdown -h +2$" "$(cat "$work/pe/calls")"
 # docs
 expect "D1: the page says the host uploads and stops itself" 0 0 "upload.conf" "$(tr '\n' ' ' < "$page")"
 expect "D1: the page names the boot unit" 0 0 "p2-s1-sudoers-rm" "$(tr '\n' ' ' < "$page")"
+pagetext="$(tr '\n' ' ' < "$page")"
 
 exit "$fail"
