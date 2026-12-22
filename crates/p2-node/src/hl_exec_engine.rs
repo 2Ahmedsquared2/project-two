@@ -460,6 +460,14 @@ impl HlExecEngine {
                 _ if r.expired => Some(json!({"status": "err", "response": "Action already expired"})),
                 _ if r.unsupported => None,
                 _ if st.len() != legs_n => None,
+                // `a: true` (always_place): the docs say the new order is placed
+                // also when the old one is gone. The engine did not place it.
+                Plan::Modify(..)
+                    if actions[i].action.get("a").and_then(Value::as_bool) == Some(true)
+                        && st.contains(&OrderStatus::Rejected(RejectReason::ModifyUnknownOrder)) =>
+                {
+                    None
+                }
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
                 Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
