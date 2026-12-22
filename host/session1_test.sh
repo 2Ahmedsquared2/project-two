@@ -790,7 +790,8 @@ six() { # six CODE
   tool hl-node-convert "$(converts 0 0 0)"
   T_LINUX=1 fn "$g" "$polls$1 build_input; run_tools; echo WENT-ON failed=\$TOOLS_FAILED"
 }
-stub timeout 'echo "timeout $*" >> "$HOME/calls"; while [ "$1" = -k ]; do shift 2; done; shift; exec "$@"'
+logged_timeout='echo "timeout $*" >> "$HOME/calls"; while case "$1" in -k | -s) ;; *) false ;; esac; do shift 2; done; shift; exec "$@"'
+stub timeout "$logged_timeout"
 stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ -e "$HOME/unit-broken" ] && exit 1
 case "$*" in *--scope*) while [ "$1" != -- ]; do shift; done; shift; exec "$@" ;; esac'
 out="$(six "")"; rc=$?; call="$(cat "$g/calls")"; S="$g/session1"
@@ -1441,6 +1442,7 @@ expect "S1: no baseline, no stop" 0 "$rc" PAST "$out"
 # the post script, with aws, sudo and the clock as stubs
 pstubs="$work/pstubs"; mkdir "$pstubs"
 pstub() { printf '#!/bin/sh\n%s\n' "$2" > "$pstubs/$1"; chmod +x "$pstubs/$1"; }
+pstub timeout "$logged_timeout"
 pstub aws 'echo "aws $*" >> "$HOME/calls"; echo "env $AWS_CONFIG_FILE $AWS_PROFILE" >> "$HOME/awsenv"
 case "$3" in */STATUS.txt | */pack.txt) cp "$3" "$HOME/sent-${3##*/}" ;; esac
 case "$*" in *"$T_AWS_FAIL"*) [ -n "$T_AWS_FAIL" ] && exit 1 ;; esac
@@ -1479,6 +1481,19 @@ expect "P1: aws gets the config path and the profile" 0 0 "^env $work/pg/s1-aws.
 [ ! -e "$work/pg/sd/90-session1" ] && ok "P1: the grant file is gone" || bad "P1: the grant file is gone"
 expect "P1: post.txt says the grant is refused now" 0 0 "sudo -n true.*refused" "$(cat "$work/pg/session1/post.txt")"
 expect "P1: post.txt names each upload" 0 0 "upload records.tgz: ok" "$(cat "$work/pg/session1/post.txt")"
+# every copy has a time limit, and all of them end before the power-off at 400 min
+limit() { grep "^timeout .* aws s3 cp .*/$2 s3" "$1/calls" | sed 's/^timeout -k 20 -s INT \([0-9]*\) .*/\1/'; } # limit HOME FILE
+[ "$(limit "$work/pg" records.tgz)" = 180 ] && ok "P8: a small file has 180 s" || bad "P8: a small file has 180 s: $(limit "$work/pg" records.tgz)"
+[ "$(limit "$work/pg" 'session1-.*')" = $((388 * 60 - 13000)) ] && ok "P8: the raw archive has until 388 min after boot" || bad "P8: the raw archive has until 388 min after boot: $(limit "$work/pg" 'session1-.*')"
+post_home pl; echo "$((388 * 60 - 10)).5 1.0" > "$work/pl/proc/uptime"; run_post "$work/pl" > /dev/null
+[ "$(limit "$work/pl" records.tgz)" = 10 ] && ok "P8: near the end a small file has what is left" || bad "P8: near the end a small file has what is left: $(limit "$work/pl" records.tgz)"
+post_home pl2; echo "$((388 * 60)).0 1.0" > "$work/pl2/proc/uptime"; run_post "$work/pl2" > /dev/null
+expect "P8: at 388 min no copy starts but the done marker" 0 0 "^post.txt \$" "$(dests "$work/pl2")"
+[ "$(limit "$work/pl2" post.txt)" = 60 ] && ok "P8: which has 60 s" || bad "P8: which has 60 s: $(limit "$work/pl2" post.txt)"
+expect "P8: and post.txt says so" 0 0 "upload records.tgz: FAILED, not started" "$(cat "$work/pl2/session1/post.txt")"
+expect "P8: the grant and the shutdown are seen to all the same" 0 0 "sudo -n shutdown -h +2|sudo -n rm" "$(sudo_lines "$work/pl2")"
+post_home pl3; echo "$((400 * 60)).0 1.0" > "$work/pl3/proc/uptime"; run_post "$work/pl3" > /dev/null
+expect "P8: up past 400 min there is no such timer: the small files go" 0 0 "^SHA256SUMS records.tgz .*post.txt \$" "$(dests "$work/pl3")"
 # a failed upload does not stop the rest
 for bad_one in SHA256SUMS records.tgz tar.zst; do
   post_home pf1; out="$(T_AWS_FAIL=$bad_one run_post "$work/pf1")"; rc=$?
