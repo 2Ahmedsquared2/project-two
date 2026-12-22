@@ -375,13 +375,13 @@ for, and the mempool join.
   nothing is fsynced. Use it on `mempool_txs/{date}`, on `node_order_statuses`
   and on the consensus log.
 - `join_mempool.py --mempool <stamped> --committed <stamped>`: joins by client
-  order id, then by hash (or signature) for records with no cloid. Prints the
+  order id, then by hash for records with no cloid. Prints the
   lead (committed minus mempool, so positive means the mempool was first) as
-  p10/p50/p90/p99, the share that never landed, the share where the committed
-  line came first, and the coverage (committed cloids seen in the mempool
-  first). Reused ids are excluded and counted; the first 5 s of the mempool
-  file are skipped; items younger than `--grace-s` at the end are
-  "unresolved", not lost. Monotonic stamps from one host, so no clock sync is
+  p10/p50/p90/p99, the share of orders with a cloid that never landed, the
+  share where the committed line came first, and the coverage (committed cloids
+  seen in the mempool first, over orders placed inside the window). Reused ids
+  are excluded and counted; the first 5 s after both files have started are
+  skipped; items younger than `--grace-s` at the end are "unresolved", not lost. Monotonic stamps from one host, so no clock sync is
   involved.
 - `local_lag.py <node file>...`: offline, the distribution of
   `local_time - block_time` per block with a bucket per 10 minutes. This one
@@ -394,9 +394,9 @@ Things to know before a run:
   own output. It also refuses an `--out` whose parent directory is the same
   directory as `--dir` under another spelling (case-insensitive filesystem,
   bind mount). When it picks the newest file it skips dotfiles and `*.tmp`,
-  and follows only files whose name is all digits; any other name (`README`,
-  `latest`) is not followed and is counted as `skipped_names` in the final
-  stats, so a wrong `--dir` shows up there.
+  and follows only files whose path below `--dir` is all digits; any other
+  file or directory name (`README`, `old/`) is not followed and is counted as
+  `skipped_names` in the final stats, so a wrong `--dir` shows up there.
 - With `--dir`, a new file is found at the next rescan (`--rescan-ms`, default
   100), so its first lines can be stamped up to that much late. On
   `node_order_statuses/hourly` that adds to the committed stamp at each hour
@@ -406,7 +406,7 @@ Things to know before a run:
   20-minute run). Run it offline, on a copy, after the node has stopped, not on
   the node host during a measurement.
 - The stamped copy holds the whole line plus two stamps, like the mempool
-  itself: about 5 to 6 GB for a 20-minute phase B at 4 to 5 MB/s. Budget the
+  itself: about 5 to 6 GB for 20 minutes at 4 to 5 MB/s. Budget the
   disk, and delete the copy when the numbers are written down.
 - The check of the hl-capture websocket arm against the current `trades`
   channels is not part of these scripts.
@@ -417,8 +417,16 @@ orders an action places (`action.orders[*].c`, and the order inside `modify`
 and `batchModify`) and a top-level `hash`, `tx_hash` or `signature`; the
 committed side reads `order.cloid`, `order.oid` and an optional event `hash`
 inside an `events` list. Committed lines without that list are reported as
-`committed_unrecognised`. Check both against the first real sample and adjust
-the extractor.
+`committed_unrecognised`.
+
+Also not confirmed on a real node file: which event places an order. The join
+takes `open`, and `filled` or `rejected` when `order.timestamp` (ms) equals the
+event `time`; `canceled` and `triggered` are later events. Any other status is
+listed with its count in `committed_unknown_status` and gives no lead by
+cloid. An order seen only in such events, or only in later ones, is
+`seen_not_timed`, not lost. A record with neither cloid nor hash is `unkeyed_records`, one whose hash finds
+no event is `hash_unmatched`; neither counts as never landed. Check all of this
+against the first real sample and adjust the extractor.
 
 Tests: `python3 -m unittest discover -s scripts/tests` (run by `check.sh`),
 on fixtures with hand-computed leads.

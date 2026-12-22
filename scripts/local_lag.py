@@ -9,9 +9,8 @@ wins, since streaming files repeat the block on many lines), with a bucket
 per 10 minutes of block time.
 
 local_time is the node's own clock when it wrote the line, block_time is the
-chain's. The gap therefore includes clock offset between the two; the plan
-compares it with the vendors' 148 to 167 ms. With --batch-by-block it is an
-upper bound on what streaming gives.
+chain's. The gap therefore includes clock offset between the two. With
+--batch-by-block it is an upper bound on what streaming gives.
 
 Reads the file only. Percentiles are nearest-rank, as in hl-latency.
 
