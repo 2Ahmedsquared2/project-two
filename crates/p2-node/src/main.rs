@@ -35,6 +35,10 @@ const USAGE: &str = "usage:
                  answer is an error; --check-snapshot fails when a book in an l4 snapshot has no grid)
   p2-node native-times <node_fast_block_times file>
                  (native's own apply_duration per block: median/p90/p99/max/mean, ns)
+  p2-node state-file <periodic_abci_states .rmp file> --paths DEPTH [--show-names]
+                 (every key path down to DEPTH with its types and element counts, never a value or an
+                 address; a text key is <str> unless it is a common field name, see docs/STATE_FILE.md;
+                 --show-names shows the rare ones too, which may be account names or referral codes)
 --paced runs every block once first, released at the recorded block-time gaps, and prints it by load
 bin (idle, expected, peak, burst) next to native's apply_duration for the same heights. Its first
 --window-blocks blocks are the warm-up and are in no bin. A row under 200 blocks is \"not measured\".
@@ -172,6 +176,7 @@ fn main() -> ExitCode {
             0,
         ),
         "native-times" => (native_times, &[], &[], 1),
+        "state-file" => (state_file, &["--paths"], &["--show-names"], 1),
         "grids" => (
             grids,
             &[
@@ -889,6 +894,37 @@ fn grids(a: &Args) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Every key path of a periodic state file.
+fn state_file(a: &Args) -> ExitCode {
+    use p2_node::state_file::{paths, Names};
+    let Some(path) = a.files.first() else {
+        return usage("state-file needs a file");
+    };
+    let Ok(Ok(depth)) = a.num("--paths", None).map(usize::try_from) else {
+        return usage("state-file needs --paths and a number");
+    };
+    let names = if a.switches.contains("--show-names") {
+        Names::All
+    } else {
+        Names::Common
+    };
+    let listing = std::fs::File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| paths(file, depth, names).map_err(|e| e.to_string()));
+    match listing {
+        Ok(rows) => {
+            for row in rows {
+                println!("{row}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{path}: {e}");
             ExitCode::from(1)
         }
     }

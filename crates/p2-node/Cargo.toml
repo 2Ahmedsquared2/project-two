@@ -17,6 +17,8 @@ hl-book-ref = { workspace = true }
 hl-exec = { path = "../hl-exec" }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
+# MessagePack markers for the state-file reader; exact pin, already in the lockfile.
+rmp = "=0.8.15"
 thiserror.workspace = true
 
 [dev-dependencies]
