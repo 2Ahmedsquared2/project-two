@@ -57,6 +57,8 @@ node_convert golden/node/check-corrupt-queue.json "$node_out/bad.jsonl"
 if cargo run -q -p book-check -- "$node_out/bad.jsonl"; then
   echo "golden node vector check-corrupt-queue.json was NOT caught"; exit 1
 fi
+echo "== python probe scripts (stdlib unittest)"
+python3 -m unittest discover -s scripts/tests
 echo "== hl-order golden vectors (testnet signer vs Python SDK)"
 cargo test -q -p hl-order --test golden
 # Regenerate the vectors and diff them when the pinned SDK is importable
