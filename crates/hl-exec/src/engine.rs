@@ -67,11 +67,10 @@ impl Hasher for FxHasher {
     fn write(&mut self, bytes: &[u8]) {
         // Fixed-size reads: a copy of a length known only at run time is a
         // call to memcpy, three of them for one 20-byte address.
-        let mut words = bytes.chunks_exact(8);
-        for w in &mut words {
-            self.write_u64(w.try_into().map_or(0, u64::from_le_bytes));
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_le_bytes(*w));
         }
-        let rest = words.remainder();
         if let Ok(four) = rest.try_into() {
             self.write_u64(u64::from(u32::from_le_bytes(four)));
         } else if !rest.is_empty() {
@@ -670,11 +669,25 @@ impl<H: AccountHook> Engine<H> {
     /// The checks that need account state, in the order the rules config
     /// gives; the first refusal is the leg's answer. The leg has its oid, and
     /// a modify has already cancelled its old order.
-    fn admit_state(&mut self, leg: &StateLeg<'_>) -> Result<(), OrderStatus> {
+    fn admit_state(
+        &mut self,
+        who: Signer,
+        book: u32,
+        o: &OrderReq,
+    ) -> Result<OwnerTag, OrderStatus> {
+        let uid = who.uid.ok_or(OrderStatus::Unsupported)?;
+        let leg = StateLeg {
+            uid,
+            book,
+            order: o,
+        };
         for c in self.config.rules.check_order {
-            self.hook.check(c, leg, &self.accounts)?;
+            self.hook.check(c, &leg, &self.accounts)?;
         }
-        Ok(())
+        Ok(OwnerTag {
+            uid,
+            reduce_only: o.reduce_only,
+        })
     }
 
     /// Place a leg given what [`Engine::admit`] said about it.
@@ -707,20 +720,10 @@ impl<H: AccountHook> Engine<H> {
         if self.oids.contains_key(&oid) {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
-        let Signer { user, uid } = who;
-        let Some(uid) = uid else {
-            return OrderStatus::Unsupported;
-        };
-        if let Err(s) = self.admit_state(&StateLeg {
-            uid,
-            book: b,
-            order: o,
-        }) {
-            return s;
-        }
-        let tag = OwnerTag {
-            uid,
-            reduce_only: o.reduce_only,
+        let user = who.user;
+        let tag = match self.admit_state(who, b, o) {
+            Ok(t) => t,
+            Err(s) => return s,
         };
         let book = &self.books[ix(b)];
         let new = NewOrder {
@@ -764,16 +767,7 @@ impl<H: AccountHook> Engine<H> {
             &mut self.out.diffs,
             &mut self.out.fills,
         );
-        // Drop index entries of makers that left the book.
-        for i in d0..self.out.diffs.len() {
-            let d = self.out.diffs[i];
-            if d.kind == DiffKind::Remove {
-                self.unindex(d.oid, d.user);
-            }
-        }
-        for f in self.out.fills.iter().skip(f0) {
-            self.hook.maker_filled(f, &mut self.accounts);
-        }
+        self.settle_makers(d0, f0);
         let book = &mut self.books[ix(b)];
         let mut rested = Sz(0);
         if o.tif == Tif::Gtc && m.remaining > 0 {
@@ -805,6 +799,20 @@ impl<H: AccountHook> Engine<H> {
             filled: Sz(m.filled),
             notional: m.notional,
             rested,
+        }
+    }
+
+    /// After a taker's run: its diffs start at `d0`, its fills at `f0`.
+    fn settle_makers(&mut self, d0: usize, f0: usize) {
+        // Drop index entries of makers that left the book.
+        for i in d0..self.out.diffs.len() {
+            let d = self.out.diffs[i];
+            if d.kind == DiffKind::Remove {
+                self.unindex(d.oid, d.user);
+            }
+        }
+        for f in self.out.fills.iter().skip(f0) {
+            self.hook.maker_filled(f, &mut self.accounts);
         }
     }
 
