@@ -610,7 +610,7 @@ stub cargo 'echo "cargo $*" >> "$HOME/calls"'
 mkdir -p "$d/host"; for n in capture-host.sh tune.sh; do printf '#!/bin/sh\n' > "$d/host/$n"; chmod +x "$d/host/$n"; done
 cp "$here/p2-s1-sudoers-rm.service" "$d/host/"
 rm "$d/calls"
-out="$(fn "$d" "$polls"'here="$HOME/host"; step1')"; expect "step 1 runs" 0 $? "STEP 1" "$out"
+out="$(fn "$d" "$polls"'here="$HOME/host"; UPLOAD_UNCHECKED=1; step1')"; expect "step 1 runs" 0 $? "STEP 1" "$out"
 refute "step 1 builds nothing" "cargo build" "$(cat "$d/calls" 2> /dev/null)"
 out="$(fn "$d" "$wrap$polls"'stop_native')"
 expect "native is stopped through its unit" 0 $? "systemctl stop --no-block visor-A" "$(cat "$d/calls" 2> /dev/null)"
@@ -1462,6 +1462,7 @@ post_home() { # post_home NAME : a finished session with its out/ files and an u
   echo "x" > "$h/session1/out/SHA256SUMS"; echo "x" > "$h/session1/out/records.tgz"
   echo "x" > "$h/session1/out/session1-20261220T010000Z.tar.zst"
   echo "x" > "$h/session1/STATUS.txt"; echo "x" > "$h/session1/RECORDING.txt"; echo "x" > "$h/session1/pack.txt"
+  printf '[profile up]\ns3 =\n  multipart_chunksize = 64MB\n' > "$h/s1-aws.cfg"
   printf 'bucket=test-bucket\nprefix=session1-20261220T000000Z\naws_config=%s/s1-aws.cfg\nprofile=up\n' "$h" > "$h/session1/upload.conf"
   echo "13000.50 1000.0" > "$h/proc/uptime"
   echo grant > "$h/sd/90-session1"
@@ -1576,10 +1577,48 @@ out="$(PATH="$pstubs:$PATH" SESSION1_SUDOERS="$work/pe/sd/90-session1" SESSION1_
 expect "P9: a stop with an incomplete recording" 3 "$rc" "RECORDING INCOMPLETE" "$out"
 expect "P9: the uploaded STATUS.txt has both" 0 0 "step 7 is over: pack good, recording INCOMPLETE, the session stopped early" "$(tail -n 1 "$work/pe/sent-STATUS.txt")"
 
+# step 1 of the real run tries the upload, with the post script's own function, before anything starts
+tu="$work/tu"
+try_up() { # try_up CODE : step 1's upload check on a home whose upload.conf is good, after CODE
+  rm -rf "$tu"; node_home tu; post_home tu; rm -r "$tu/session1/out"; (cd "$tu" && eval "$1")
+  PATH="$pstubs:$PATH" SESSION1_SUDOERS="$tu/sd/90-session1" SESSION1_PROC="$tu/proc" fn "$tu" "${2:-}step1_upload; echo WENT-ON"
+}
+out="$(try_up :)"; expect "T1: a working upload: the session goes on" 0 $? "^WENT-ON" "$out"
+expect "T1: one small file under the prefix, nothing else" 0 0 "^upload-test.txt \$" "$(dests "$tu")"
+refute "T1: no power-off, no service, no sudo" "shutdown\|systemctl\|sudo" "$(cat "$tu/calls")"
+[ -e "$tu/sd/90-session1" ] && [ ! -e "$tu/session1/post.txt" ] && ok "T1: the grant stays, and there is no post.txt yet" || bad "T1: the grant stays, and there is no post.txt yet"
+expect "T1: its record has size and checksum" 0 0 "upload upload-test.txt: ok, [0-9]* bytes, SHA256 " "$(cat "$tu/session1/upload-test.log" 2> /dev/null)"
+refute "T1: a config with 64 MB parts gives no warning" "WARNING" "$out"
+out="$(try_up 'echo "[profile up]" > s1-aws.cfg')"; expect "T1: another part size is a warning" 0 $? "WARNING.*multipart_chunksize" "$out"
+no_up() { # no_up NAME TEXT CODE
+  out="$(try_up "$3")"; rc=$?
+  expect "T2: $1: refused" 2 "$rc" "REFUSED: the test upload failed" "$out"
+  expect "T2: $1: the reason is said" 2 "$rc" "$2" "$out"
+  refute "T2: $1: the session does not go on" "WENT-ON" "$out"
+  expect "T2: $1: STATUS.txt has it" 0 0 "ATTENTION: REFUSED.*--upload-unchecked" "$(cat "$tu/session1/STATUS.txt")"
+  expect "T2: $1: the short timer is back" 0 0 "^240\$" "$(fn "$tu" left_min)"
+}
+no_up "no upload.conf" "no upload.conf" 'rm session1/upload.conf'
+no_up "a wrong prefix" "prefix 'other' does not start" 'sed -i.x "s/^prefix=.*/prefix=other/" session1/upload.conf'
+no_up "no bucket" "bucket '' is not" 'sed -i.x "/^bucket/d" session1/upload.conf'
+no_up "no AWS config file" "aws_config .* cannot be read" 'rm s1-aws.cfg'
+export T_AWS_FAIL=upload-test; no_up "a refused copy" "upload upload-test.txt: FAILED" :; unset T_AWS_FAIL
+mkdir "$work/noaws"; printf '#!/bin/sh\nexit 1\n' > "$work/noaws/sudo"; chmod +x "$work/noaws/sudo" # never the real sudo: the post script powers off
+out="$(HOME="$tu" SESSION1_DIR="$tu/session1" SESSION1_PROC="$tu/proc" PATH="$work/noaws:/usr/bin:/bin" bash "$post" --test-upload 2>&1)"; rc=$?
+expect "T2: no aws command" 1 "$rc" "aws is not on PATH" "$out"
+out="$(T_AWS_FAIL=s3 try_up 'rm session1/upload.conf' 'UPLOAD_UNCHECKED=1; ')"; expect "T3: --upload-unchecked goes on without" 0 $? "^WENT-ON" "$out"
+expect "T3: and says so" 0 0 "ATTENTION: --upload-unchecked" "$(cat "$tu/session1/STATUS.txt")"
+[ ! -e "$tu/calls" ] && ok "T3: with no aws call" || bad "T3: with no aws call"
+rm -f "$d/calls"; det "--upload-unchecked" > /dev/null
+expect "T3: --detach passes it on" 0 0 "--port-3001-closed --upload-unchecked\$" "$(cat "$d/calls" 2> /dev/null)"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+[ "$(grep -n 'CHECK: the upload works' <<< "$out" | cut -d: -f1)" -lt "$(grep -n 'tune.sh --hugepages' <<< "$out" | head -n 1 | cut -d: -f1)" ] 2> /dev/null && ok "T4: step 1 does it before it changes the host" || bad "T4: step 1 does it before it changes the host"
+out="$(HOME="$work/home" PATH="$work/noaws:$PATH" bash "$post" --nonsense 2>&1)"; expect "T4: the post script refuses another argument" 2 $? "takes nothing or --test-upload" "$out"
 # docs
 expect "D1: the page says the host uploads and stops itself" 0 0 "upload.conf" "$(tr '\n' ' ' < "$page")"
 expect "D1: the page names the boot unit" 0 0 "p2-s1-sudoers-rm" "$(tr '\n' ' ' < "$page")"
 pagetext="$(tr '\n' ' ' < "$page")"
+expect "D2: the page says step 1 tries the upload and names the override" 0 0 "test file.*--upload-unchecked" "$pagetext"
 expect "D2: the page says how long a missing folder is waited for" 0 0 "no new file for 3 minutes" "$pagetext"
 
 exit "$fail"
