@@ -1299,6 +1299,7 @@ dependencies = [
  "hl-node-convert",
  "hl-warm",
  "proptest",
+ "rmp",
  "serde",
  "serde_json",
  "thiserror",
