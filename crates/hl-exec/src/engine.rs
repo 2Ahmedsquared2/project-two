@@ -45,7 +45,8 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::account::{AccountCapacity, AccountRules, Accounts, UserId};
-use crate::book::{Book, BookError, NewOrder, Restored, Taker};
+use crate::book::{Book, BookError, NewOrder, OwnerTag, Restored, Taker};
+use crate::hook::{AccountHook, Rules, StateLeg};
 use crate::types::{
     ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, MinValue,
     ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, RejectReason, RestingOrder, Side, Sz, Tif,
@@ -151,9 +152,10 @@ pub enum ResyncError {
     Book(usize, Oid, BookError),
 }
 
-/// The execution engine.
+/// The execution engine. `H` answers the account checks; every caller but a
+/// test wants the default.
 #[derive(Clone, Debug)]
-pub struct Engine {
+pub struct Engine<H = Rules> {
     books: Vec<Book>,
     by_asset: HashMap<Asset, u32, Fx>,
     oids: HashMap<Oid, (u32, u32), Fx>,
@@ -176,12 +178,21 @@ pub struct Engine {
     clear_sz: Vec<Option<Sz>>,
     /// Block state: journaled, undone by `resync` with the books.
     accounts: Accounts,
+    hook: H,
     out: BlockOutcome,
     touched: Vec<u32>,
     touched_mark: Vec<bool>,
 }
 
 type CloidKey = (u32, User, Cloid);
+
+/// The signer of an action, with its account id looked up once per action.
+/// No id only when the user table is full.
+#[derive(Clone, Copy, Debug)]
+struct Signer {
+    user: User,
+    uid: Option<UserId>,
+}
 
 /// Why an order leg does not reach a book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +234,82 @@ impl Engine {
     /// An empty engine for `assets` (Hyperliquid asset indexes).
     #[must_use]
     pub fn new(assets: &[Asset], cap: Capacity, config: EngineConfig) -> Self {
+        Self::with_hook(assets, cap, config, Rules)
+    }
+
+    /// Load the resting orders of an `l4Snapshots` (each side in the
+    /// snapshot's queue order: front of queue first). `next_oid` is the oid
+    /// native will assign next, if known (else one past the largest oid); it
+    /// must be above every resting oid.
+    pub fn from_l4_snapshot(
+        assets: &[Asset],
+        orders: impl IntoIterator<Item = RestingOrder>,
+        next_oid: Option<Oid>,
+        cap: Capacity,
+        config: EngineConfig,
+    ) -> Result<Self, LoadError> {
+        let mut e = Self::new(assets, cap, config);
+        let mut max = 0u64;
+        for o in orders {
+            let b = *e
+                .by_asset
+                .get(&o.asset)
+                .ok_or(LoadError::UnknownAsset(o.asset))?;
+            if e.oids.contains_key(&o.oid) {
+                return Err(LoadError::DuplicateOid(o.oid));
+            }
+            // The snapshot's own reduce-only flag is not carried yet.
+            let uid = e.accounts.user_id(o.user);
+            let uid = uid.map_err(|_| LoadError::Book(o.oid, BookError::CapacityExhausted))?;
+            let tag = OwnerTag {
+                uid,
+                reduce_only: false,
+            };
+            let slot = e.books[ix(b)]
+                .rest_tagged(
+                    NewOrder {
+                        oid: o.oid,
+                        user: o.user,
+                        cloid: o.cloid,
+                        side: o.side,
+                        px: o.px,
+                        sz: o.sz,
+                        t_ms: o.t_ms,
+                        prio: o.prio.unwrap_or(0),
+                    },
+                    tag,
+                    None,
+                )
+                .map_err(|err| LoadError::Book(o.oid, err))?;
+            e.oids.insert(o.oid, (b, slot));
+            e.priority_unknown += u64::from(o.prio.is_none());
+            if let Some(c) = o.cloid {
+                // Several live orders may share a cloid; native's index
+                // names the newest.
+                let ent = e.cloids.entry((b, o.user, c)).or_insert(o.oid);
+                *ent = (*ent).max(o.oid);
+            }
+            max = max.max(o.oid.0);
+        }
+        for b in &mut e.books {
+            b.begin();
+        }
+        e.next_oid = next_oid.map_or(max.saturating_add(1), |o| o.0);
+        if !e.oids.is_empty() && e.next_oid <= max {
+            return Err(LoadError::NextOidTooLow {
+                next: Oid(e.next_oid),
+                resting: Oid(max),
+            });
+        }
+        e.block_start_oid = e.next_oid;
+        Ok(e)
+    }
+}
+
+impl<H: AccountHook> Engine<H> {
+    /// [`Engine::new`] with another answer to the account checks.
+    #[must_use]
+    pub fn with_hook(assets: &[Asset], cap: Capacity, config: EngineConfig, hook: H) -> Self {
         let n = assets.len().max(1);
         let per_book = (cap.orders / n).max(64);
         let mut by_asset = HashMap::with_capacity_and_hasher(n, Fx::default());
@@ -255,68 +342,9 @@ impl Engine {
             priority_unknown: 0,
             block_start_oid: 0,
             config,
+            hook,
             out,
         }
-    }
-
-    /// Load the resting orders of an `l4Snapshots` (each side in the
-    /// snapshot's queue order: front of queue first). `next_oid` is the oid
-    /// native will assign next, if known (else one past the largest oid); it
-    /// must be above every resting oid.
-    pub fn from_l4_snapshot(
-        assets: &[Asset],
-        orders: impl IntoIterator<Item = RestingOrder>,
-        next_oid: Option<Oid>,
-        cap: Capacity,
-        config: EngineConfig,
-    ) -> Result<Self, LoadError> {
-        let mut e = Self::new(assets, cap, config);
-        let mut max = 0u64;
-        for o in orders {
-            let b = *e
-                .by_asset
-                .get(&o.asset)
-                .ok_or(LoadError::UnknownAsset(o.asset))?;
-            if e.oids.contains_key(&o.oid) {
-                return Err(LoadError::DuplicateOid(o.oid));
-            }
-            let slot = e.books[ix(b)]
-                .rest(
-                    NewOrder {
-                        oid: o.oid,
-                        user: o.user,
-                        cloid: o.cloid,
-                        side: o.side,
-                        px: o.px,
-                        sz: o.sz,
-                        t_ms: o.t_ms,
-                        prio: o.prio.unwrap_or(0),
-                    },
-                    None,
-                )
-                .map_err(|err| LoadError::Book(o.oid, err))?;
-            e.oids.insert(o.oid, (b, slot));
-            e.priority_unknown += u64::from(o.prio.is_none());
-            if let Some(c) = o.cloid {
-                // Several live orders may share a cloid; native's index
-                // names the newest.
-                let ent = e.cloids.entry((b, o.user, c)).or_insert(o.oid);
-                *ent = (*ent).max(o.oid);
-            }
-            max = max.max(o.oid.0);
-        }
-        for b in &mut e.books {
-            b.begin();
-        }
-        e.next_oid = next_oid.map_or(max.saturating_add(1), |o| o.0);
-        if !e.oids.is_empty() && e.next_oid <= max {
-            return Err(LoadError::NextOidTooLow {
-                next: Oid(e.next_oid),
-                resting: Oid(max),
-            });
-        }
-        e.block_start_oid = e.next_oid;
-        Ok(e)
     }
 
     /// Set native's minimum order value for an asset (unknown asset: no-op).
@@ -525,8 +553,9 @@ impl Engine {
         {
             match *a {
                 UserAction::Order { user, orders } => {
+                    let who = self.signer(user);
                     for o in orders {
-                        let s = self.place(user, o, block_time_ms);
+                        let s = self.place(who, o, block_time_ms);
                         self.push_status(s);
                     }
                 }
@@ -537,8 +566,9 @@ impl Engine {
                     }
                 }
                 UserAction::Modify { user, modifies } => {
+                    let who = self.signer(user);
                     for m in modifies {
-                        let s = self.modify(user, m, block_time_ms);
+                        let s = self.modify(who, m, block_time_ms);
                         self.push_status(s);
                     }
                 }
@@ -616,15 +646,32 @@ impl Engine {
         Ok(b)
     }
 
-    fn place(&mut self, user: User, o: &OrderReq, now: u64) -> OrderStatus {
+    fn signer(&mut self, user: User) -> Signer {
+        Signer {
+            user,
+            uid: self.accounts.user_id(user).ok(),
+        }
+    }
+
+    fn place(&mut self, who: Signer, o: &OrderReq, now: u64) -> OrderStatus {
         let admitted = self.admit(o);
-        self.place_admitted(user, o, now, admitted)
+        self.place_admitted(who, o, now, admitted)
+    }
+
+    /// The checks that need account state, in the order the rules config
+    /// gives; the first refusal is the leg's answer. The leg has its oid, and
+    /// a modify has already cancelled its old order.
+    fn admit_state(&mut self, leg: &StateLeg<'_>) -> Result<(), OrderStatus> {
+        for c in self.config.rules.check_order {
+            self.hook.check(c, leg, &self.accounts)?;
+        }
+        Ok(())
     }
 
     /// Place a leg given what [`Engine::admit`] said about it.
     fn place_admitted(
         &mut self,
-        user: User,
+        who: Signer,
         o: &OrderReq,
         now: u64,
         admitted: Result<u32, NotAdmitted>,
@@ -651,6 +698,21 @@ impl Engine {
         if self.oids.contains_key(&oid) {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
+        let Signer { user, uid } = who;
+        let Some(uid) = uid else {
+            return OrderStatus::Unsupported;
+        };
+        if let Err(s) = self.admit_state(&StateLeg {
+            uid,
+            book: b,
+            order: o,
+        }) {
+            return s;
+        }
+        let tag = OwnerTag {
+            uid,
+            reduce_only: o.reduce_only,
+        };
         let book = &self.books[ix(b)];
         let new = NewOrder {
             oid,
@@ -663,7 +725,7 @@ impl Engine {
             prio: o.priority,
         };
         if o.tif == Tif::Alo {
-            return self.place_alo(b, new, user, o, now);
+            return self.place_alo(b, new, tag, o, now);
         }
         let crosses = book.crossing(o.side, o.px).is_some();
         if crosses {
@@ -680,6 +742,7 @@ impl Engine {
             return OrderStatus::Rejected(RejectReason::LevelOverflow);
         }
         let d0 = self.out.diffs.len();
+        let f0 = self.out.fills.len();
         let m = book.match_taker(
             Taker {
                 oid,
@@ -699,6 +762,9 @@ impl Engine {
                 self.unindex(d.oid, d.user);
             }
         }
+        for f in self.out.fills.iter().skip(f0) {
+            self.hook.maker_filled(f, &mut self.accounts);
+        }
         let book = &mut self.books[ix(b)];
         let mut rested = Sz(0);
         if o.tif == Tif::Gtc && m.remaining > 0 {
@@ -706,7 +772,7 @@ impl Engine {
                 sz: Sz(m.remaining),
                 ..new
             };
-            match book.rest(rest, None) {
+            match book.rest_tagged(rest, tag, None) {
                 Ok(slot) => {
                     self.out.diffs.push(book.diff_of(
                         slot,
@@ -737,7 +803,7 @@ impl Engine {
         &mut self,
         b: u32,
         new: NewOrder,
-        user: User,
+        tag: OwnerTag,
         o: &OrderReq,
         now: u64,
     ) -> OrderStatus {
@@ -760,7 +826,7 @@ impl Engine {
             now,
             self.config.alo_priority_window_ms,
         );
-        match book.rest(new, anchor) {
+        match book.rest_tagged(new, tag, anchor) {
             Ok(slot) => {
                 let before = anchor.map(|a| book.raw_node(a).oid);
                 self.out.diffs.push(book.diff_of(
@@ -770,7 +836,7 @@ impl Engine {
                         insert_before: before,
                     },
                 ));
-                self.index_rest(b, slot, user, o.cloid, oid);
+                self.index_rest(b, slot, new.user, o.cloid, oid);
                 OrderStatus::Placed {
                     oid,
                     filled: Sz(0),
@@ -861,14 +927,14 @@ impl Engine {
     ///   order would increase the position is a guess. Known gap: a modify
     ///   that changes the reduce-only flag is refused and the old order stays
     ///   (proven, 37 / 1), but the engine does not store that flag.
-    fn modify(&mut self, user: User, m: &ModifyReq, now: u64) -> OrderStatus {
+    fn modify(&mut self, who: Signer, m: &ModifyReq, now: u64) -> OrderStatus {
         if !self.by_asset.contains_key(&m.order.asset) {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Unsupported;
         }
         // A modify by cloid looks in the replacement's book.
         let asset = matches!(m.target, OrderRef::Cloid(_)).then_some(m.order.asset);
-        let Some((b, slot)) = self.resolve(user, asset, m.target) else {
+        let Some((b, slot)) = self.resolve(who.user, asset, m.target) else {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Rejected(RejectReason::ModifyUnknownOrder);
         };
@@ -876,7 +942,7 @@ impl Engine {
         if !matches!(admitted, Err(NotAdmitted::Refused(_))) {
             self.remove_resting(b, slot);
         }
-        self.place_admitted(user, &m.order, now, admitted)
+        self.place_admitted(who, &m.order, now, admitted)
     }
 
     /// Undo the last block's book changes and apply `native` (the block's
@@ -943,6 +1009,12 @@ impl Engine {
         }
         self.accounts.undo();
         self.next_oid = self.block_start_oid;
+    }
+
+    /// What answers the account checks.
+    #[must_use]
+    pub fn hook(&self) -> &H {
+        &self.hook
     }
 
     /// The account tables.
@@ -1015,8 +1087,16 @@ impl Engine {
                         ),
                         None => None,
                     };
+                    let uid = self
+                        .accounts
+                        .user_id(d.user)
+                        .map_err(|_| ResyncError::Book(i, d.oid, BookError::CapacityExhausted))?;
+                    let tag = OwnerTag {
+                        uid,
+                        reduce_only: false,
+                    };
                     let slot = self.books[ix(b)]
-                        .rest(
+                        .rest_tagged(
                             NewOrder {
                                 oid: d.oid,
                                 user: d.user,
@@ -1027,6 +1107,7 @@ impl Engine {
                                 t_ms: self.out.block_time_ms,
                                 prio: d.prio.unwrap_or(0),
                             },
+                            tag,
                             anchor,
                         )
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
@@ -1090,7 +1171,7 @@ impl Engine {
             self.books
                 .get(ix(b))
                 .and_then(|bk| bk.node(slot))
-                .is_some_and(|n| n.oid == *oid)
+                .is_some_and(|n| n.oid == *oid && self.accounts.lookup(&n.user) == Some(n.uid))
         })
     }
 }

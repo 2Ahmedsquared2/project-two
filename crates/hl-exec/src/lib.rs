@@ -18,6 +18,7 @@ pub mod account;
 pub mod book;
 pub mod decimal;
 pub mod engine;
+pub mod hook;
 pub mod types;
 
 pub use engine::{Engine, EngineConfig, LoadError, ResyncError};

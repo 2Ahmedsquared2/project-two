@@ -36,6 +36,11 @@ const NIL: u32 = u32::MAX;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UserId(pub u32);
 
+impl UserId {
+    /// Nobody: never given to an address.
+    pub const NONE: Self = Self(NIL);
+}
+
 /// A perp asset's dense index (the engine's book index).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct AssetIx(pub u16);
