@@ -234,7 +234,17 @@ height of the public API. They must be within a few blocks.
 Output buffering is off in both. That adds disk writes, so native's times are
 from a node run that way. Say so wherever they are quoted.
 
-**Step 4, files.** They are under `<NODE_HOME>/hl/data/`:
+**Step 3, folders.** Native must have written a new file, since it started, in each
+folder of the table below except `misc_events_by_block` and
+`periodic_abci_states`. With no new file for 3 minutes in one of them, the session
+stops: the recording would lack a must-have, and a stop here costs about $1. At
+the tip native writes a block about every 0.07 seconds and flushes each line, so 3
+minutes are about 2,500 blocks. The stop names the folder, and `accept.txt` lists
+the folders that are there. No new `misc_events_by_block` file is an `ATTENTION`
+line and no stop.
+
+**Step 4, files.** They are under `<NODE_HOME>/hl/data/`. With `--batch-by-block`
+native adds `_by_block` to four of the names:
 
 | Data | Path |
 |---|---|
@@ -336,6 +346,7 @@ A stop writes `STOPPED.txt`, stops native, packs and exits 3. What is kept:
 | no block applied 15 minutes after native started | step 2 |
 | native gains 1 second of blocks per second or less, or will need over 120 minutes in all | step 2, every 10 minutes |
 | not at the tip after 120 minutes | step 2 |
+| no new file for 3 minutes in a must-have folder (above) | step 3 |
 | not at the tip within 5 minutes, no readable timing line, the newest one over 60 s old, or no file grows in 60 s | step 3 |
 | no new block for 5 minutes | step 4 |
 | native does not stop within 300 s | step 5 |
@@ -553,6 +564,7 @@ stand-ins for native, systemd and the tools. Files named here are in
 | `replica_cmds` and the diffs give a block the same time | `RECORDING.txt`, the `blocks` line: if not, heights are missing there |
 | The check of the recording fits its 300 s, and the pack its 30 min | `RECORDING.txt` and `pack.txt` |
 | The raw capture fits the disk, and its upload fits its 30 min | `pack.txt` for the size; `uptime` against 400 minutes |
+| Native writes a new file in every must-have folder within 3 minutes at the tip | `accept.txt`, `STATUS.txt` |
 | Today's price per hour | the `aws` agent, before the yes |
 
 And for the replay, later:

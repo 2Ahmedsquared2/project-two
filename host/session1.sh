@@ -57,6 +57,8 @@ STALL_STOP_MIN=5        # stop condition: capture A without a new, recent block 
 STOP_WAIT_S=300         # native gets this long to stop before the pack goes on without it
 MAX_RECORD_BYTES=50000000 # a larger file is not a small record: it stays out of records.tgz
 MAX_TGZ_BYTES=500000000 # a larger records.tgz is not for the Mac: its disk is small
+DATASET_WAIT_MIN=3      # step 3: a must-have folder without a new file is waited for this long, then the session stops. Native writes a
+                        # flushed line per block, a block every 0.07 s, and step 3 starts only at the tip: 3 min are about 2,500 blocks
 SNAP_LATER_BLOCKS=10000 # a third book snapshot this long after the first
 SNAP_END_MIN=5          # and a fourth this long before the end of capture A
 SNAP_FIRST_MIN=60       # the first snapshot is asked for again this long; 20,100 blocks at 0.07 s (24 min) still fit after it
@@ -95,6 +97,7 @@ FLAGS_B=(--write-raw-book-diffs --write-fills
 # take them from here, and the tests hold the fixtures and the page to it. --batch-by-block adds _by_block to four of them.
 DATASETS=(blocks:replica_cmds diffs:node_raw_book_diffs_by_block statuses:node_order_statuses_by_block
   times:node_fast_block_times fills:node_fills_by_block misc:misc_events_by_block)
+MUST_DATASETS=(blocks diffs statuses times fills) # without one of these the recording is not worth its price (misc is a should-have)
 data_dir() { # data_dir KEY : the folder of one kind of data
   local d
   for d in "${DATASETS[@]}"; do if [ "${d%%:*}" = "$1" ]; then echo "${d#*:}"; return 0; fi; done
@@ -904,7 +907,7 @@ step3() {
   check "still at the tip (exchangeStatus), and the newest node_fast_block_times line is under ${LINE_LAG_S} s old, height printed" accept_height
   manual_height_check
   check "a timing line written in this session has height, block_time and apply_duration (recorded in accept.txt; the raw file is kept either way)" accept_native_times
-  check "every hourly file grows over 60 s: node_order_statuses node_raw_book_diffs node_fills misc_events node_fast_block_times" accept_growth
+  check "a file written since native started in each of: ${DATASETS[*]#*:}; a must-have one (all but $(data_dir misc)) that stays without for ${DATASET_WAIT_MIN} min STOPS the session; then the files grow over 60 s" accept_growth
   unconfirmed "node_fast_block_times is written under flag set A and lives in ${HL_HOME}/data/node_fast_block_times/hourly/{date}/{hour}; check: 'ls ${HL_HOME}/data' in the first 10 minutes. An earlier node that also had --stream-with-block-info wrote it; if it is absent here the session stops (nothing to compare with)"
   unconfirmed "the local info server answers meta per dex; check: meta-source.txt. An answer it does not give comes from the public API and is named there"
   check "keep the info answers (info-*.json) and write meta.json from them" write_meta
@@ -940,19 +943,33 @@ accept_native_times() {
 bytes_written() { # a file may vanish while this reads: its size is then missing, no more
   { find "$HL_HOME/data" -type f -newer "$SESSION_DIR/start_marker" -printf '%s\n' 2> /dev/null || true; } | awk '{t+=$1} END {print t+0}'
 }
-accept_growth() {
-  local d f s0 s1 missing=0
-  for d in node_order_statuses node_raw_book_diffs node_fills misc_events node_fast_block_times; do
-    f="$(newest_file "$HL_HOME/data/$d")"
-    if [ -z "$f" ]; then put accept.txt "MISSING $d" > /dev/null; say "    MISSING $d"; missing=1; fi
+datasets_missing() { # datasets_missing KEY... : the folders of these that have no file written since native started
+  local k d out=""
+  for k in "$@"; do
+    d="$(data_dir "$k")"
+    if [ -z "$(files_since "$HL_HOME/data/$d" "$SESSION_DIR/sync.marker")" ]; then out="$out${out:+ }$d"; fi
   done
+  echo "$out"
+}
+accept_growth() {
+  local s0 s1 missing t0
+  t0="$(uptime_s)"
+  while missing="$(datasets_missing "${MUST_DATASETS[@]}")"; [ -n "$missing" ]; do
+    if (($(uptime_s) - t0 >= DATASET_WAIT_MIN * 60)); then
+      put accept.txt "MISSING after ${DATASET_WAIT_MIN} min: $missing; in $HL_HOME/data: $(ls "$HL_HOME/data" 2>&1 | tr '\n' ' ')" > /dev/null
+      halt "no new file for ${DATASET_WAIT_MIN} min in: $missing (accept.txt has the folders that are there): the recording would lack it"
+    fi
+    say "    no new file yet in: $missing"
+    sleep 30
+    check_stops
+  done
+  missing="$(datasets_missing misc)"
+  if [ -n "$missing" ]; then put accept.txt "MISSING $missing" > /dev/null; status "ATTENTION: no new file in $missing: a should-have, the session goes on"; fi
   s0="$(bytes_written)"
   sleep 60
   s1="$(bytes_written)"
   put accept.txt "bytes written since start: $s0 then $s1 after 60 s" > /dev/null
   if ((s1 <= s0)); then halt "no output file grew in 60 s"; fi
-  if [ -z "$(newest_file "$HL_HOME/data/node_fast_block_times")" ]; then halt "node_fast_block_times is missing"; fi
-  if ((missing == 1)); then say "    some datasets missing: listed in accept.txt, session goes on"; fi
   check_stops
 }
 
