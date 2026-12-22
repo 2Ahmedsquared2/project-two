@@ -329,5 +329,124 @@ class LabelTest(unittest.TestCase):
         self.assertEqual(ms.labels("| R3 | a | VERIFIED | but GUESS |\n| R4 | a | b | c |\n")[1], ["R3", "R4"])
 
 
+U1, U2, U3 = "0x" + "11" * 20, "0x" + "22" * 20, "0x" + "33" * 20
+ABS = {"error": "Too many abstraction operations. Automated users should manually manage collateral."}
+BAND = {"error": "Order price cannot be more than 95% away from the reference price"}
+OPEN = {"error": "Too many open orders asset=1"}
+DAY2 = "2026-12-14T00:00:01.000000000"
+
+
+def user_block(actions, time=T0):
+    """One made-up block: actions is a list of (user, action_dict, res_dict)."""
+    b = block([(a, res, None) for _, a, res in actions], time)
+    for r, (user, _, _) in zip(b["resps"]["Full"][0][1], actions):
+        r["user"] = user
+    return b
+
+
+def orders(*os_):
+    return {"type": "order", "orders": list(os_), "grouping": "na"}
+
+
+def rest(oid):
+    return {"resting": {"oid": oid}}
+
+
+def cancels(kind, statuses, *cs):
+    return ({"type": kind, "cancels": list(cs)}, {"status": "ok", "response": {"type": "cancel", "data": {"statuses": list(statuses)}}})
+
+
+class RuleCountTest(unittest.TestCase):
+    def test_abstraction_sticky(self):
+        bs = [
+            user_block([
+                (U2, orders(order()), ok_orders([rest(1)])),  # before any refusal: not a later leg
+                (U1, orders(order(), order()), ok_orders([ABS, rest(2)])),  # the second leg is an exception
+            ]),
+            user_block([
+                (U1, orders(order()), ok_orders([ABS])),
+                (U1, {"type": "batchModify", "modifies": [{"oid": 2, "order": order()}]}, ok_orders([OPEN])),  # another refusal
+                (U1, *cancels("cancel", ["success"], {"a": 1, "o": 2})),  # cancels are not counted
+                (U2, orders(order()), ok_orders([ABS])),
+                (U2, orders(order()), ok_orders([ABS])),
+            ]),
+            user_block([(U2, orders(order()), ok_orders([rest(3)]))], DAY2),  # a new day starts clean
+        ]
+        r = ms.abstraction_sticky(bs)
+        self.assertEqual((r["users"], r["refusals"], r["later_legs"]), (2, 4, 4))
+        self.assertEqual((r["exceptions"], r["accepted"], r["other_refusal"], r["users_with_exception"]), (2, 1, 1, 1))
+
+    def test_band_direction(self):
+        sell = dict(order(a=1, p="250"), b=False)
+        bs = [
+            user_block([(U1, orders(order(a=2, p="10")), ok_orders([rest(1)]))]),
+            user_block([
+                (U1, orders(order(a=1, p="2"), sell, order(a=1, p="98")), ok_orders([BAND, BAND, rest(2)])),
+                (U2, orders(order(a=1, p="100"), order(a=1, p="102")), ok_orders([rest(3), {"filled": {"oid": 4, "totalSz": "1"}}])),
+                (U2, orders(dict(order(a=2, p="0.4"), b=False), order(a=3, p="7")), ok_orders([BAND, BAND])),
+            ]),
+        ]
+        r = ms.band_direction(bs)
+        self.assertEqual((r["refusals"], r["buy"], r["sell"]), (4, 2, 2))
+        self.assertEqual((r["above"], r["below"], r["no_reference"]), (1, 2, 1))
+        self.assertEqual((r["same_block"], r["earlier_block"]), (2, 1))
+        self.assertEqual(r["ratios_above"], [2.5])  # 250 against the block's median 100
+        self.assertEqual(r["ratios_below"], [0.02, 0.04])
+
+    def test_oi_cap_set(self):
+        inc = {"error": "Cannot increase position when open interest is at cap. asset=5"}
+        flip = {"error": "Cannot flip position when open interest is at cap. asset=5"}
+        bs = [
+            user_block([
+                (U1, orders(order(a=5), order(a=5)), ok_orders([rest(1), inc])),  # accepted before the first refusal
+                (U2, orders(order(a=5), order(a=5, r=True), order(a=1)), ok_orders([rest(2), rest(3), rest(4)])),
+                (U1, orders(order(a=5), order(a=5)), ok_orders([flip, rest(5)])),  # accepted after the last refusal
+                (U1, orders(order(a=7)), ok_orders([{"error": "Cannot increase position when open interest is at cap. asset=7"}])),
+            ]),
+        ]
+        self.assertEqual(
+            ms.oi_cap_set(bs),
+            {5: {"increase": 1, "flip": 1, "accepted_between": 1}, 7: {"increase": 1, "flip": 0, "accepted_between": 0}},
+        )
+
+    def test_open_orders_from_below(self):
+        ca, cb = "0x" + "0a" * 16, "0x" + "0b" * 16
+        bs = [
+            user_block([
+                (U1, orders(order(), dict(order(), c=ca), order()), ok_orders([rest(10), rest(11), rest(12)])),
+                (U2, orders(order()), ok_orders([rest(13)])),
+            ]),
+            user_block([
+                (U1, orders(order()), ok_orders([OPEN])),
+                (U1, orders(dict(order(), c=cb)), ok_orders([rest(14)])),  # placed after the refusal: proves nothing
+                (U3, orders(order()), ok_orders([OPEN])),
+            ]),
+            user_block([
+                (U1, *cancels("cancel", ["success", "success", {"error": "Order was never placed. asset=1"}],
+                              {"a": 1, "o": 10}, {"a": 1, "o": 14}, {"a": 1, "o": 9})),
+                (U1, *cancels("cancelByCloid", ["success", "success"], {"asset": 1, "cloid": ca}, {"asset": 1, "cloid": cb})),
+                (U1, {"type": "modify", "oid": 12, "order": order()}, {"status": "ok", "response": {"type": "default"}}),
+                (U2, *cancels("cancel", ["success"], {"a": 1, "o": 13})),  # never refused: not counted
+            ]),
+        ]
+        r = ms.open_orders_from_below(bs)
+        self.assertEqual((r["users"], r["refusals"]), (2, 2))
+        self.assertEqual(r["proved"], [0, 3])  # one number per refused user, sorted
+        self.assertEqual((r["smallest"], r["largest"], r["users_at_1000"]), (0, 3, 0))
+        self.assertEqual(r["oids_out_of_order"], 0)
+
+    def test_counts_table_has_one_row_per_rule_and_no_address(self):
+        b = user_block([(U1, orders(order(), order(a=5), order()), ok_orders([ABS, OPEN, rest(1)]))])
+        out = io.StringIO()
+        ms.print_counts([("A", ms.run_counts([b], ms.all_counts()))], out)
+        text = out.getvalue()
+        self.assertIn("| abstraction limit | A | 1 | 50.00 % |", text)
+        self.assertIn("| open-order limit | A | 1 | 50.00 % |", text)
+        self.assertIn("| price band | A | 0 | 0.00 % |", text)
+        self.assertIn("| open-interest cap | A | 0 | 0.00 % |", text)
+        self.assertIn("| the four together | A | 2 | 100.00 % |", text)
+        self.assertNotIn(U1[:8], text)
+
+
 if __name__ == "__main__":
     unittest.main()

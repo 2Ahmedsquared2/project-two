@@ -21,6 +21,13 @@ Run with `python3 -I scripts/margin_scan.py <command> ...`:
       Holes in the order ids of a block, for blocks with and without refusals.
   labels DOC
       Count the label of each rule row; fails if a row has none or two.
+  counts FILE [FILE ...] [--limit N]
+      Four counts for the rules that need account state, one pass per file and
+      one table: how many refusals each rule owns and what the file shows of it.
+  sticky | band | oicap | openorders FILE [FILE ...] [--limit N]
+      One of the four counts alone: the abstraction limit (does it stick for
+      the day), the price band (above or below the reference), the assets at
+      the open-interest cap, the open-order limit (resting orders proved).
 
 Tests: `python3 -I scripts/test_margin_scan.py`.
 """
@@ -29,6 +36,7 @@ import calendar
 import collections
 import json
 import re
+import statistics
 import sys
 import time
 from decimal import Decimal, InvalidOperation
@@ -39,9 +47,12 @@ KINDS = ("order", "modify", "batchModify", "cancel", "cancelByCloid")
 class Leg:
     """One order, modify or cancel leg and the answer native gave it."""
 
-    __slots__ = ("kind", "order", "cancel", "err", "level", "time_ms", "expires_ms", "vault", "grouping")
+    __slots__ = ("kind", "order", "cancel", "err", "level", "time_ms", "expires_ms", "vault", "grouping", "user", "target", "status")
 
-    def __init__(self, kind, order, cancel, err, level, time_ms, expires_ms, vault, grouping):
+    def __init__(self, kind, order, cancel, err, level, time_ms, expires_ms, vault, grouping, user=None, target=None, status=None):
+        self.user = user  # the account native answered for (the vault when one is named)
+        self.target = target  # oid or cloid a modify leg replaces
+        self.status = status  # native's raw status of the leg, None for a whole-action answer
         self.kind = kind
         self.order = order
         self.cancel = cancel
@@ -88,17 +99,20 @@ def legs(b):
             expires = sa.get("expiresAfter")
             vault = sa.get("vaultAddress") is not None
             grouping = act.get("grouping")
+            user = r.get("user")
+            targets = None
             if kind == "order":
                 items = [(o, None) for o in act["orders"]]
             elif kind == "modify":
-                items = [(act["order"], None)]
+                items, targets = [(act["order"], None)], [act.get("oid")]
             elif kind == "batchModify":
-                items = [(m["order"], None) for m in act["modifies"]]
+                items, targets = [(m["order"], None) for m in act["modifies"]], [m.get("oid") for m in act["modifies"]]
             else:
                 items = [(None, c) for c in act["cancels"]]
+            targets = targets or [None] * len(items)
             if res["status"] != "ok":
-                for o, c in items:
-                    yield Leg(kind, o, c, str(res["response"]), "action", t_ms, expires, vault, grouping)
+                for (o, c), tg in zip(items, targets):
+                    yield Leg(kind, o, c, str(res["response"]), "action", t_ms, expires, vault, grouping, user, tg)
                 continue
             resp = res["response"]
             data = resp.get("data") if isinstance(resp, dict) else None
@@ -106,8 +120,8 @@ def legs(b):
             if statuses is None:
                 # modify answers {"type": "default"}: the single leg was accepted
                 statuses = [None] * len(items)
-            for (o, c), s in zip(items, statuses):
-                yield Leg(kind, o, c, _status_err(s), "leg", t_ms, expires, vault, grouping)
+            for (o, c), s, tg in zip(items, statuses, targets):
+                yield Leg(kind, o, c, _status_err(s), "leg", t_ms, expires, vault, grouping, user, tg, s)
 
 
 def blocks(path, limit=None):
@@ -505,11 +519,296 @@ class Detail:
                 self.numbers[f][re.search(r"\d+(\.\d+)?", leg.err).group(0)] += 1
 
 
+# ---- four counts for rules that need account state ------------------------
+# Each count sees every leg once, in block order, and owns one refusal text.
+# None of them prints a user address.
+
+def _spread(xs, fmt="{:.4g}"):
+    """'min/median/max' of a list of numbers, or '-' when it is empty."""
+    if not xs:
+        return "-"
+    return "/".join(fmt.format(x) for x in (min(xs), statistics.median(xs), max(xs)))
+
+
+class Sticky:
+    """Abstraction limit: once a user is refused for it, does every later
+    order and batchModify leg of that user get the same answer that UTC day?"""
+
+    name, text = "abstraction limit", "Too many abstraction operations"
+
+    def __init__(self):
+        self.first = set()  # (user, UTC day) with at least one refusal
+        self.with_exception = set()
+        self.refusals = self.later = 0
+        self.answers = collections.Counter()
+
+    def leg(self, leg):
+        if leg.kind not in ("order", "batchModify"):
+            return
+        hit = leg.err is not None and self.text in leg.err
+        key = (leg.user, leg.time_ms // 86_400_000)
+        self.refusals += hit
+        if key not in self.first:
+            if hit:
+                self.first.add(key)
+            return
+        self.later += 1
+        if not hit:
+            self.with_exception.add(key)
+            answer = "accepted" if leg.err is None else "refused: " + fold(leg.err)
+            self.answers[(answer, "reduce-only" if leg.order.get("r") else "not reduce-only")] += 1
+
+    def block_end(self):
+        pass
+
+    def result(self):
+        accepted = sum(n for (a, _), n in self.answers.items() if a == "accepted")
+        exceptions = sum(self.answers.values())
+        return {"users": len(self.first), "refusals": self.refusals, "later_legs": self.later, "exceptions": exceptions,
+                "accepted": accepted, "other_refusal": exceptions - accepted, "users_with_exception": len(self.with_exception)}
+
+    def row(self):
+        r = self.result()
+        return (r["refusals"], f"{r['users']:,} users",
+                f"{r['later_legs']:,} later order and batchModify legs of those users that day; {r['exceptions']:,} got another answer "
+                f"({r['accepted']:,} accepted, {r['other_refusal']:,} refused otherwise), from {r['users_with_exception']:,} users")
+
+    def detail(self):
+        return [f"another answer n={n}\t{flag}\t{answer}" for (answer, flag), n in self.answers.most_common(8)]
+
+
+class Band:
+    """Price band: is a refused price above or below the reference, and by how
+    much? The reference is not in the blocks. It is estimated as the median
+    price of the limit legs native accepted for the asset in the same block,
+    else the last such price in an earlier block."""
+
+    name, text = "price band", "away from the reference price"
+
+    def __init__(self):
+        self.last, self.block_px, self.pending = {}, {}, []
+        self.buy = self.sell = self.no_reference = self.same_block = self.earlier_block = 0
+        self.above, self.below = [], []
+
+    def leg(self, leg):
+        o = leg.order
+        if o is None:
+            return
+        if leg.err is None:
+            px = _dec(o["p"])
+            if px and "limit" in o["t"]:
+                self.block_px.setdefault(o["a"], []).append(px)
+        elif self.text in leg.err:
+            self.pending.append((o["a"], bool(o["b"]), _dec(o["p"])))
+
+    def block_end(self):
+        for asset, buy, px in self.pending:
+            self.buy += buy
+            self.sell += not buy
+            here = self.block_px.get(asset)
+            ref = statistics.median(here) if here else self.last.get(asset)
+            if ref is None or px is None:
+                self.no_reference += 1
+                continue
+            self.same_block += bool(here)
+            self.earlier_block += not here
+            ratio = float(px / ref)
+            (self.above if ratio > 1 else self.below).append(ratio)
+        for asset, pxs in self.block_px.items():
+            self.last[asset] = pxs[-1]
+        self.pending.clear()
+        self.block_px.clear()
+
+    def result(self):
+        return {"refusals": self.buy + self.sell, "buy": self.buy, "sell": self.sell, "above": len(self.above), "below": len(self.below),
+                "no_reference": self.no_reference, "same_block": self.same_block, "earlier_block": self.earlier_block,
+                "ratios_above": sorted(self.above), "ratios_below": sorted(self.below)}
+
+    def row(self):
+        return (self.buy + self.sell, f"{self.buy:,} buys, {self.sell:,} sells",
+                f"{len(self.below):,} below the reference (price/reference min/median/max {_spread(self.below)}), "
+                f"{len(self.above):,} above ({_spread(self.above)}), {self.no_reference:,} with no reference")
+
+    def detail(self):
+        return [f"reference from the same block n={self.same_block}, from an earlier block n={self.earlier_block}"]
+
+
+class OiCap:
+    """Open-interest cap: which assets show the refusal, and does native accept
+    an order that is not reduce-only on the asset between two refusals?"""
+
+    name, text = "open-interest cap", "open interest is at cap"
+
+    def __init__(self):
+        self.assets = {}
+        self.waiting = collections.Counter()  # accepted legs since the asset's last refusal
+
+    def leg(self, leg):
+        o = leg.order
+        if o is None:
+            return
+        asset = o["a"]
+        if leg.err is None:
+            if asset in self.assets and not o.get("r"):
+                self.waiting[asset] += 1
+        elif self.text in leg.err:
+            row = self.assets.setdefault(asset, {"increase": 0, "flip": 0, "accepted_between": 0})
+            row["flip" if "flip position" in leg.err else "increase"] += 1
+            row["accepted_between"] += self.waiting.pop(asset, 0)
+
+    def block_end(self):
+        pass
+
+    def result(self):
+        return self.assets
+
+    def row(self):
+        rows = self.assets.values()
+        inc, flip = sum(r["increase"] for r in rows), sum(r["flip"] for r in rows)
+        moving = sum(1 for r in rows if r["accepted_between"])
+        return (inc + flip, f"{len(self.assets)} assets",
+                f"increase {inc:,}, flip {flip:,}; assets where an order that is not reduce-only was accepted between two refusals: {moving}")
+
+    def detail(self):
+        rows = sorted(self.assets.items(), key=lambda kv: (-kv[1]["increase"] - kv[1]["flip"], kv[0]))
+        return [f"asset={a}\tincrease={r['increase']}\tflip={r['flip']}\taccepted_between={r['accepted_between']}" for a, r in rows]
+
+
+class OpenOrders:
+    """Open-order limit: how many resting orders did a refused user provably
+    have at the first refusal? Proof of one order: after the refusal the user
+    cancels or modifies it with success, and it was placed before the refusal
+    (its oid is not above the highest oid native had answered with by then, or
+    its cloid is on no leg the user sent after the refusal). Orders that were
+    filled, or never touched again in the file, are not seen: the number is a
+    lower bound."""
+
+    name, text = "open-order limit", "Too many open orders"
+
+    def __init__(self):
+        self.max_oid = self.out_of_order = self.refusals = 0
+        self.users = {}  # user -> [oid floor, proved orders, cloids sent after the refusal]
+
+    def leg(self, leg):
+        u = self.users.get(leg.user)
+        if u is not None:
+            self._proof(u, leg)
+        if leg.err is not None and self.text in leg.err:
+            self.refusals += 1
+            if u is None:
+                self.users[leg.user] = [self.max_oid, set(), set()]
+        s = leg.status
+        for k in ("resting", "filled") if isinstance(s, dict) else ():
+            oid = s[k].get("oid") if isinstance(s.get(k), dict) else None
+            if oid is not None:
+                self.out_of_order += oid < self.max_oid
+                self.max_oid = max(self.max_oid, oid)
+
+    @staticmethod
+    def _proof(u, leg):
+        floor, proved, after = u
+        if leg.err is None:
+            ref = leg.target if leg.cancel is None else leg.cancel.get("o", leg.cancel.get("cloid"))
+            if isinstance(ref, int):
+                if ref <= floor:
+                    proved.add(ref)
+            elif isinstance(ref, str) and ref not in after:
+                proved.add(ref)
+        if leg.order is not None and leg.order.get("c"):
+            after.add(leg.order["c"])
+
+    def block_end(self):
+        pass
+
+    def result(self):
+        proved = sorted(len(u[1]) for u in self.users.values())
+        return {"users": len(proved), "refusals": self.refusals, "proved": proved, "smallest": min(proved, default=None),
+                "largest": max(proved, default=None), "users_at_1000": sum(1 for n in proved if n >= 1000),
+                "oids_out_of_order": self.out_of_order}
+
+    def row(self):
+        r = self.result()
+        return (r["refusals"], f"{r['users']:,} users",
+                f"resting orders proved per user at the first refusal, min/median/max {_spread(r['proved'], '{:,.0f}')}; "
+                f"users proved at 1,000 or more: {r['users_at_1000']:,}")
+
+    def detail(self):
+        p = self.result()["proved"]
+        cuts = (("0", 0, 0), ("1 to 99", 1, 99), ("100 to 999", 100, 999), ("1,000 or more", 1000, float("inf")))
+        split = ", ".join(f"{label}: {sum(1 for n in p if lo <= n <= hi)}" for label, lo, hi in cuts)
+        return [f"users by proved orders: {split}", f"answers with an order id below an earlier one (the oid test assumes ids only rise): {self.out_of_order}"]
+
+
+def all_counts():
+    return [Sticky(), Band(), OiCap(), OpenOrders()]
+
+
+def run_counts(block_iter, counts):
+    """One pass over the blocks. Returns (counts, legs, refused legs)."""
+    n = refused = 0
+    for b in block_iter:
+        for leg in legs(b):
+            n += 1
+            refused += leg.err is not None
+            for c in counts:
+                c.leg(leg)
+        for c in counts:
+            c.block_end()
+    return counts, n, refused
+
+
+def abstraction_sticky(block_iter):
+    return run_counts(block_iter, [Sticky()])[0][0].result()
+
+
+def band_direction(block_iter):
+    return run_counts(block_iter, [Band()])[0][0].result()
+
+
+def oi_cap_set(block_iter):
+    return run_counts(block_iter, [OiCap()])[0][0].result()
+
+
+def open_orders_from_below(block_iter):
+    return run_counts(block_iter, [OpenOrders()])[0][0].result()
+
+
+def print_counts(named, out=sys.stdout):
+    """One Markdown table for all files, then the detail lines of each count."""
+
+    def share(n, refused):
+        return f"{100 * n / refused:.2f} %" if refused else "0.00 %"
+
+    print("| Rule | File | refusal legs | share of refused legs | owners | finding |", file=out)
+    print("|---|---|---:|---:|---|---|", file=out)
+    for i in range(len(named[0][1][0])):
+        for name, (counts, _, refused) in named:
+            n, owners, finding = counts[i].row()
+            print(f"| {counts[i].name} | {name} | {n:,} | {share(n, refused)} | {owners} | {finding} |", file=out)
+    for name, (counts, n_legs, refused) in named:
+        n = sum(c.row()[0] for c in counts)
+        print(f"| the four together | {name} | {n:,} | {share(n, refused)} | - | all legs {n_legs:,}, refused legs {refused:,} |", file=out)
+    for name, (counts, _, _) in named:
+        for c in counts:
+            for line in c.detail():
+                print(f"[{name}] {c.name}: {line}", file=out)
+
+
+COUNTS = {"sticky": Sticky, "band": Band, "oicap": OiCap, "openorders": OpenOrders}
+
+
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("census", "rules", "detail", "oids", "labels") or (argv[1] == "rules" and "--meta" not in argv):
+    known = ("census", "rules", "detail", "oids", "labels", "counts", *COUNTS)
+    if len(argv) < 3 or argv[1] not in known or (argv[1] == "rules" and "--meta" not in argv):
         print(__doc__)
         return 2
     cmd = argv[1]
+    if cmd == "counts" or cmd in COUNTS:
+        limit = int(argv[argv.index("--limit") + 1]) if "--limit" in argv else None
+        paths = argv[2:argv.index("--limit")] if "--limit" in argv else argv[2:]
+        make = all_counts if cmd == "counts" else (lambda: [COUNTS[cmd]()])
+        print_counts([(p.rsplit("/", 1)[-1], run_counts(blocks(p, limit), make())) for p in paths])
+        return 0
     if cmd == "labels":
         with open(argv[2]) as f:
             count, bad = labels(f.read())
