@@ -35,12 +35,10 @@ const USAGE: &str = "usage:
                  answer is an error; --check-snapshot fails when a book in an l4 snapshot has no grid)
   p2-node native-times <node_fast_block_times file>
                  (native's own apply_duration per block: median/p90/p99/max/mean, ns)
-  p2-node state-file <periodic_abci_states .rmp file> [--layout FILE] [--out NEW_DIR] [--show-addresses]
-  p2-node state-file <periodic_abci_states .rmp file> --paths DEPTH
-                 (row and cell counts per table, or every key path with its types and element counts;
-                 the built-in layout is a guess, --layout has lines \"table: path ; column=path\", see
-                 docs/STATE_FILE.md; no address is printed unless --show-addresses prints the rows;
-                 --out writes one <table>.jsonl per table found, addresses included)
+  p2-node state-file <periodic_abci_states .rmp file> --paths DEPTH [--show-names]
+                 (every key path down to DEPTH with its types and element counts, never a value or an
+                 address; a text key is <str> unless it is a common field name, see docs/STATE_FILE.md;
+                 --show-names shows the rare ones too, which may be account names or referral codes)
 --paced runs every block once first, released at the recorded block-time gaps, and prints it by load
 bin (idle, expected, peak, burst) next to native's apply_duration for the same heights. Its first
 --window-blocks blocks are the warm-up and are in no bin. A row under 200 blocks is \"not measured\".
@@ -178,12 +176,7 @@ fn main() -> ExitCode {
             0,
         ),
         "native-times" => (native_times, &[], &[], 1),
-        "state-file" => (
-            state_file,
-            &["--paths", "--layout", "--out"],
-            &["--show-addresses"],
-            1,
-        ),
+        "state-file" => (state_file, &["--paths"], &["--show-names"], 1),
         "grids" => (
             grids,
             &[
@@ -906,86 +899,38 @@ fn grids(a: &Args) -> ExitCode {
     }
 }
 
-/// Native's own per-block `apply_duration` (from `node_fast_block_times`).
+/// Every key path of a periodic state file.
 fn state_file(a: &Args) -> ExitCode {
+    use p2_node::state_file::{paths, Names};
     let Some(path) = a.files.first() else {
         return usage("state-file needs a file");
     };
-    let show = a.switches.contains("--show-addresses");
-    let run = if a.get("--paths").is_some() {
-        if show || a.get("--layout").is_some() || a.get("--out").is_some() {
-            return usage("--paths goes with no other option");
-        }
-        let Ok(Ok(depth)) = a.num("--paths", None).map(usize::try_from) else {
-            return usage("--paths needs a number");
-        };
-        list_state_paths(path, depth)
-    } else {
-        state_tables(path, a.get("--layout"), a.get("--out"), show)
+    let Ok(Ok(depth)) = a.num("--paths", None).map(usize::try_from) else {
+        return usage("state-file needs --paths and a number");
     };
-    match run {
-        Ok(()) => ExitCode::SUCCESS,
+    let names = if a.switches.contains("--show-names") {
+        Names::All
+    } else {
+        Names::Common
+    };
+    let listing = std::fs::File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| paths(file, depth, names).map_err(|e| e.to_string()));
+    match listing {
+        Ok(rows) => {
+            for row in rows {
+                println!("{row}");
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("{path}: {e}");
             ExitCode::from(1)
         }
     }
 }
 
-fn list_state_paths(path: &str, depth: usize) -> Result<(), String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    for row in p2_node::state_file::paths(file, depth).map_err(|e| format!("{path}: {e}"))? {
-        println!("{row}");
-    }
-    Ok(())
-}
-
-fn state_tables(
-    path: &str,
-    layout_file: Option<&str>,
-    out: Option<&str>,
-    show: bool,
-) -> Result<(), String> {
-    use p2_node::state_file::{extract, Found, Layout};
-    let mut layout = Layout::guess();
-    if let Some(f) = layout_file {
-        let text = std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?;
-        layout.set_all(&text).map_err(|e| format!("{f}: {e}"))?;
-    }
-    let file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let tables = extract(file, &layout).map_err(|e| format!("{path}: {e}"))?;
-    if let Some(dir) = out {
-        // A new folder only: a table left from another file would look like this one's.
-        std::fs::create_dir(dir).map_err(|e| format!("{dir}: {e}"))?;
-    }
-    for (name, found) in &tables {
-        let at = layout.spec(name).unwrap_or_default();
-        match found {
-            Found::NoPath => println!("{name}: no path given"),
-            Found::NotFound => println!("{name}: not found at {at}"),
-            Found::Rows(table) => {
-                println!("{name}: found, {table}, at {at}");
-                if let Some(dir) = out {
-                    let to = PathBuf::from(dir).join(format!("{name}.jsonl"));
-                    std::fs::File::create_new(&to)
-                        .and_then(|f| {
-                            let mut f = std::io::BufWriter::new(f);
-                            table.write_jsonl(&mut f)?;
-                            std::io::Write::flush(&mut f)
-                        })
-                        .map_err(|e| format!("{}: {e}", to.display()))?;
-                }
-                if show {
-                    table
-                        .write_jsonl(&mut std::io::stdout().lock())
-                        .map_err(|e| format!("stdout: {e}"))?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
+/// Native's own per-block `apply_duration` (from `node_fast_block_times`).
 fn native_times(a: &Args) -> ExitCode {
     let Some(path) = a.files.first() else {
         return usage("native-times needs a file");
