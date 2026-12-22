@@ -22,6 +22,9 @@ SUDOERS="${SESSION1_SUDOERS:-/etc/sudoers.d/90-session1}"
 RAW_MAX_BYTES=50000000000 # a raw archive of this size or more stays on the disk
 RAW_MAX_UP_MIN=375        # and so does one when the machine has been up this long (the power-off is at 400)
 SHUTDOWN_IN_MIN=2
+POWER_OFF_MIN=400  # the timer session1.sh set, from boot: what is not copied by then is cut off, and so are the steps after it
+UPLOAD_END_MIN=388 # no copy runs longer than this after boot
+SMALL_MAX_S=180    # one small file: a network that hangs must not use up the time of the raw archive
 CONF="$SESSION_DIR/upload.conf"
 POST="$SESSION_DIR/post.txt"
 FAILED=0
@@ -49,14 +52,24 @@ conf_ok() { # the three names are well formed; the prefix has to be one of this 
   if [ -z "$AWS_CFG" ]; then failed "upload.conf: no aws_config: nothing is copied"; return 1; fi
 }
 
-up() { # up FILE : copy one file under the prefix, with the SHA256 checksum; the result goes to post.txt
-  local f="$1" rc=0
+up() { # up FILE [MAX_S] : copy one file under the prefix, with the SHA256 checksum; the result goes to post.txt
+  local f="$1" rc=0 left
   if [ ! -s "$f" ]; then failed "upload $(basename "$f"): FAILED, no such file or empty"; return 0; fi
-  AWS_CONFIG_FILE="$AWS_CFG" AWS_PROFILE="$PROFILE" aws s3 cp "$f" "s3://$BUCKET/$PREFIX/$(basename "$f")" --checksum-algorithm SHA256 --only-show-errors || rc=$?
-  if ((rc == 0)); then record "upload $(basename "$f"): ok"; else failed "upload $(basename "$f"): FAILED (exit $rc)"; fi
+  left="$(left_s "$UPLOAD_END_MIN")"
+  if ((left > ${2:-$SMALL_MAX_S})); then left="${2:-$SMALL_MAX_S}"; fi
+  if ((left < 1)); then failed "upload $(basename "$f"): FAILED, not started: the power-off is too near"; return 0; fi
+  # INT, not TERM: aws then ends its multipart upload instead of leaving it unfinished in the bucket.
+  AWS_CONFIG_FILE="$AWS_CFG" AWS_PROFILE="$PROFILE" timeout -k 20 -s INT "$left" aws s3 cp "$f" "s3://$BUCKET/$PREFIX/$(basename "$f")" --checksum-algorithm SHA256 --only-show-errors || rc=$?
+  if ((rc != 0)); then failed "upload $(basename "$f"): FAILED (exit $rc; 124 or 137 = stopped after $left s)"; return 0; fi
+  record "upload $(basename "$f"): ok"
 }
 
 uptime_min() { echo $(($(cut -d. -f1 "$PROC/uptime") / 60)); }
+left_s() { # left_s MIN : seconds until MIN minutes after boot; an hour when the machine is up past the 400: then no such timer stands
+  local up_s
+  up_s="$(cut -d. -f1 "$PROC/uptime")"
+  if ((up_s >= POWER_OFF_MIN * 60)); then echo 3600; else echo $(($1 * 60 - up_s)); fi
+}
 
 upload_all() {
   local out="$SESSION_DIR/out" f size
@@ -71,7 +84,7 @@ upload_all() {
     size="$(wc -c < "$f")"
     if ((size >= RAW_MAX_BYTES)); then record "raw archive $(basename "$f"): skipped, $size bytes is not under 50 GB; it stays on the disk"; continue; fi
     if (($(uptime_min) >= RAW_MAX_UP_MIN)); then record "raw archive $(basename "$f"): skipped, the machine has been up $(uptime_min) min, not under ${RAW_MAX_UP_MIN} min; it stays on the disk"; continue; fi
-    up "$f"
+    up "$f" $((UPLOAD_END_MIN * 60))
   done
 }
 
@@ -96,5 +109,6 @@ upload_all
 enable_visor
 schedule_shutdown
 remove_grant
-if ((CONF_OK == 1)); then up "$POST"; fi # the done marker, last; the power-off is 2 min away and one small file is quick
+UPLOAD_END_MIN="$POWER_OFF_MIN" # nothing comes after this copy
+if ((CONF_OK == 1)); then up "$POST" 60; fi # the done marker, last; the power-off is 2 min away and one small file is quick
 exit "$FAILED"
