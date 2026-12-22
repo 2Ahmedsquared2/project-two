@@ -119,6 +119,7 @@ folder() { local d; d="$(fn "$work/home" "data_dir $1")" || d="$(tr ' ' '\n' <<<
 DIFFS="$(folder diffs)" STATUSES="$(folder statuses)" FILLS="$(folder fills)" MISC="$(folder misc)"
 export DIFFS STATUSES FILLS MISC # for the code that fn runs
 [ "$(fn "$work/home" 'echo "${DATASETS[*]#*:}"')" = "$seen" ] && ok "F1: the script's folder names are those of a real host" || bad "F1: the script's folder names are those of a real host: $(fn "$work/home" 'echo "${DATASETS[*]#*:}"')"
+[ "$(cat "$script" "$here/session1_input.py" "$here/session1_post.sh" | grep -cE 'node_raw_book_diffs|node_order_statuses|node_fills|misc_events')" = 2 ] && ok "F1: and they are written in one place only" || bad "F1: and they are written in one place only"
 rows="$(sed -n '/^| Data | Path |/,/^$/p' "$here/../docs/bench/SESSION1.md" | sed -n 's/^|[^|]*| `\([a-z_]*\)\/.*/\1/p' | tr '\n' ' ')"
 [ "$(tr ' ' '\n' <<< "$rows" | sort | xargs)" = "$(tr ' ' '\n' <<< "$seen periodic_abci_states" | sort | xargs)" ] && ok "F1: and the page's table has the same" || bad "F1: and the page's table has the same: $rows"
 
@@ -1077,6 +1078,29 @@ expect "a native that stays has its CPU seconds" 0 0 "native cpu seconds: 5;" "$
 # Small things that ended the script, or stopped it for a wrong reason.
 out="$(fn "$x" 'find() { echo 5; return 1; }; sleep() { :; }; newest_file() { echo f; }; check_stops() { :; }; mkdir -p "$SESSION_DIR"; halt() { echo "HALT $*"; }; accept_growth; echo WENT-ON')"
 expect "a file that vanishes while the sizes are read does not end the script" 0 $? "^WENT-ON" "$out"
+# A must-have folder that stays without a new file stops the session after 3 min, not after the whole recording.
+gr="$work/grow"
+grow() { # grow CODE : step 3's check, 10 min after boot; CODE changes the six folders, which all have a new file
+  rm -rf "$gr"; node_home grow; mkdir "$gr/session1"; touch -t 202612010000 "$gr/session1/sync.marker" "$gr/session1/start_marker"
+  local d; for d in $seen; do mkdir -p "$gr/hl/data/$d/hourly/d"; echo x > "$gr/hl/data/$d/hourly/d/0"; done
+  rm -r "$gr/hl/data/node_fast_block_times/hourly/20261201"
+  fn "$gr" "$polls"'bytes_written() { uptime_s; }; cd "$HL_HOME/data"; '"$1"'; accept_growth; echo "WENT-ON at $(uptime_s)"'
+}
+out="$(grow :)"; expect "G1: all folders have a new file: no wait but the 60 s of growth" 0 $? "^WENT-ON at 660" "$out"
+for n in $seen; do
+  if [ "$n" = "$MISC" ]; then continue; fi
+  out="$(grow "rm -r $n")"; rc=$?
+  expect "G1: no $n: stopped and packed" 3 "$rc" "^STEP7" "$out"
+  expect "G1: the stop names $n" 3 "$rc" "STOP CONDITION: no new file for 3 min in: $n (" "$out"
+  [ "$(cat "$gr/up")" = 780 ] && ok "G1: 3 min after the check began ($n)" || bad "G1: 3 min after the check began ($n): $(cat "$gr/up")"
+done
+out="$(grow "mv $FILLS node_fills_other")"; expect "G1: accept.txt has the folders that are there" 0 0 "MISSING after 3 min: $FILLS; in .*node_fills_other" "$(cat "$gr/session1/accept.txt")"
+out="$(grow "touch -t 202611300000 $DIFFS/hourly/d/0")"; expect "G1: a file from before native started does not count" 3 $? "STOP CONDITION.*$DIFFS" "$out"
+out="$(grow "rm -r $FILLS; "'on_sleep() { if (($(uptime_s) == 720)); then mkdir "$HL_HOME/data/$FILLS"; echo x > "$HL_HOME/data/$FILLS/0"; fi; }')"
+expect "G1: one that comes after 2 min is in time" 0 $? "^WENT-ON at 780" "$out"
+out="$(grow "rm -r $MISC")"; expect "G1: no $MISC, a should-have: the session goes on" 0 $? "^WENT-ON at 660" "$out"
+expect "G1: and STATUS.txt says it" 0 0 "ATTENTION.*$MISC" "$(cat "$gr/session1/STATUS.txt" 2> /dev/null)"
+
 printf '{"height":8,"block_time":"x"}\n{"hei' > "$x/hl/data/node_fast_block_times/hourly/20261201/5"
 out="$(fn "$x" last_height)"; expect "a half-written line is not the last height" 0 $? "^8\$" "$out"
 echo "aaa  x" > "$x/session1/binary-hash.txt"
@@ -1520,5 +1544,6 @@ expect "P6: and the shutdown" 0 0 "^shutdown -h +2$" "$(cat "$work/pe/calls")"
 expect "D1: the page says the host uploads and stops itself" 0 0 "upload.conf" "$(tr '\n' ' ' < "$page")"
 expect "D1: the page names the boot unit" 0 0 "p2-s1-sudoers-rm" "$(tr '\n' ' ' < "$page")"
 pagetext="$(tr '\n' ' ' < "$page")"
+expect "D2: the page says how long a missing folder is waited for" 0 0 "no new file for 3 minutes" "$pagetext"
 
 exit "$fail"
