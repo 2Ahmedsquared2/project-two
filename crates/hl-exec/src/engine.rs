@@ -65,9 +65,18 @@ impl Hasher for FxHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
+        // Fixed-size reads: a copy of a length known only at run time is a
+        // call to memcpy, three of them for one 20-byte address.
+        let mut words = bytes.chunks_exact(8);
+        for w in &mut words {
+            self.write_u64(w.try_into().map_or(0, u64::from_le_bytes));
+        }
+        let rest = words.remainder();
+        if let Ok(four) = rest.try_into() {
+            self.write_u64(u64::from(u32::from_le_bytes(four)));
+        } else if !rest.is_empty() {
             let mut b = [0u8; 8];
-            b[..chunk.len()].copy_from_slice(chunk);
+            b[..rest.len()].copy_from_slice(rest);
             self.write_u64(u64::from_le_bytes(b));
         }
     }
