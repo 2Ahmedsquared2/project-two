@@ -394,8 +394,9 @@ pack (exit 4) or an incomplete recording (exit 5), `session1.sh` runs
 `host/session1_post.sh`, when `$SESSION1_DIR/upload.conf` exists. In order, each
 step written to `post.txt`, a failure written and the next step still run:
 
-1. copy `SHA256SUMS`, `records.tgz`, `STATUS.txt` and `RECORDING.txt` to
-   `s3://<BUCKET>/<prefix>/`, each with `--checksum-algorithm SHA256`;
+1. copy `SHA256SUMS`, `records.tgz`, `STATUS.txt` (its last line is the outcome of
+   step 7), `RECORDING.txt` and `pack.txt` to `s3://<BUCKET>/<prefix>/`, each with
+   `--checksum-algorithm SHA256`;
 2. the raw `session1-*.tar.*`, only when it is under 50 GB and the machine has been
    up under 375 minutes (the power-off is at 400); otherwise `post.txt` says it
    stays on the disk;

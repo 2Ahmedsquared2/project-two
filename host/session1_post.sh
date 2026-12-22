@@ -65,6 +65,7 @@ upload_all() {
   up "$out/records.tgz"
   up "$SESSION_DIR/STATUS.txt"
   up "$SESSION_DIR/RECORDING.txt"
+  up "$SESSION_DIR/pack.txt"
   for f in "$out"/session1-*.tar.*; do
     case "$f" in *'*'* | *.part) continue ;; esac
     size="$(wc -c < "$f")"

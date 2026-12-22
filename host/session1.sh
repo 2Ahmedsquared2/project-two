@@ -1319,15 +1319,17 @@ step7() {
   manual "write hours run (this session's elapsed time is in steps.log) and the bill estimate in the spend record and the ledger"
   put steps.log "step 7 end $(date -u +%FT%TZ); session over"
   STEP7_DONE=1
+  # Before post_session, which uploads STATUS.txt.
+  if ((PACK_FAILED == 1)); then status "ATTENTION: PACK FAILED, see pack.txt"; fi
+  if ((INCOMPLETE == 1)); then status "ATTENTION: RECORDING INCOMPLETE, see RECORDING.txt"; fi
+  status "step 7 is over: pack $( ((PACK_FAILED == 1)) && echo FAILED || echo good), recording $( ((INCOMPLETE == 1)) && echo INCOMPLETE || echo complete), $( ((HALTED == 1)) && echo "the session stopped early" || echo "the session went to its end")"
   post_session
   say ""
   if ((PACK_FAILED == 1)); then
-    status "ATTENTION: PACK FAILED, see pack.txt"
     say "PACK FAILED: see the lines above. The raw files are still on this disk ($HL_HOME/data, $SESSION_DIR). Never delete the disk; run --only 7 again after the cause is fixed. The machine is on and billed."
     exit 4
   fi
   if ((INCOMPLETE == 1)); then
-    status "ATTENTION: RECORDING INCOMPLETE, see RECORDING.txt"
     say "RECORDING INCOMPLETE. Missing or not checked (all items: RECORDING.txt):"
     grep -E '^(MISSING|DIFFERS|NOT CHECKED)' "$SESSION_DIR/RECORDING.txt" | sed 's/^/    /' || true
   fi
