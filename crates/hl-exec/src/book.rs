@@ -681,6 +681,11 @@ impl Book {
         &self.nodes[idx(slot)]
     }
 
+    /// Sets a resting order's reduce-only flag.
+    pub(crate) fn set_reduce_only(&mut self, slot: u32, on: bool) {
+        self.nodes[idx(slot)].reduce_only = on;
+    }
+
     /// Match a taker against the opposite side: best price first, FIFO
     /// within a level, each fill at the resting price, until the taker's
     /// price no longer crosses or its size is used up. Appends the makers'

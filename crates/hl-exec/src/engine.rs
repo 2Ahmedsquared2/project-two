@@ -940,9 +940,9 @@ impl<H: AccountHook> Engine<H> {
     ///   0 / 4).
     /// - `Unsupported` (reduce-only, trigger): cancelled, because native
     ///   accepts nearly all of these. That it also cancels when a reduce-only
-    ///   order would increase the position is a guess. Known gap: a modify
-    ///   that changes the reduce-only flag is refused and the old order stays
-    ///   (proven, 37 / 1), but the engine does not store that flag.
+    ///   order would increase the position is a guess.
+    /// - stays, and native refuses: a modify that changes the reduce-only
+    ///   flag (proven, 37 / 1). The answer here is `Unsupported`.
     fn modify(&mut self, who: Signer, m: &ModifyReq, now: u64) -> OrderStatus {
         if !self.by_asset.contains_key(&m.order.asset) {
             self.no_oid(m.order.oid_hint);
@@ -954,6 +954,10 @@ impl<H: AccountHook> Engine<H> {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Rejected(RejectReason::ModifyUnknownOrder);
         };
+        if self.books[ix(b)].raw_node(slot).reduce_only != m.order.reduce_only {
+            self.no_oid(m.order.oid_hint);
+            return OrderStatus::Unsupported;
+        }
         let admitted = self.admit(&m.order);
         if !matches!(admitted, Err(NotAdmitted::Refused(_))) {
             self.remove_resting(b, slot);
@@ -1164,6 +1168,14 @@ impl<H: AccountHook> Engine<H> {
         match filled.into_iter().min_by_key(|&(_, i)| i) {
             Some((oid, i)) => Err(ResyncError::FilledNotRemoved(i, oid)),
             None => Ok(()),
+        }
+    }
+
+    /// Marks a resting order as reduce-only (native's raw book diffs, which
+    /// [`Engine::resync`] applies, do not carry the flag). Between blocks only.
+    pub fn set_reduce_only(&mut self, oid: Oid) {
+        if let Some(&(b, slot)) = self.oids.get(&oid) {
+            self.books[ix(b)].set_reduce_only(slot, true);
         }
     }
 

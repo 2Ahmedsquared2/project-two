@@ -274,3 +274,130 @@ fn an_outcome_market_has_no_minimum_value() {
     let want = statuses("order", &json!([{"resting":{"oid":5}}]));
     assert_eq!(run(&mut e, &b).results, [ActionResult::Response(want)]);
 }
+
+fn trigger(cloid: &str) -> Value {
+    json!({"a":0,"b":false,"p":"90","s":"1","r":false,"c":cloid,
+        "t":{"trigger":{"isMarket":true,"triggerPx":"91","tpsl":"sl"}}})
+}
+
+/// Native holds a waiting trigger order and we do not: "never placed" would
+/// be a guess, by cloid and by oid; another cloid, oid or user stays clear.
+#[test]
+fn a_waiting_trigger_order_is_never_called_unknown() {
+    let mut e = seeded(&json!([]), 5);
+    let waits = statuses("order", &json!(["waitingForTrigger"]));
+    let next = statuses("order", &json!([{"resting":{"oid":6}}]));
+    let b = block(
+        11,
+        &[
+            (A, orders(&[trigger(CLOID)], &json!("na")), waits),
+            (B, orders(&[order(true, "Gtc", None)], &json!("na")), next),
+        ],
+        &json!([new_diff(B, 6, "1.0")]),
+    );
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let refused = || json!({"status":"err","response":"x"});
+    let oid = |o: u64| json!({"type":"cancel","cancels":[{"a":0,"o":o}]});
+    let other = "0x00000000000000000000000000000001";
+    let later = block(
+        12,
+        &[
+            (A, by_cloid(CLOID), refused()),
+            (A, oid(5), refused()),
+            (A, by_cloid(other), refused()),
+            (A, oid(4), refused()),
+            (B, by_cloid(CLOID), refused()),
+        ],
+        &json!([]),
+    );
+    let r = run(&mut e, &later).results;
+    assert_eq!(r[0], ActionResult::Unsupported);
+    assert_eq!(r[1], ActionResult::Unsupported);
+    for clear in &r[2..] {
+        assert!(matches!(clear, ActionResult::Response(_)), "{clear:?}");
+    }
+}
+
+#[test]
+fn a_seeded_trigger_order_is_never_called_unknown() {
+    let grid = AssetGrid {
+        usdc_quote: false,
+        asset: 0,
+        coin: "BTC".into(),
+        px_decimals: 1,
+        sz_decimals: 1,
+    };
+    let t = bid(A, 3, &json!({"isTrigger":true,"cloid":CLOID}));
+    let snap = L4Snapshot::from_json(&json!([10, [["BTC", [[t], []]]]]).to_string()).unwrap();
+    let (mut e, _) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(5)).unwrap();
+    let c = block(
+        11,
+        &[(A, by_cloid(CLOID), json!({"status":"err","response":"x"}))],
+        &json!([]),
+    );
+    assert_eq!(run(&mut e, &c).results, [ActionResult::Unsupported]);
+}
+
+/// A too high estimate comes down again with the next block's oids.
+#[test]
+fn a_correction_can_lower_the_oid_counter() {
+    let mut e = seeded(&json!([]), 90);
+    let placed = statuses("order", &json!([{"resting":{"oid":50}}]));
+    let act = orders(&[order(true, "Gtc", None)], &json!("na"));
+    let b = block(
+        11,
+        &[(A, act.clone(), placed)],
+        &json!([new_diff(A, 50, "1.0")]),
+    );
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let c = block(
+        12,
+        &[(A, act, json!({"status":"err","response":"x"}))],
+        &json!([]),
+    );
+    assert_eq!(run(&mut e, &c).book_diffs[0].oid, 51);
+}
+
+/// Three look-alike modifies with different cloids: nothing says which order
+/// got which, so none may be cancelled by cloid.
+#[test]
+fn look_alike_modifies_leave_their_cloids_in_doubt() {
+    let mut e = seeded(&json!([bid(A, 1, &json!({})), bid(A, 2, &json!({}))]), 5);
+    let ok = json!({"status":"ok","response":{"type":"default"}});
+    let other = "0x00000000000000000000000000000001";
+    let modify =
+        |oid: u64, c: &str| json!({"type":"modify","oid":oid,"order":order(true, "Gtc", Some(c))});
+    let gone = |oid: u64| json!({"user":A,"oid":oid,"coin":"BTC","px":"100.0","side":"B","raw_book_diff":"remove"});
+    let b = block(
+        11,
+        &[(A, modify(1, CLOID), ok.clone()), (A, modify(2, other), ok)],
+        &json!([
+            gone(1),
+            new_diff(A, 8, "1.0"),
+            gone(2),
+            new_diff(A, 9, "1.0")
+        ]),
+    );
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let x = json!({"status":"err","response":"x"});
+    let later = block(12, &[(A, by_cloid(CLOID), x)], &json!([]));
+    assert_eq!(run(&mut e, &later).results, [ActionResult::Unsupported]);
+}
+
+/// Native refuses a modify that changes the flag; its text is not modelled.
+#[test]
+fn a_modify_that_changes_the_reduce_only_flag_is_unsupported() {
+    let mut e = seeded(&json!([bid(A, 1, &json!({"reduceOnly":true}))]), 5);
+    let act = json!({"type":"modify","oid":1,"order":order(true, "Gtc", None)});
+    let b = block(
+        11,
+        &[(A, act, json!({"status":"err","response":"x"}))],
+        &json!([]),
+    );
+    let out = run(&mut e, &b);
+    assert_eq!(out.results, [ActionResult::Unsupported]);
+    assert_eq!(out.book_diffs, []);
+}

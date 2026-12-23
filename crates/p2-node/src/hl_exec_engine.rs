@@ -43,15 +43,13 @@
 //! recovery (native's `user` is used), and translation allocates per block
 //! (timing here is not a speed claim).
 //!
-//! Two more gaps after a resync, because `Engine::resync` gets only native's
-//! raw book diffs, which carry neither fact:
-//! - No cloids: an order that native's diffs add is not found by a later
-//!   `cancelByCloid`, so that block is Unsupported.
-//! - The oid counter is one past the largest oid that came to rest. Oids
-//!   native spent on later legs that did not rest (IOC, rejects) are missing
-//!   from it, so later oids can be too low and their blocks diverge.
+//! After a miss, `resync_block` corrects the book from native's block. What the
+//! block does not show stays in doubt, and its answers Unsupported:
+//! - the cloid of an order that nothing in the block explains;
+//! - trigger orders that wait: native holds them, we do not.
 //!
-//! Closing them needs the block's order statuses or responses in the contract.
+//! The next oid is an estimate when native's last legs print none; the next
+//! block's oids then differ, which is a miss, never a false match.
 
 use hl_exec::{
     Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, MinValue, ModifyReq, Oid,
@@ -128,6 +126,21 @@ impl AssetGrid {
     }
 }
 
+/// One match between a taker and a resting maker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FillText {
+    /// Coin as native prints it.
+    pub coin: String,
+    /// Price, the maker's.
+    pub px: String,
+    /// Size.
+    pub sz: String,
+    /// Taker oid.
+    pub taker: u64,
+    /// Maker oid.
+    pub maker: u64,
+}
+
 /// `hl-exec` as a replay engine.
 #[derive(Debug)]
 pub struct HlExecEngine {
@@ -139,14 +152,40 @@ pub struct HlExecEngine {
     pub resync_errors: u64,
     /// Why the last [`Engine::resync`] could not apply native's diffs.
     pub last_resync_error: Option<String>,
-    /// A resync added orders without their cloids: a refused `cancelByCloid`
-    /// may only mean "cloid unknown", so its text is not produced.
+    /// Owners of an order a correction added without knowing its cloid: a
+    /// refused `cancelByCloid` may only mean "cloid unknown".
     cloids_lossy: HashSet<User>,
+    /// Orders native holds and we do not: triggers that wait. A target that
+    /// may be one of them is never called "never placed".
+    unheld: Unheld,
+    /// The oid counter when the last block began.
+    block_start_oid: u64,
     /// Legs left undecided, by [`Undecided::name`] or [`BUILDER_UNKNOWN`].
     undecided: BTreeMap<&'static str, u64>,
     /// Highest approved fee by (user, builder), in the unit of an order's `f`.
     /// A pair that is missing is unknown, not refused.
     approvals: HashMap<(User, User), u64>,
+}
+
+/// Waiting trigger orders. Native's answer to one gives no oid, so all oids of
+/// its block are in doubt for its owner.
+#[derive(Debug, Default)]
+struct Unheld {
+    cloids: HashSet<(User, Asset, Cloid)>,
+    /// `(first, one past the last)` oid of each block that placed one.
+    oids: HashMap<User, Vec<(u64, u64)>>,
+}
+
+impl Unheld {
+    fn may_be(&self, user: User, asset: Asset, target: &OrderRef) -> bool {
+        match *target {
+            OrderRef::Cloid(c) => self.cloids.contains(&(user, asset, c)),
+            OrderRef::Oid(o) => self
+                .oids
+                .get(&user)
+                .is_some_and(|l| l.iter().any(|&(a, z)| (a..z).contains(&o.0))),
+        }
+    }
 }
 
 /// Legs of orders whose builder fee no known approval covers.
@@ -176,6 +215,8 @@ impl HlExecEngine {
             resync_errors: 0,
             last_resync_error: None,
             cloids_lossy: HashSet::new(),
+            unheld: Unheld::default(),
+            block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
         };
@@ -192,6 +233,25 @@ impl HlExecEngine {
     pub fn try_new(grids: &[AssetGrid]) -> Result<Self, String> {
         validate_grids(grids)?;
         Ok(Self::new(grids))
+    }
+
+    /// The last block's fills in the order they happened, printed as native's
+    /// fills file prints them. Read it before [`Engine::resync`].
+    #[must_use]
+    pub fn last_fills(&self) -> Vec<FillText> {
+        let fills = self.inner.outcome().fills.iter();
+        fills
+            .filter_map(|f| {
+                let g = self.grid(f.asset)?;
+                Some(FillText {
+                    coin: g.coin.clone(),
+                    px: fmt_fixed(f.px.0, g.px_decimals, true),
+                    sz: fmt_fixed(f.sz.0, g.sz_decimals, true),
+                    taker: f.taker.0,
+                    maker: f.maker.0,
+                })
+            })
+            .collect()
     }
 
     /// Legs left Unsupported by the minimum value rule or for an unknown
@@ -380,7 +440,7 @@ impl HlExecEngine {
                 Some(json!({"status": "ok", "response": {"type": "default"}}))
             }
             (Some(l), Some(OrderStatus::Rejected(r)))
-                if legs.len() == 1 && !self.cloid_target_lost(user, &l.target) =>
+                if legs.len() == 1 && !self.target_in_doubt(user, l.order.asset, &l.target) =>
             {
                 self.grid(l.order.asset)
                     .and_then(|g| modify_refusal(g, *r))
@@ -390,11 +450,11 @@ impl HlExecEngine {
         }
     }
 
-    /// After a resync the cloid of an order that nothing in the block explains
-    /// is unknown, so a refusal of a cloid target of the same owner may only
-    /// mean "cloid unknown".
-    fn cloid_target_lost(&self, user: User, target: &OrderRef) -> bool {
-        matches!(target, OrderRef::Cloid(_)) && self.cloids_lossy.contains(&user)
+    /// Whether a target we do not find may still exist at native: its cloid
+    /// was never seen, or it is a trigger order that waits.
+    fn target_in_doubt(&self, user: User, asset: Asset, target: &OrderRef) -> bool {
+        (matches!(target, OrderRef::Cloid(_)) && self.cloids_lossy.contains(&user))
+            || self.unheld.may_be(user, asset, target)
     }
 
     /// `{"oid": <number or cloid string>, "order": <leg>}`; a modify carries
@@ -748,6 +808,7 @@ impl HlExecEngine {
             ..SeedReport::default()
         };
         let mut orders = Vec::new();
+        let mut unheld = Unheld::default();
         for book in &snap.books {
             let g = grids.iter().find(|g| g.coin == book.coin);
             for (listed, list) in [(Side::Bid, &book.bids), (Side::Ask, &book.asks)] {
@@ -758,6 +819,13 @@ impl HlExecEngine {
                     };
                     if o.is_trigger {
                         rep.trigger += 1;
+                        if let Some(u) = parse_user(&o.user) {
+                            let at = o.oid;
+                            let l = unheld.oids.entry(u).or_default();
+                            l.push((at, at.saturating_add(1)));
+                            let c = o.cloid.as_deref().and_then(parse_cloid);
+                            unheld.cloids.extend(c.map(|c| (u, g.asset, c)));
+                        }
                     } else if let Some(r) = resting_of(g, o, listed) {
                         rep.reduce_only += u64::from(o.reduce_only);
                         rep.priority_unknown += u64::from(o.priority.is_none());
@@ -784,9 +852,12 @@ impl HlExecEngine {
             resync_errors: 0,
             last_resync_error: None,
             cloids_lossy: HashSet::new(),
+            unheld: Unheld::default(),
+            block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
         };
+        e.unheld = unheld;
         e.set_rules();
         Ok((e, rep))
     }
@@ -951,11 +1022,16 @@ impl Engine for HlExecEngine {
 
     fn resync_block(&mut self, b: &ReplayBlock, out: &BlockOutcome) {
         let next = self.native_next_oid(b, out);
+        self.note_unheld(b, next);
         let placed = self.placed(b);
         self.resync_diffs(b.native_diffs(), &placed);
-        if next > self.inner.next_oid().0 {
-            self.inner.set_next_oid(Oid(next));
+        if self.last_resync_error.is_none() {
+            for (&oid, _) in placed.iter().filter(|(_, p)| p.reduce_only) {
+                self.inner.set_reduce_only(Oid(oid));
+            }
         }
+        // Outright, also downwards: an earlier estimate may have been high.
+        self.inner.set_next_oid(Oid(next));
     }
 
     fn resync_errors(&self) -> u64 {
@@ -964,6 +1040,15 @@ impl Engine for HlExecEngine {
 }
 
 impl HlExecEngine {
+    /// Notes the block's first oid and reads its actions.
+    fn begin(&mut self, actions: &[UserAction<'_>]) -> Vec<Plan> {
+        self.block_start_oid = self.inner.next_oid().0;
+        for a in actions {
+            self.forget_approvals(a);
+        }
+        actions.iter().map(|a| self.plan(a)).collect()
+    }
+
     /// `bundle_lens`: `None` runs the actions in the order given; `Some`
     /// runs native's three passes inside each bundle.
     fn run_block(
@@ -972,10 +1057,7 @@ impl HlExecEngine {
         actions: &[UserAction<'_>],
         bundle_lens: Option<&[u32]>,
     ) -> BlockOutcome {
-        for a in actions {
-            self.forget_approvals(a);
-        }
-        let plans: Vec<Plan> = actions.iter().map(|a| self.plan(a)).collect();
+        let plans = self.begin(actions);
         let typed: Vec<hl_exec::UserAction<'_>> = plans
             .iter()
             .map(|p| match p {
@@ -1047,7 +1129,7 @@ impl HlExecEngine {
                     .iter()
                     .zip(st)
                     .map(|(l, s)| {
-                        if self.cloid_target_lost(*user, &l.target) && matches!(s, OrderStatus::Rejected(_)) {
+                        if matches!(s, OrderStatus::Rejected(_)) && self.target_in_doubt(*user, l.asset, &l.target) {
                             return None;
                         }
                         self.leg_json(None, l.asset, *s, Ctx::Cancel)
@@ -1059,7 +1141,7 @@ impl HlExecEngine {
                     .iter()
                     .zip(st)
                     .map(|(l, s)| {
-                        if self.cloid_target_lost(*user, &l.target) && matches!(s, OrderStatus::Rejected(_)) {
+                        if matches!(s, OrderStatus::Rejected(_)) && self.target_in_doubt(*user, l.order.asset, &l.target) {
                             return None;
                         }
                         self.leg_json(Some(&l.order), l.order.asset, *s, Ctx::BatchModify)
@@ -1073,6 +1155,41 @@ impl HlExecEngine {
         BlockOutcome {
             results,
             book_diffs,
+        }
+    }
+
+    /// Remembers the trigger orders native accepted in `b`: a status that is
+    /// text (`waitingForTrigger`), or a single modify whose leg is a trigger.
+    fn note_unheld(&mut self, b: &ReplayBlock, next: u64) {
+        let printed = b.native_responses().iter().flat_map(statuses);
+        let first = printed.filter_map(placed_oid).min().unwrap_or(u64::MAX);
+        let span = (first.min(self.block_start_oid), next);
+        for (a, native) in b.user_actions().iter().zip(b.native_responses()) {
+            let Some(user) = Self::owner(a) else { continue };
+            let legs = order_legs(a.action);
+            let mut any = false;
+            let mut note = |leg: Option<&&Value>| {
+                any = true;
+                let Some(leg) = leg else { return };
+                let asset = leg["a"].as_u64().and_then(|x| u32::try_from(x).ok());
+                let cloid = leg["c"].as_str().and_then(parse_cloid);
+                let known = asset.zip(cloid).map(|(asset, c)| (user, asset, c));
+                self.unheld.cloids.extend(known);
+            };
+            for (i, s) in statuses(native).enumerate() {
+                if !matches!(a.action_type, "cancel" | "cancelByCloid") && s.is_string() {
+                    note(legs.get(i));
+                }
+            }
+            if a.action_type == "modify"
+                && native["status"] == "ok"
+                && legs.iter().any(|l| l["t"].get("trigger").is_some())
+            {
+                note(legs.first());
+            }
+            if any {
+                self.unheld.oids.entry(user).or_default().push(span);
+            }
         }
     }
 
@@ -1112,7 +1229,15 @@ impl HlExecEngine {
             for (leg, s) in legs.into_iter().zip(st) {
                 if let Some(oid) = placed_oid(s) {
                     let cloid = leg["c"].as_str().and_then(parse_cloid);
-                    by_oid.insert(oid, Placed { cloid, prio });
+                    let reduce_only = leg["r"] == true;
+                    by_oid.insert(
+                        oid,
+                        Placed {
+                            cloid,
+                            prio,
+                            reduce_only,
+                        },
+                    );
                 }
             }
         }
@@ -1126,25 +1251,32 @@ impl HlExecEngine {
             let Some(g) = self.grid_by_coin(&d.coin) else {
                 continue;
             };
-            let at = single.iter().position(|(u, o)| {
-                let num = |k: &str, dec| o[k].as_str().and_then(|s| parse_fixed(s, dec));
-                Some(*u) == parse_user(&d.user)
-                    && o["a"].as_u64() == Some(u64::from(g.asset))
-                    && o["b"].as_bool() == d.side.map(|s| s == NodeSide::Bid)
-                    && num("p", g.px_decimals) == parse_fixed(&d.px, g.px_decimals)
-                    && num("s", g.sz_decimals) == parse_printed(sz, g.sz_decimals)
-            });
-            if let Some(i) = at {
-                let (_, o) = single.swap_remove(i);
-                let cloid = o["c"].as_str().and_then(parse_cloid);
-                by_oid.insert(
-                    d.oid,
-                    Placed {
-                        cloid,
-                        prio: Some(0),
-                    },
-                );
+            let same: Vec<usize> = (0..single.len())
+                .filter(|&i| {
+                    let (u, o) = single[i];
+                    let num = |k: &str, dec| o[k].as_str().and_then(|s| parse_fixed(s, dec));
+                    Some(u) == parse_user(&d.user)
+                        && o["a"].as_u64() == Some(u64::from(g.asset))
+                        && o["b"].as_bool() == d.side.map(|s| s == NodeSide::Bid)
+                        && num("p", g.px_decimals) == parse_fixed(&d.px, g.px_decimals)
+                        && num("s", g.sz_decimals) == parse_printed(sz, g.sz_decimals)
+                })
+                .collect();
+            let Some(&i) = same.first() else { continue };
+            // Look-alikes that differ in the cloid: which is which is unknown,
+            // so the order stays unexplained.
+            if same.iter().any(|&j| single[j].1["c"] != single[i].1["c"]) {
+                continue;
             }
+            let (_, o) = single.remove(i);
+            by_oid.insert(
+                d.oid,
+                Placed {
+                    cloid: o["c"].as_str().and_then(parse_cloid),
+                    prio: Some(0),
+                    reduce_only: o["r"] == true,
+                },
+            );
         }
         by_oid
     }
@@ -1155,16 +1287,16 @@ impl HlExecEngine {
     fn native_next_oid(&self, b: &ReplayBlock, out: &BlockOutcome) -> u64 {
         let mut last: Option<(u64, u64)> = None;
         let mut next = 0;
-        let list = |v: &Value| -> Vec<Option<u64>> {
+        let printed = |v: &Value| -> Vec<Option<u64>> {
             let s = v
                 .pointer("/response/data/statuses")
                 .and_then(Value::as_array);
             s.into_iter().flatten().map(placed_oid).collect()
         };
         for (native, ours) in b.native_responses().iter().zip(&out.results) {
-            let native = list(native);
+            let native = printed(native);
             let ours = match ours {
-                ActionResult::Response(v) => list(v),
+                ActionResult::Response(v) => printed(v),
                 ActionResult::Unsupported => Vec::new(),
             };
             for (i, theirs) in native.iter().enumerate() {
@@ -1173,6 +1305,11 @@ impl HlExecEngine {
                 if let Some(Some(our)) = ours.get(i) {
                     last = last.max(Some((theirs, *our)));
                 }
+            }
+        }
+        for d in b.native_diffs() {
+            if matches!(d.raw_book_diff, DiffKind::New { .. }) {
+                next = next.max(d.oid.saturating_add(1));
             }
         }
         let after = self.inner.next_oid().0;
@@ -1185,25 +1322,34 @@ impl HlExecEngine {
 
     fn resync_diffs(&mut self, native_diffs: &[BookDiff], placed: &HashMap<u64, Placed>) {
         self.last_resync_error = None;
+        // Also when a diff below does not convert.
+        let unexplained = native_diffs.iter().filter(|d| {
+            matches!(d.raw_book_diff, DiffKind::New { .. }) && !placed.contains_key(&d.oid)
+        });
+        let owners = unexplained.filter_map(|d| parse_user(&d.user));
+        self.cloids_lossy.extend(owners);
         let mut conv = Vec::with_capacity(native_diffs.len());
-        let mut lossy = Vec::new();
         for d in native_diffs {
             let Some(g) = self.grid_by_coin(&d.coin) else {
                 self.last_resync_error = Some(format!("no grid for {}", d.coin));
                 self.resync_errors += 1;
                 return;
             };
-            let size = |s: &str| parse_printed(s, g.sz_decimals).map(Sz);
+            // Above 2^53 a printed double may stand for another size.
+            let lots_of = |s: &str| {
+                let lots = parse_printed(s, g.sz_decimals)?;
+                (lots <= 1 << 53).then_some(Sz(lots))
+            };
             let kind = match &d.raw_book_diff {
                 DiffKind::New {
                     sz: s,
                     insert_before,
-                } => size(s).map(|s| XDiff::New {
+                } => lots_of(s).map(|s| XDiff::New {
                     sz: s,
                     insert_before: insert_before.map(Oid),
                 }),
-                DiffKind::Update { orig_sz, new_sz } => size(orig_sz)
-                    .zip(size(new_sz))
+                DiffKind::Update { orig_sz, new_sz } => lots_of(orig_sz)
+                    .zip(lots_of(new_sz))
                     .map(|(o, n)| XDiff::Update { orig: o, new: n }),
                 DiffKind::Remove => Some(XDiff::Remove),
             };
@@ -1218,9 +1364,6 @@ impl HlExecEngine {
                 return;
             };
             let known = placed.get(&d.oid);
-            if known.is_none() && matches!(kind, XDiff::New { .. }) {
-                lossy.push(user);
-            }
             conv.push(hl_exec::BookDiff {
                 asset: g.asset,
                 user,
@@ -1236,7 +1379,6 @@ impl HlExecEngine {
                 prio: known.and_then(|p| p.prio),
             });
         }
-        self.cloids_lossy.extend(lossy);
         if let Err(e) = self.inner.resync(&conv) {
             self.last_resync_error = Some(format!("{e:?}"));
             self.resync_errors += 1;
@@ -1248,6 +1390,25 @@ impl HlExecEngine {
 struct Placed {
     cloid: Option<Cloid>,
     prio: Option<u64>,
+    reduce_only: bool,
+}
+
+/// The statuses of a response that has them.
+fn statuses(response: &Value) -> impl Iterator<Item = &Value> {
+    let s = response.pointer("/response/data/statuses");
+    s.and_then(Value::as_array).into_iter().flatten()
+}
+
+/// The order legs of an `order`, `modify` or `batchModify`.
+fn order_legs(action: &Value) -> Vec<&Value> {
+    let list = |k: &str| action.get(k).and_then(Value::as_array);
+    if let Some(l) = list("orders") {
+        return l.iter().collect();
+    }
+    match list("modifies") {
+        Some(l) => l.iter().map(|m| &m["order"]).collect(),
+        None => action.get("order").into_iter().collect(),
+    }
 }
 
 /// The oid in a `resting` or `filled` status.
@@ -1398,10 +1559,14 @@ fn parse_printed(s: &str, dec: u32) -> Option<u64> {
         let (whole, frac) = s.split_once('.')?;
         let kept = frac.get(..usize::try_from(dec).ok()?)?;
         let low = parse_fixed(&format!("{whole}.{kept}"), dec)?;
-        [Some(low), low.checked_add(1)]
-            .into_iter()
-            .flatten()
-            .find(|&v| fmt_fixed(v, dec, false) == s)
+        let high = low.checked_add(1)?;
+        let prints = |v| fmt_fixed(v, dec, false) == s;
+        // Near 2^53 two sizes can print the same: then it is unknown.
+        match (prints(low), prints(high)) {
+            (true, false) => Some(low),
+            (false, true) => Some(high),
+            _ => None,
+        }
     })
 }
 
@@ -1511,21 +1676,22 @@ mod tests {
     #[test]
     fn a_large_size_prints_as_the_nearest_double() {
         for (v, dec, text) in [
-            (37483017, 1, "3748301.7000000002"),
-            (486655512, 2, "4866555.1200000001"),
-            (62169723, 1, "6216972.2999999998"),
-            (7888645623307976, 4, "788864562330.7976074219"),
-            (4877469848102872, 3, "4877469848102.8720703125"),
-            (2556620760762869, 5, "25566207607.6286888123"),
-            (681625957971229, 2, "6816259579712.2900390625"),
-            (1926388529666422, 7, "192638852.9666422009"),
-            (5104375769413323, 1, "510437576941332.3125"),
-            (6178153623611568, 4, "617815362361.1568603516"),
-            (8010401697500206, 3, "8010401697500.2060546875"),
-            (3013780332669910, 3, "3013780332669.91015625"),
+            (37_483_017, 1, "3748301.7000000002"),
+            (486_655_512, 2, "4866555.1200000001"),
+            (62_169_723, 1, "6216972.2999999998"),
+            (7_888_645_623_307_976, 4, "788864562330.7976074219"),
+            (4_877_469_848_102_872, 3, "4877469848102.8720703125"),
+            (2_556_620_760_762_869, 5, "25566207607.6286888123"),
+            (681_625_957_971_229, 2, "6816259579712.2900390625"),
+            (1_926_388_529_666_422, 7, "192638852.9666422009"),
+            (5_104_375_769_413_323, 1, "510437576941332.3125"),
+            (6_178_153_623_611_568, 4, "617815362361.1568603516"),
+            (8_010_401_697_500_206, 3, "8010401697500.2060546875"),
+            (3_013_780_332_669_910, 3, "3013780332669.91015625"),
         ] {
             assert_eq!(super::fmt_fixed(v, dec, true), text);
-            assert_eq!(super::parse_printed(text, dec), Some(v), "{text}");
+            let back = super::parse_printed(text, dec);
+            assert!(back == Some(v) || (v > 1 << 52 && back.is_none()), "{text}");
         }
     }
 
