@@ -935,10 +935,10 @@ impl<H: AccountHook> Engine<H> {
     ///
     /// - stays: zero size (proven, 2 / 0). Tick, lot and price 0 (likely: no
     ///   case in the blocks, but the same kind of check).
-    /// - cancelled: post-only that would cross (proven, 0 / 258). Reasons the
-    ///   engine does not model, so it places where native refuses: spot
-    ///   balance (proven, 0 / 421), $10 minimum (likely, 0 / 5,202), margin
-    ///   (likely, 0 / 4).
+    /// - cancelled: post-only that would cross (proven, 0 / 258), $10 minimum
+    ///   (likely, 0 / 5,202). Reasons the engine does not model, so it places
+    ///   where native refuses: spot balance (proven, 0 / 421), margin (likely,
+    ///   0 / 4).
     /// - `Unsupported` (reduce-only, trigger): cancelled, because native
     ///   accepts nearly all of these. That it also cancels when a reduce-only
     ///   order would increase the position is a guess. Known gap: a modify

@@ -735,7 +735,7 @@ fn gtc_partial_fill_then_rest_answers_filled_with_the_filled_part() {
 /// was there. No recorded case, so no answer of ours.
 #[test]
 fn always_place_modify_of_a_missing_order_is_unsupported() {
-    let mut single = modify(&json!(77), "99", "0.02", "Alo");
+    let mut single = modify(&json!(77), "99000", "0.02", "Alo");
     single["a"] = json!(true);
     let batch = json!({"type":"batchModify","a":true,"modifies":[
         {"oid": 77, "order": single["order"]}]});
