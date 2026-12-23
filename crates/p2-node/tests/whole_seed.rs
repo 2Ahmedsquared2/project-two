@@ -477,3 +477,166 @@ fn a_correction_learns_an_accepted_approval() {
         assert!(!builder_answered(&mut e, 13, max + 1), "{act}");
     }
 }
+
+fn cancel(oid: u64) -> Value {
+    json!({"type":"cancel","cancels":[{"a":0,"o":oid}]})
+}
+
+fn modify(oid: u64, order: &Value) -> Value {
+    json!({"type":"modify","oid":oid,"order":order})
+}
+
+fn refused() -> Value {
+    json!({"status":"err","response":"x"})
+}
+
+/// The next order's oid tells what an action without an answer spent.
+fn next_after(e: &mut HlExecEngine, act: &Value) -> Value {
+    let next = orders(&[order(true, "Gtc", None)], &json!("na"));
+    let b = block(
+        11,
+        &[(A, act.clone(), refused()), (B, next, refused())],
+        &json!([]),
+    );
+    let out = run(e, &b);
+    assert_eq!(out.results[0], ActionResult::Unsupported, "{act}");
+    let ActionResult::Response(r) = &out.results[1] else {
+        panic!("no answer to the plain order");
+    };
+    r["response"]["data"]["statuses"][0]["resting"]["oid"].clone()
+}
+
+/// Recorded triggers all come in one of these groups, and native spends an
+/// oid on each of their legs.
+#[test]
+fn a_grouped_order_spends_an_oid_per_leg() {
+    let plain = order(true, "Gtc", None);
+    for (legs, grouping, next) in [
+        (vec![trigger(CLOID)], "positionTpsl", 6),
+        (vec![plain, trigger(CLOID)], "normalTpsl", 7),
+    ] {
+        let act = orders(&legs, &json!(grouping));
+        assert_eq!(next_after(&mut seeded(&json!([]), 5), &act), next, "{act}");
+    }
+}
+
+/// The waiting trigger has the last oid of its block, and native prints none
+/// for it: a cancel of it stays without an answer until a later block prints
+/// an oid. Other oids stay clear.
+#[test]
+fn the_last_oid_of_a_block_may_be_a_waiting_trigger() {
+    let waits = statuses("order", &json!(["waitingForTrigger"]));
+    let tpsl = orders(&[trigger(CLOID)], &json!("positionTpsl"));
+    let multi = json!({"type":"multiSig","payload":{"multiSigUser":A,"action":tpsl}});
+    for act in [tpsl, multi] {
+        let mut e = seeded(&json!([]), 5);
+        let b = block(11, &[(A, act.clone(), waits.clone())], &json!([]));
+        let out = run(&mut e, &b);
+        e.resync_block(&b, &out);
+        let next = orders(&[order(true, "Gtc", None)], &json!("na"));
+        let placed = statuses("order", &json!([{"resting":{"oid":6}}]));
+        let b = block(
+            12,
+            &[
+                (A, cancel(5), refused()),
+                (A, by_cloid(CLOID), refused()),
+                (A, cancel(4), refused()),
+                (B, next, placed),
+            ],
+            &json!([new_diff(B, 6, "1.0")]),
+        );
+        let out = run(&mut e, &b);
+        assert_eq!(out.results[0], ActionResult::Unsupported, "{act}");
+        assert_eq!(out.results[1], ActionResult::Unsupported, "{act}");
+        assert_ne!(out.results[2], ActionResult::Unsupported, "{act}");
+        e.resync_block(&b, &out);
+        let b = block(13, &[(A, cancel(7), refused())], &json!([]));
+        assert_ne!(run(&mut e, &b).results[0], ActionResult::Unsupported);
+    }
+}
+
+/// The old order goes and the new leg takes an oid, though there is no answer.
+#[test]
+fn a_reduce_only_modify_spends_an_oid_and_cancels() {
+    let mut leg = order(true, "Gtc", None);
+    leg["r"] = true.into();
+    let batch = json!({"type":"batchModify","modifies":[{"oid":1,"order":leg}]});
+    for act in [modify(1, &leg), batch] {
+        let mut e = seeded(&json!([bid(A, 1, &json!({"reduceOnly":true}))]), 5);
+        assert_eq!(next_after(&mut e, &act), 6, "{act}");
+        let b = block(12, &[(A, cancel(1), refused())], &json!([]));
+        let gone = statuses(
+            "cancel",
+            &json!([{"error":"Order was never placed, already canceled, or filled. asset=0"}]),
+        );
+        assert_eq!(run(&mut e, &b).results, [ActionResult::Response(gone)]);
+    }
+}
+
+/// A fired trigger rests with no action to explain it: whether it is
+/// reduce-only is unknown, so a modify of it has no answer.
+#[test]
+fn an_unexplained_order_has_an_unknown_reduce_only_flag() {
+    let mut e = seeded(&json!([]), 5);
+    let b = block(11, &[], &json!([new_diff(A, 3, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let act = modify(3, &order(true, "Gtc", None));
+    let b = block(12, &[(A, act, refused())], &json!([]));
+    assert_eq!(run(&mut e, &b).results, [ActionResult::Unsupported]);
+}
+
+/// Its old oid says nothing about the next one either.
+#[test]
+fn an_old_oid_does_not_lower_the_counter() {
+    let mut e = seeded(&json!([]), 100);
+    let b = block(11, &[], &json!([new_diff(A, 40, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let act = orders(&[order(true, "Gtc", None)], &json!("na"));
+    let b = block(12, &[(B, act, refused())], &json!([]));
+    assert_eq!(run(&mut e, &b).book_diffs[0].oid, 100);
+}
+
+/// The end check compares what corrections have to keep, not only the rows,
+/// and a correction does keep it: flag, cloid and priority of native's legs.
+#[test]
+fn the_end_check_sees_flag_cloid_and_priority() {
+    let mut leg = order(true, "Alo", Some(CLOID));
+    leg["r"] = true.into();
+    let act = orders(&[leg], &json!({"p":7}));
+    let placed = statuses("order", &json!([{"resting":{"oid":5,"cloid":CLOID}}]));
+    let b = block(11, &[(A, act, placed)], &json!([new_diff(A, 5, "1.0")]));
+    let mut e = seeded(&json!([]), 5);
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let check = |extra: Value| {
+        let o = bid(A, 5, &extra);
+        let snap = json!([11, [["BTC", [[o], []]]]]).to_string();
+        let c = e.end_check(&L4Snapshot::from_json(&snap).unwrap(), Some(11));
+        c.difference
+    };
+    let right = json!({"reduceOnly":true,"cloid":CLOID,"priority":7});
+    assert_eq!(check(right.clone()), None);
+    for (key, wrong) in [
+        ("reduceOnly", json!(false)),
+        ("cloid", json!(null)),
+        ("priority", json!(3)),
+    ] {
+        let mut other = right.clone();
+        other[key] = wrong;
+        assert!(check(other).is_some(), "{key}");
+    }
+}
+
+/// 2^53 lots print like 2^53 + 1, so a correction must not take either.
+#[test]
+fn a_size_two_doubles_share_is_not_read() {
+    for (size, fails) in [("900719925474099.0", 0), ("900719925474099.2", 1)] {
+        let mut e = seeded(&json!([]), 5);
+        let b = block(11, &[], &json!([new_diff(A, 5, size)]));
+        let out = run(&mut e, &b);
+        e.resync_block(&b, &out);
+        assert_eq!(e.resync_errors, fails, "{size}");
+    }
+}

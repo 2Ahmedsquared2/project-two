@@ -163,8 +163,9 @@ fn resync_knows_no_cloid_and_no_oid_that_did_not_rest() {
 
 /// After a resync the engine does not know the cloids of the orders native's
 /// diffs added, so a modify by cloid that it refuses may only mean "cloid
-/// unknown": the block is Unsupported, as for cancelByCloid. A modify by oid
-/// stays decided.
+/// unknown": the block is Unsupported, as for cancelByCloid. By oid the order
+/// is found, but the diffs alone do not say whether it is reduce-only, and
+/// native refuses a modify that changes that: Unsupported too.
 #[test]
 fn modify_by_cloid_after_a_resync_is_unsupported_not_refused() {
     let mut e = engine();
@@ -175,9 +176,8 @@ fn modify_by_cloid_after_a_resync_is_unsupported_not_refused() {
     e.resync(5, &native);
     let (r, _) = run(&mut e, A, &modify(&json!(cloid), "99000", "0.01", "Alo"));
     assert_eq!(r, ActionResult::Unsupported);
-    // By oid the order is known, so the same modify is answered.
     let (r, _) = run(&mut e, A, &modify(&json!(0), "99000", "0.01", "Alo"));
-    assert_eq!(r, ok_default());
+    assert_eq!(r, ActionResult::Unsupported);
 }
 
 #[test]

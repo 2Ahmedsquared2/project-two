@@ -232,7 +232,7 @@ fn queue_order_alone_is_compared() {
     // Seed with oids 2 then 3 in front; native's end has 3 behind a new oid.
     let (e, _) = seeded(&snapshot(
         H,
-        &[(2, 2, None), (3, 3, None), (1, 1, Some(CLOID))],
+        &[(2, 2, None), (3, 3, None), (1, 1, None)],
         &[],
         &[],
         "1.0",
