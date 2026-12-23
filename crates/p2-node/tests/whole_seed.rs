@@ -401,3 +401,37 @@ fn a_modify_that_changes_the_reduce_only_flag_is_unsupported() {
     assert_eq!(out.results, [ActionResult::Unsupported]);
     assert_eq!(out.book_diffs, []);
 }
+
+/// Native gives every leg past the static checks an oid. An order we do not
+/// answer must spend them too, or every later answer of the block is wrong.
+#[test]
+fn an_order_without_an_answer_still_spends_its_oids() {
+    let mut reduce_only = order(true, "Gtc", None);
+    reduce_only["r"] = true.into();
+    let mut zero = reduce_only.clone();
+    zero["s"] = "0".into();
+    let plain = order(true, "Gtc", None);
+    let mut with_builder = orders(&[plain.clone(), plain.clone()], &json!("na"));
+    with_builder["builder"] = json!({"b":B,"f":10});
+    let cases = [
+        (orders(&[reduce_only.clone()], &json!("na")), 1),
+        (orders(&[plain.clone(), reduce_only], &json!("na")), 2),
+        (orders(&[trigger(CLOID)], &json!("na")), 1),
+        (orders(&[zero], &json!("na")), 0),
+        (with_builder, 2),
+    ];
+    for (act, spent) in cases {
+        let mut e = seeded(&json!([]), 5);
+        let any = json!({"status":"err","response":"x"});
+        let next = orders(&[plain.clone()], &json!("na"));
+        let b = block(
+            11,
+            &[(A, act.clone(), any.clone()), (B, next, any)],
+            &json!([]),
+        );
+        let out = run(&mut e, &b);
+        assert_eq!(out.results[0], ActionResult::Unsupported, "{act}");
+        let want = statuses("order", &json!([{"resting":{"oid":5 + spent}}]));
+        assert_eq!(out.results[1], ActionResult::Response(want), "{act}");
+    }
+}

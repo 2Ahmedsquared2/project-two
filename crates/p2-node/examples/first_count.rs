@@ -1,6 +1,8 @@
 //! One untimed pass from native's full state at H: which blocks are equal to native's, and why the rest are not.
 //! Blocks come on stdin. Usage: `first_count GRIDS SEED NEXT_OID DIFFS OUT_TSV [END]`
 //! `FILLS=<file>` also compares native's fills file; `TRACE=n` writes the differences of the first n blocks;
+//! `CEILING=account` is a diagnostic, not a count: legs native refuses for the account's margin, spot balance, number of
+//! open orders or open interest cap get native's refusal as given, everything else is computed. Never report it as exact.
 //! `AT=h,h,..` writes everything of those blocks. Traces hold user addresses: keep them on the machine.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
@@ -167,6 +169,157 @@ fn top(name: &str, m: &BTreeMap<String, u64>, n: usize) {
     }
 }
 
+/// The refusals that need the account's state, by a part of native's text.
+const ACCOUNT_CHECKS: [&str; 4] = [
+    "Insufficient margin",
+    "Insufficient spot balance",
+    "Too many open orders",
+    "open interest is at cap",
+];
+
+fn account_refusal(status: &Value) -> bool {
+    let text = status["error"]
+        .as_str()
+        .or_else(|| status["response"].as_str());
+    text.is_some_and(|t| ACCOUNT_CHECKS.iter().any(|c| t.contains(c)))
+}
+
+/// Native spends two order ids on these refusals and one on the open interest
+/// cap (order legs of blocks 1232430001 to 1232440000).
+fn spends_two(status: &Value) -> bool {
+    status["error"]
+        .as_str()
+        .is_some_and(|t| account_refusal(status) && !t.contains("open interest is at cap"))
+}
+
+fn listed(response: &Value) -> &[Value] {
+    let list = response["response"]["data"]["statuses"].as_array();
+    list.map_or(&[], Vec::as_slice)
+}
+
+/// Turns a leg into one that is refused after it took its oid, in the same
+/// pass: a post-only bid far above the market or an IOC ask far above it.
+fn refuse_leg(leg: &mut Value) {
+    let post_only = leg["t"]["limit"]["tif"] == "Alo";
+    leg["b"] = post_only.into();
+    leg["p"] = "90000000".into();
+    leg["r"] = false.into();
+    leg["t"] = serde_json::json!({"limit":{"tif": if post_only { "Alo" } else { "Ioc" }}});
+    leg["c"] = Value::Null;
+}
+
+/// An action with every leg native refused on an account check made harmless,
+/// and the places of the legs added to spend the second id. A modify gets no
+/// second leg, so our counter stays one behind there.
+struct Given {
+    action: Value,
+    added: Vec<usize>,
+}
+
+/// `None` when native refused no leg on an account check.
+fn without_refused(x: &UserAction<'_>, native: &Value) -> Option<Given> {
+    let mut action = x.action.clone();
+    let mut added = Vec::new();
+    match x.action_type {
+        "modify" if account_refusal(native) => refuse_leg(&mut action["order"]),
+        "batchModify" if listed(native).iter().any(account_refusal) => {
+            for (i, _) in refused(native) {
+                refuse_leg(&mut action["modifies"][i]["order"]);
+            }
+        }
+        "order" if listed(native).iter().any(account_refusal) => {
+            let legs = action["orders"].as_array_mut()?;
+            for (i, status) in refused(native) {
+                let at = i + added.len();
+                refuse_leg(legs.get_mut(at)?);
+                if spends_two(status) {
+                    legs.insert(at + 1, legs[at].clone());
+                    added.push(at + 1);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(Given { action, added })
+}
+
+fn refused(native: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    let legs = listed(native).iter().enumerate();
+    legs.filter(|(_, s)| account_refusal(s))
+}
+
+/// Puts native's account refusals into our answer where we refused as well.
+fn give_refusals(native: &Value, added: &[usize], ours: &mut Value) {
+    if account_refusal(native) && ours["status"] == "err" {
+        *ours = native.clone();
+        return;
+    }
+    let Some(list) = ours
+        .pointer_mut("/response/data/statuses")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for &i in added.iter().rev() {
+        list.remove(i);
+    }
+    for (n, o) in listed(native).iter().zip(list) {
+        if account_refusal(n) && o.get("error").is_some() {
+            *o = n.clone();
+        }
+    }
+}
+
+fn refusal_text(s: &Value) -> Option<String> {
+    let text = s["error"].as_str().or_else(|| s["response"].as_str())?;
+    let text = text.split(" asset=").next()?.split(", bbo was").next()?;
+    Some(
+        text.chars()
+            .map(|c| if c.is_ascii_digit() { '9' } else { c })
+            .collect(),
+    )
+}
+
+/// What differs in an answer, at its first leg that differs.
+fn first_leg(ty: &str, native: &Value, ours: &Value) -> String {
+    let legs = listed(native).iter().zip(listed(ours));
+    let (n, o) = legs
+        .into_iter()
+        .find(|(n, o)| n != o)
+        .unwrap_or((native, ours));
+    let oid = |s: &Value| {
+        s.get("resting")
+            .or_else(|| s.get("filled"))
+            .and_then(|s| s["oid"].as_u64())
+    };
+    let kind = |s: &Value| s.as_object().and_then(|m| m.keys().next().cloned());
+    match (refusal_text(n), refusal_text(o)) {
+        (Some(n), _) => format!("{ty}: native refuses: {n}"),
+        (None, Some(o)) => format!("{ty}: we refuse, native does not: {o}"),
+        (None, None) => match (oid(n), oid(o)) {
+            (Some(a), Some(b)) if a > b && kind(n) == kind(o) => {
+                format!("{ty}: our order id is behind")
+            }
+            (Some(a), Some(b)) if a < b && kind(n) == kind(o) => {
+                format!("{ty}: our order id is ahead")
+            }
+            _ => format!("{ty}: other answer: native {}, ours {}", class(n), class(o)),
+        },
+    }
+}
+
+/// The pass of native's three inside a bundle in which an action runs.
+fn pass_of(x: &UserAction<'_>) -> u8 {
+    if matches!(x.action_type, "cancel" | "cancelByCloid") {
+        return 1;
+    }
+    u8::from(
+        legs(x.action)
+            .iter()
+            .any(|l| l["t"]["limit"]["tif"] != "Alo"),
+    ) * 2
+}
+
 /// One block after our run of it.
 struct Run<'a> {
     height: u64,
@@ -195,6 +348,10 @@ struct Totals {
     acts_different: u64,
     exact_with_fills: u64,
     exact_other_fills: u64,
+    /// Blocks with more than 25 actions, and those of them that are equal.
+    busy: u64,
+    busy_equal: u64,
+    first_wrong: BTreeMap<String, u64>,
     unsupported_blocks: BTreeMap<String, u64>,
     first_difference: BTreeMap<String, u64>,
     all_differences: BTreeMap<String, u64>,
@@ -250,6 +407,34 @@ impl Run<'_> {
             ));
         }
         c
+    }
+
+    /// The first action, in the order native runs them, that we answer wrong
+    /// or not at all.
+    fn first_wrong(&self) -> String {
+        let mut order: Vec<(usize, u8, usize)> = Vec::new();
+        for (j, &len) in bundle_lens(self.block.block()).iter().enumerate() {
+            for _ in 0..len {
+                let i = order.len();
+                order.push((j, pass_of(&self.acts[i]), i));
+            }
+        }
+        order.sort_unstable();
+        for (_, _, i) in order {
+            let (x, n) = (&self.acts[i], &self.block.native_responses()[i]);
+            match &self.out.results[i] {
+                ActionResult::Unsupported => {
+                    let why = unsupported_cause(x.action_type, x.action, n);
+                    return format!("Unsupported: {}", why.join(" + "));
+                }
+                ActionResult::Response(v) if v != n => return first_leg(x.action_type, n, v),
+                ActionResult::Response(_) => {}
+            }
+        }
+        if self.block.native_diffs() == self.out.book_diffs {
+            return "none".into();
+        }
+        "book changes only".into()
     }
 
     /// (native, ours) for every leg to which both print an oid.
@@ -376,9 +561,15 @@ impl Totals {
         (verdict, first)
     }
 
-    fn print(&self, blocks: u64, h0: u64, e: &HlExecEngine) {
+    fn print(&self, blocks: u64, h0: u64, e: &HlExecEngine, ceiling: bool) {
+        let name = if ceiling {
+            println!("CEILING, NOT A RESULT: native's account refusals were taken as given");
+            "equal with native's refusals given"
+        } else {
+            "exact"
+        };
         println!(
-            "blocks {blocks}: exact {}, with an Unsupported answer {} (of these {} with no wrong answer), differ {}",
+            "blocks {blocks}: {name} {}, with an Unsupported answer {} (of these {} with no wrong answer), differ {}",
             self.exact, self.unsupported, self.unsupported_only, self.differ
         );
         println!(
@@ -394,8 +585,17 @@ impl Totals {
             e.resync_errors()
         );
         println!(
-            "exact blocks with native's fills too {}, with other fills {}",
+            "{name}: blocks with native's fills too {}, with other fills {}",
             self.exact_with_fills, self.exact_other_fills
+        );
+        println!(
+            "blocks with more than 25 actions {}: {name} {}",
+            self.busy, self.busy_equal
+        );
+        top(
+            "first wrong action of the block, right starts only, by blocks",
+            &self.first_wrong,
+            40,
         );
         top("Unsupported, by blocks", &self.unsupported_blocks, 40);
         top(
@@ -453,13 +653,30 @@ struct Pass<W> {
     fills: Option<std::io::Lines<BufReader<std::fs::File>>>,
     trace_to: u64,
     at: Vec<u64>,
+    ceiling: bool,
     totals: Totals,
 }
 
 impl<W: Write> Pass<W> {
     fn block(&mut self, e: &mut HlExecEngine, h: u64, rb: &ReplayBlock) -> Result<(), Err> {
         let acts = rb.user_actions();
-        let out = e.execute_block_bundled(rb.block().time_ns, &acts, &bundle_lens(rb.block()));
+        let natives = rb.native_responses();
+        let both = acts.iter().zip(natives);
+        let given: Vec<Option<Given>> = both
+            .map(|(x, n)| self.ceiling.then(|| without_refused(x, n)).flatten())
+            .collect();
+        let mut input = acts.clone();
+        for (x, given) in input.iter_mut().zip(&given) {
+            if let Some(g) = given {
+                x.action = &g.action;
+            }
+        }
+        let mut out = e.execute_block_bundled(rb.block().time_ns, &input, &bundle_lens(rb.block()));
+        for ((g, n), o) in given.iter().zip(natives).zip(&mut out.results) {
+            if let (Some(g), ActionResult::Response(o)) = (g, o) {
+                give_refusals(n, &g.added, o);
+            }
+        }
         let run = Run {
             height: h,
             acts: &acts,
@@ -485,10 +702,21 @@ impl<W: Write> Pass<W> {
         let (verdict, first) = self.totals.count(h, equal, fills, &mut causes);
         let no_cause = causes.roots.contains("no root cause found");
         let (start, distance) = start_group(&run.oid_pairs(), no_cause, e.resync_errors() > 0);
+        let wrong = run.first_wrong();
+        if start == "start-right" && !equal {
+            *self.totals.first_wrong.entry(wrong.clone()).or_insert(0) += 1;
+        }
+        self.totals.busy += u64::from(acts.len() > 25);
+        self.totals.busy_equal += u64::from(acts.len() > 25 && equal);
+        let verdict = if self.ceiling && equal {
+            "equal-refusals-given"
+        } else {
+            verdict
+        };
         let roots: Vec<String> = causes.roots.into_iter().collect();
         writeln!(
             self.tsv,
-            "{h}\t{verdict}\t{start}\t{first}\t{}\t{}\t{}\t{}\t{}\t{fills}\t{distance}",
+            "{h}\t{verdict}\t{start}\t{first}\t{}\t{}\t{}\t{}\t{}\t{fills}\t{distance}\t{wrong}",
             roots.join("|"),
             acts.len(),
             acts.iter().map(|x| legs(x.action).len()).sum::<usize>(),
@@ -534,6 +762,11 @@ fn main() -> Result<(), Err> {
         at: env("AT")
             .map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect())
             .unwrap_or_default(),
+        ceiling: match env("CEILING").as_deref() {
+            None => false,
+            Some("account") => true,
+            Some(x) => return Err(format!("unknown CEILING {x}").into()),
+        },
         totals: Totals::default(),
     };
     let mut h = h0;
@@ -551,7 +784,7 @@ fn main() -> Result<(), Err> {
         pass.block(&mut e, h, &rb)?;
     }
     pass.tsv.flush()?;
-    pass.totals.print(h - h0, h0, &e);
+    pass.totals.print(h - h0, h0, &e, pass.ceiling);
     let mut bad = e.resync_errors() > 0;
     if let Some(p) = args.get(6) {
         let end = L4Snapshot::from_json(&std::fs::read_to_string(p)?)?;

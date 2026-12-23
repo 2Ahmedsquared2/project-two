@@ -198,8 +198,9 @@ enum Plan {
     Modify(User, Vec<ModifyReq>, bool),
     /// `SetGlobalAction`: only its reference prices are used.
     References(Vec<(Asset, Option<Sz>)>),
-    /// An `order` of this many legs, its builder's approval not known.
-    BuilderUnknown(u64),
+    /// An `order` whose builder's approval is not known: its legs only spend
+    /// their oids.
+    BuilderUnknown(User, Vec<OrderReq>),
     Noop,
     Unsupported,
 }
@@ -367,13 +368,17 @@ impl HlExecEngine {
                 };
                 let mut out = Vec::with_capacity(legs.len());
                 for o in legs {
-                    match self.leg(o, priority, Ctx::Order) {
+                    let read = self.leg(o, priority, Ctx::Order);
+                    match read.or_else(|| self.oid_only_leg(o)) {
                         Some(l) => out.push(l),
                         None => return Plan::Unsupported,
                     }
                 }
                 if fee.is_some_and(|f| !self.builder_approved(a, user, &f)) {
-                    return Plan::BuilderUnknown(u64::try_from(out.len()).unwrap_or(u64::MAX));
+                    for l in &mut out {
+                        l.reduce_only = true;
+                    }
+                    return Plan::BuilderUnknown(user, out);
                 }
                 Plan::Order(user, out)
             }
@@ -518,6 +523,28 @@ impl HlExecEngine {
             priority,
             pre_reject,
             oid_hint: None,
+        })
+    }
+
+    /// A reduce-only or trigger leg: no answer and nothing placed, but it
+    /// spends its oid as native's does (460 of 461 recorded gaps with refused
+    /// reduce-only legs, 358 of 362 with waiting triggers). `None` for a leg
+    /// we cannot read for another reason, or one off the grid or of size 0:
+    /// no recorded answer says what native does with those.
+    fn oid_only_leg(&self, o: &Value) -> Option<OrderReq> {
+        let mut plain = o.clone();
+        let trigger = o.get("t")?.get("trigger").is_some();
+        if !trigger && o.get("r")?.as_bool() != Some(true) {
+            return None;
+        }
+        plain["r"] = false.into();
+        if trigger {
+            plain["t"] = json!({"limit": {"tif": "Gtc"}});
+        }
+        let leg = self.leg(&plain, 0, Ctx::Order)?;
+        leg.pre_reject.is_none().then_some(OrderReq {
+            reduce_only: true,
+            ..leg
         })
     }
 
@@ -1061,7 +1088,7 @@ impl HlExecEngine {
         let typed: Vec<hl_exec::UserAction<'_>> = plans
             .iter()
             .map(|p| match p {
-                Plan::Order(u, l) => hl_exec::UserAction::Order {
+                Plan::Order(u, l) | Plan::BuilderUnknown(u, l) => hl_exec::UserAction::Order {
                     user: *u,
                     orders: l,
                 },
@@ -1075,9 +1102,7 @@ impl HlExecEngine {
                 },
                 Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
                 Plan::Noop => hl_exec::UserAction::Noop,
-                Plan::BuilderUnknown(_) | Plan::Unsupported => {
-                    hl_exec::UserAction::Unsupported("unsupported")
-                }
+                Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
             })
             .collect();
         let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
@@ -1096,8 +1121,9 @@ impl HlExecEngine {
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
             let st = out.statuses_of(i);
-            if let (Plan::BuilderUnknown(legs), false) = (p, r.expired) {
-                *self.undecided.entry(BUILDER_UNKNOWN).or_default() += legs;
+            if let (Plan::BuilderUnknown(_, legs), false) = (p, r.expired) {
+                *self.undecided.entry(BUILDER_UNKNOWN).or_default() +=
+                    u64::try_from(legs.len()).unwrap_or(u64::MAX);
             }
             let legs_n = match p {
                 Plan::Order(_, l) => l.len(),
@@ -1118,7 +1144,7 @@ impl HlExecEngine {
                     None
                 }
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
-                Plan::References(_) | Plan::BuilderUnknown(_) | Plan::Unsupported => None,
+                Plan::References(_) | Plan::BuilderUnknown(..) | Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
                     .iter()
                     .zip(st)
@@ -1602,13 +1628,13 @@ fn fixed(s: &str, dec: u32) -> Result<u64, BadNumber> {
 /// Native prints the nearest double at 10 decimals, zeros cut: 37483017 at 1
 /// decimal is `3748301.7000000002` (all 5,494,698 sizes and 10,860,589 prices
 /// of blocks 1232430001..=1232440000). Below 2^18 the double's error is under
-/// half of the tenth decimal, so the exact digits are the same. Above 2^53 a
-/// double cannot hold every unit; native was never seen there, so the exact
-/// digits stay.
+/// half of the tenth decimal, so the exact digits are the same. Where a
+/// double's step is a unit or more, two sizes would print the same; native was
+/// never seen there, so the exact digits stay.
 fn fmt_fixed(v: u64, dec: u32, whole_dot0: bool) -> String {
     let p = 10u64.pow(dec);
     let (mut w, mut f, mut width) = (v / p, v % p, dec);
-    if w >= 1 << 18 && f != 0 && v <= 1 << 53 {
+    if w >= 1 << 18 && f != 0 && step_under_a_unit(w, p) {
         (w, f) = double_at_10_decimals(v, p);
         width = 10;
     }
@@ -1623,10 +1649,17 @@ fn fmt_fixed(v: u64, dec: u32, whole_dot0: bool) -> String {
     }
 }
 
+/// Whether doubles near `w` are closer together than `1 / p`.
+fn step_under_a_unit(w: u64, p: u64) -> bool {
+    52_u32
+        .checked_sub(w.max(1).ilog2())
+        .is_some_and(|scale| 1_u64 << scale > p)
+}
+
 /// The nearest double to `v / p`, rounded to 10 decimals: its whole part and
 /// its ten decimals. In integers: `v / p` is scaled by a power of two until it
-/// has 53 bits, as a double holds it. For `v <= 2^53` and a whole part of at
-/// least 2^18, so the scale is at most 2^34 and nothing overflows.
+/// has 53 bits, as a double holds it. For [`step_under_a_unit`] and a whole
+/// part of at least 2^18, so the scale is at most 2^34 and nothing overflows.
 fn double_at_10_decimals(v: u64, p: u64) -> (u64, u64) {
     const TEN: u128 = 10_000_000_000;
     let half_even = |n: u128, d: u128| {
@@ -1679,19 +1712,30 @@ mod tests {
             (37_483_017, 1, "3748301.7000000002"),
             (486_655_512, 2, "4866555.1200000001"),
             (62_169_723, 1, "6216972.2999999998"),
-            (7_888_645_623_307_976, 4, "788864562330.7976074219"),
             (4_877_469_848_102_872, 3, "4877469848102.8720703125"),
             (2_556_620_760_762_869, 5, "25566207607.6286888123"),
             (681_625_957_971_229, 2, "6816259579712.2900390625"),
             (1_926_388_529_666_422, 7, "192638852.9666422009"),
             (5_104_375_769_413_323, 1, "510437576941332.3125"),
-            (6_178_153_623_611_568, 4, "617815362361.1568603516"),
             (8_010_401_697_500_206, 3, "8010401697500.2060546875"),
             (3_013_780_332_669_910, 3, "3013780332669.91015625"),
         ] {
             assert_eq!(super::fmt_fixed(v, dec, true), text);
-            let back = super::parse_printed(text, dec);
-            assert!(back == Some(v) || (v > 1 << 52 && back.is_none()), "{text}");
+            assert_eq!(super::parse_printed(text, dec), Some(v), "{text}");
+        }
+    }
+
+    /// From 2^49 whole units on, doubles are 0.125 apart: .2 and .3 would both
+    /// print as .25, so such sizes keep their exact digits.
+    #[test]
+    fn every_printed_size_reads_back() {
+        for v in 5_629_499_534_213_100..5_629_499_534_213_140 {
+            let text = super::fmt_fixed(v, 1, false);
+            assert_eq!(super::parse_printed(&text, 1), Some(v), "{text}");
+        }
+        for v in 5_629_499_999_999_980..5_629_500_000_000_020 {
+            let text = super::fmt_fixed(v, 1, false);
+            assert_eq!(super::parse_printed(&text, 1), Some(v), "{text}");
         }
     }
 
