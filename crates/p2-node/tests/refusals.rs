@@ -608,3 +608,12 @@ fn the_refusals_hold_on_an_engine_built_from_a_snapshot() {
     let names: Vec<_> = e.undecided_legs().collect();
     assert_eq!(names, [(NO_APPROVAL, 1), (NO_REF, 1)]);
 }
+
+/// A fee of 0 needs no approval: 1,090 plain and 6,887 vault legs without any
+/// were accepted in blocks 1232430001..=1232440000.
+#[test]
+fn a_zero_builder_fee_needs_no_approval() {
+    let mut e = engine();
+    assert!(builder_runs(&mut e, 0));
+    assert!(!builder_runs(&mut e, 1));
+}

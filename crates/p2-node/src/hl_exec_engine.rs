@@ -165,6 +165,9 @@ pub struct HlExecEngine {
     /// Highest approved fee by (user, builder), in the unit of an order's `f`.
     /// A pair that is missing is unknown, not refused.
     approvals: HashMap<(User, User), u64>,
+    /// The approvals this block's approval actions made unknown; `None` when
+    /// it cannot be said whose they changed.
+    forgotten: Option<Vec<((User, User), u64)>>,
 }
 
 /// Waiting trigger orders. Native's answer to one gives no oid, so all oids of
@@ -220,6 +223,7 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            forgotten: None,
         };
         e.set_rules();
         e
@@ -281,17 +285,56 @@ impl HlExecEngine {
             },
             _ => return,
         };
-        match user {
-            Some(u) => self.approvals.retain(|(owner, _), _| *owner != u),
-            None => self.approvals.clear(),
+        let Some(user) = user else {
+            self.approvals.clear();
+            self.forgotten = None;
+            return;
+        };
+        let known = &mut self.forgotten;
+        self.approvals.retain(|&(owner, builder), &mut max| {
+            let keep = owner != user;
+            if let (false, Some(l)) = (keep, known.as_mut()) {
+                l.push(((owner, builder), max));
+            }
+            keep
+        });
+    }
+
+    /// Native's answers say what this block's approvals changed: a refused one
+    /// nothing, an accepted one its pair (the end state holds the rate of
+    /// every approval accepted in blocks 1232430001..=1232440000).
+    fn learn_approvals(&mut self, b: &ReplayBlock) {
+        let Some(before) = self.forgotten.take() else {
+            return;
+        };
+        self.approvals.extend(before);
+        for (a, answer) in b.user_actions().iter().zip(b.native_responses()) {
+            if a.action_type != "approveBuilderFee" || answer["status"] != "ok" {
+                continue;
+            }
+            let text = |k: &str| a.action.get(k).and_then(Value::as_str);
+            let Some(pair) = Self::owner(a).zip(text("builder").and_then(parse_user)) else {
+                self.approvals.clear();
+                return;
+            };
+            // Percent with three decimals is the unit of an order's fee.
+            let max = text("maxFeeRate")
+                .and_then(|r| r.strip_suffix('%'))
+                .and_then(|r| parse_fixed(r, 3));
+            match max {
+                Some(max) => self.approvals.insert(pair, max),
+                None => self.approvals.remove(&pair),
+            };
         }
     }
 
-    /// Whether `user` is known to have approved the order's builder fee. A
-    /// vault never is: whose approval counts there was not looked up.
+    /// Whether `user` is known to have approved the order's builder fee. A fee
+    /// of 0 needs no approval (7,977 of 7,977 legs with none were accepted in
+    /// blocks 1232430001..=1232440000). For a vault it is never known: 623 legs
+    /// with a fee were accepted though neither it nor the sender had one.
     fn builder_approved(&self, a: &UserAction<'_>, user: User, fee: &BuilderFee) -> bool {
         let max = self.approvals.get(&(user, fee.builder));
-        a.vault_address.is_none() && max.is_some_and(|&m| fee.fee <= m)
+        fee.fee == 0 || a.vault_address.is_none() && max.is_some_and(|&m| fee.fee <= m)
     }
 
     fn set_rules(&mut self) {
@@ -883,6 +926,7 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            forgotten: None,
         };
         e.unheld = unheld;
         e.set_rules();
@@ -1050,6 +1094,7 @@ impl Engine for HlExecEngine {
     fn resync_block(&mut self, b: &ReplayBlock, out: &BlockOutcome) {
         let next = self.native_next_oid(b, out);
         self.note_unheld(b, next);
+        self.learn_approvals(b);
         let placed = self.placed(b);
         self.resync_diffs(b.native_diffs(), &placed);
         if self.last_resync_error.is_none() {
@@ -1070,6 +1115,7 @@ impl HlExecEngine {
     /// Notes the block's first oid and reads its actions.
     fn begin(&mut self, actions: &[UserAction<'_>]) -> Vec<Plan> {
         self.block_start_oid = self.inner.next_oid().0;
+        self.forgotten = Some(Vec::new());
         for a in actions {
             self.forget_approvals(a);
         }

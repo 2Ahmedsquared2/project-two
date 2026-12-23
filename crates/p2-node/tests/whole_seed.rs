@@ -435,3 +435,45 @@ fn an_order_without_an_answer_still_spends_its_oids() {
         assert_eq!(out.results[1], ActionResult::Response(want), "{act}");
     }
 }
+
+fn approve(rate: &str) -> Value {
+    json!({"type":"approveBuilderFee","builder":B,"maxFeeRate":rate})
+}
+
+/// Whether A's order that pays builder B the fee `f` gets an answer.
+fn builder_answered(e: &mut HlExecEngine, height: u64, f: u64) -> bool {
+    let mut act = orders(&[order(true, "Gtc", None)], &json!("na"));
+    act["builder"] = json!({"b":B,"f":f});
+    let any = json!({"status":"err","response":"x"});
+    let b = block(height, &[(A, act, any)], &json!([]));
+    let out = run(e, &b);
+    e.resync_block(&b, &out);
+    out.results[0] != ActionResult::Unsupported
+}
+
+/// Native's own answer says whether an approval counts: from the next block
+/// on it is known. `0.1%` is 100 in the unit of an order's fee.
+#[test]
+fn a_correction_learns_an_accepted_approval() {
+    let ok = json!({"status":"ok","response":{"type":"default"}});
+    let refused = json!({"status":"err","response":"x"});
+    let cases = [
+        (approve("0.1%"), ok.clone(), 100),
+        (approve("0.087%"), ok.clone(), 87),
+        (approve("1%"), ok.clone(), 1000),
+        // The approval from before stands.
+        (approve("1%"), refused, 50),
+        // An unreadable rate, or someone else's, says nothing: unknown.
+        (approve("lots"), ok, 0),
+    ];
+    for (act, answer, max) in cases {
+        let mut e = seeded(&json!([]), 5);
+        assert!(e.approve_builder(A, B, 50));
+        let b = block(11, &[(A, act.clone(), answer)], &json!([]));
+        let out = run(&mut e, &b);
+        assert_eq!(out.results, [ActionResult::Unsupported]);
+        e.resync_block(&b, &out);
+        assert!(max == 0 || builder_answered(&mut e, 12, max), "{act}");
+        assert!(!builder_answered(&mut e, 13, max + 1), "{act}");
+    }
+}
