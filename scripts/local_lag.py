@@ -18,6 +18,7 @@ Reads the file only. Percentiles are nearest-rank, as in hl-latency.
 """
 import argparse
 import calendar
+import datetime
 import json
 import math
 import re
@@ -33,13 +34,17 @@ BUCKET_NS = 600 * 1_000_000_000
 
 
 def parse_iso_ns(text):
-    """ISO time without zone (UTC) to integer nanoseconds since the epoch."""
+    """ISO time without zone (UTC) to integer nanoseconds since the epoch; None
+    if it is not one, or not a date that exists."""
     m = _TS.match(text)
     if not m:
         return None
-    y, mo, d, h, mi, s = (int(x) for x in m.groups()[:6])
+    try:
+        t = datetime.datetime(*(int(x) for x in m.groups()[:6]))
+    except ValueError:
+        return None
     frac = (m.group(7) or b"0").ljust(9, b"0")
-    return calendar.timegm((y, mo, d, h, mi, s)) * 1_000_000_000 + int(frac)
+    return calendar.timegm(t.timetuple()) * 1_000_000_000 + int(frac)
 
 
 def nearest_rank(sorted_vals, p):

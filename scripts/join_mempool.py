@@ -23,10 +23,15 @@ Join keys, in this order:
 
 A cloid used by two different transactions in the window, or by two different
 oids on the committed side, cannot be joined; it is excluded and counted
-(Dwellir found 0.6 % reused). The window starts --skip-first-s after the later
+(Dwellir found 0.6 % reused). A committed stamp more than --max-behind-s older
+than the mempool stamp of the same cloid belongs to an earlier order whose
+transaction we did not see: the pair is joined by hash if it can be, else
+counted in stale_match. The limit is a guess; a pair that far apart the other
+way is kept and shows in max_ms. The window starts --skip-first-s after the later
 of the two files' first stamps (the node is still catching up); earlier items
 are skipped. Coverage counts orders placed between that start and the last
-mempool stamp.
+mempool stamp; committed_only are those of them the mempool never showed (the
+others that miss were in the mempool later).
 
 "Never landed" is about orders with a cloid only, and only if they are older
 than the last committed stamp by --grace-s; younger items are
@@ -38,10 +43,13 @@ The mempool record layout is not documented by Hyperliquid (the node README
 gives a path only). The extractor therefore takes cloids only from the orders an action places
 (`action.orders[*].c`, and the order inside `modify` and `batchModify`), so a
 cancel by cloid joins its own committed line by hash and is not mistaken for
-the order. It reads a top-level `hash`, `tx_hash` or `signature`. A committed
+the order. It reads a top-level `hash`, `tx_hash` or `signature`. A mempool
+record or a committed event whose hash, cloid or oid has the wrong type is
+counted in bad_rows and left out. A committed
 line with no `events` list is counted as `committed_unrecognised`; when no line
 has one, never_landed is None. The status rules above are not confirmed on a
-real node file either. If the first real sample differs, fix `mempool_keys` or
+real node file either, and the list of statuses is known to be incomplete: the
+report counts each unknown one, and says so on stderr. If the first real sample differs, fix `mempool_keys` or
 `is_placement`, and add the sample to the tests.
 
 Reads files only. It never signs or sends anything.
@@ -55,12 +63,12 @@ import sys
 from local_lag import parse_iso_ns
 
 REPORT_KEYS = (
-    "items", "reused_ids", "skipped_start", "unresolved_at_end", "unkeyed_records", "bad_rows",
+    "items", "reused_ids", "stale_match", "skipped_start", "unresolved_at_end", "unkeyed_records", "bad_rows",
     "committed_unrecognised", "committed_unknown_status", "matched", "matched_by_cloid", "matched_by_hash",
     "hash_unmatched", "seen_not_timed", "never_landed", "never_landed_share",
     "committed_first", "committed_first_share",
-    "p10_ms", "p50_ms", "p90_ms", "p99_ms", "min_ms", "max_ms",
-    "coverage_n", "coverage_share",
+    "p10_ms", "p25_ms", "p50_ms", "p75_ms", "p90_ms", "p99_ms", "min_ms", "max_ms",
+    "coverage_n", "coverage_share", "committed_only",
 )
 
 
@@ -71,8 +79,15 @@ def nearest_rank(sorted_vals, p):
     return sorted_vals[k - 1]
 
 
+def _text(value):
+    """A join key as it is: text, or None. Anything else raises ValueError."""
+    if value is not None and not isinstance(value, str):
+        raise ValueError("a join key is not text")
+    return value
+
+
 def _order_cloid(order, out):
-    if isinstance(order, dict) and isinstance(order.get("c"), str):
+    if isinstance(order, dict) and _text(order.get("c")):
         out.append(order["c"])
 
 
@@ -95,19 +110,20 @@ def _order_cloids(action, out):
 
 
 def mempool_keys(line):
-    """(cloids, hash, identity) of one mempool line, or None if it is not JSON.
+    """(cloids, hash, identity) of one mempool line, or None if it is not JSON
+    or a key in it is not text.
 
     The identity (hash, else signature) tells two transactions apart; only the
     hash can be looked up on the committed side."""
     try:
         rec = json.loads(line)
-    except ValueError:
+        if not isinstance(rec, dict):
+            return None
+        cloids = []
+        _order_cloids(rec.get("action"), cloids)
+        h = ident = _text(rec.get("hash") or rec.get("tx_hash"))
+    except (ValueError, RecursionError):
         return None
-    if not isinstance(rec, dict):
-        return None
-    cloids = []
-    _order_cloids(rec.get("action"), cloids)
-    h = ident = rec.get("hash") or rec.get("tx_hash")
     if not h:
         sig = rec.get("signature")
         if isinstance(sig, dict) and "r" in sig and "s" in sig:
@@ -125,28 +141,33 @@ def is_placement(ev, order):
         return False
     if status in ("filled", "rejected"):
         time, placed_ms = ev.get("time"), order.get("timestamp")
-        ns = parse_iso_ns(time.encode()) if isinstance(time, str) else None
+        ns = parse_iso_ns(time.encode(errors="replace")) if isinstance(time, str) else None
         return ns is not None and ns // 1_000_000 == placed_ms
     return None
 
 
 def committed_events(line):
     """Return [(cloid, oid, hash, placement, status)] for the events of one
-    committed line, or None when the line has no `events` list (not the layout we expect)."""
+    committed line, with None for a malformed event, or None when the line has
+    no `events` list (not the layout we expect)."""
     try:
         rec = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     events = rec.get("events") if isinstance(rec, dict) else None
     if not isinstance(events, list):
         return None
     out = []
     for ev in events:
-        if not isinstance(ev, dict):
-            continue
-        order = ev.get("order") if isinstance(ev.get("order"), dict) else {}
-        out.append((order.get("cloid"), order.get("oid"), ev.get("hash"),
-                    is_placement(ev, order), ev.get("status")))
+        order = ev.get("order") if isinstance(ev, dict) else None
+        order = order if isinstance(order, dict) else {}
+        try:
+            if not isinstance(ev, dict) or isinstance(order.get("oid"), (dict, list)):
+                raise ValueError("not an event we can use")
+            out.append((_text(order.get("cloid")), order.get("oid"), _text(ev.get("hash")),
+                        is_placement(ev, order), ev.get("status")))
+        except ValueError:
+            out.append(None)
     return out
 
 
@@ -161,7 +182,7 @@ def stamped_rows(paths, counters):
                 yield int(parts[0]), parts[2]
 
 
-def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
+def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0, max_behind_s=5.0):
     counters = {"bad_rows": 0, "unkeyed_records": 0, "committed_unrecognised": 0}
 
     # mempool side: one item per (record, cloid), or per record when it has no cloid
@@ -189,7 +210,8 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
     reused = {c for c, ids in rec_ids.items() if len(ids) > 1}
 
     # committed side: stamp of the placement per cloid, first stamp per hash
-    c_by_cloid, c_by_hash, oids = {}, {}, {}
+    c_by_cloid, c_by_hash = {}, {}
+    oids = {}  # cloid -> oids it was placed with, or had in an event we do not know
     not_timed = set()  # cloids seen in an event that is not a placement
     unknown_status = {}
     recognised = False
@@ -202,15 +224,20 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
             counters["committed_unrecognised"] += 1
             continue
         recognised = True
-        for cloid, oid, h, placement, status in events:
+        for event in events:
+            if event is None:
+                counters["bad_rows"] += 1
+                continue
+            cloid, oid, h, placement, status = event
             if placement is None:
                 unknown_status[str(status)] = unknown_status.get(str(status), 0) + 1
+            if cloid and placement is not False:
+                oids.setdefault(cloid, set()).add(oid)
             if cloid and not placement:
                 not_timed.add(cloid)
             elif cloid:
                 if cloid not in c_by_cloid or mono < c_by_cloid[cloid]:
                     c_by_cloid[cloid] = mono
-                oids.setdefault(cloid, set()).add(oid)
             if h and (h not in c_by_hash or mono < c_by_hash[h]):
                 c_by_hash[h] = mono
     reused |= {c for c, o in oids.items() if len(o) > 1}
@@ -225,8 +252,9 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
         if k not in first or mono < first[k][1]:
             first[k] = (h, mono)
 
+    max_behind_ns = int(max_behind_s * 1e9)
     leads = []
-    stat = dict.fromkeys(("considered", "skipped_start", "unresolved_at_end", "never_landed",
+    stat = dict.fromkeys(("considered", "stale_match", "skipped_start", "unresolved_at_end", "never_landed",
                           "seen_not_timed", "hash_unmatched", "orders", "by_cloid", "by_hash"), 0)
     mempool_first_by_cloid = {}
     for (key, _ident), (h, mono) in first.items():
@@ -237,11 +265,14 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
         if mono < skip_until:
             stat["skipped_start"] += 1
             continue
-        landed = None
-        if key[0] == "c" and key[1] in c_by_cloid:
-            landed, via = c_by_cloid[key[1]], "by_cloid"
-        elif h and h in c_by_hash:
-            landed, via = c_by_hash[h], "by_hash"
+        landed = c_by_cloid.get(key[1]) if key[0] == "c" else None
+        via = "by_cloid"
+        stale = landed is not None and mono - landed > max_behind_ns
+        if (landed is None or stale) and h and h in c_by_hash:
+            landed, via, stale = c_by_hash[h], "by_hash", False
+        if stale:
+            stat["stale_match"] += 1
+            continue
         if landed is not None:
             stat[via] += 1
             leads.append((landed - mono) / 1e6)
@@ -257,12 +288,15 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
         stat["orders"] += key[0] == "c"
 
     leads.sort()
-    cov_n = cov_hit = 0
+    cov_n = cov_hit = committed_only = 0
     for cloid, c_mono in c_by_cloid.items():
         if cloid in reused or (skip_until is not None and not skip_until <= c_mono <= t_last):
             continue
         cov_n += 1
-        if mempool_first_by_cloid.get(cloid, c_mono) < c_mono:
+        m_mono = mempool_first_by_cloid.get(cloid)
+        if m_mono is None or m_mono - c_mono > max_behind_ns:
+            committed_only += 1
+        elif m_mono < c_mono:
             cov_hit += 1
 
     def share(a, b):
@@ -272,6 +306,7 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
     return {
         "items": stat["considered"],
         "reused_ids": len(reused),
+        "stale_match": stat["stale_match"],
         "skipped_start": stat["skipped_start"],
         "unresolved_at_end": stat["unresolved_at_end"],
         "unkeyed_records": counters["unkeyed_records"],
@@ -288,13 +323,16 @@ def join_files(mempool_paths, committed_paths, skip_first_s=5.0, grace_s=10.0):
         "committed_first": neg,
         "committed_first_share": share(neg, len(leads)),
         "p10_ms": nearest_rank(leads, 10),
+        "p25_ms": nearest_rank(leads, 25),
         "p50_ms": nearest_rank(leads, 50),
+        "p75_ms": nearest_rank(leads, 75),
         "p90_ms": nearest_rank(leads, 90),
         "p99_ms": nearest_rank(leads, 99),
         "min_ms": leads[0] if leads else None,
         "max_ms": leads[-1] if leads else None,
         "coverage_n": cov_n,
         "coverage_share": share(cov_hit, cov_n),
+        "committed_only": committed_only,
     }
 
 
@@ -304,9 +342,15 @@ def main(argv=None):
     ap.add_argument("--committed", nargs="+", required=True, help="stamped committed file(s)")
     ap.add_argument("--skip-first-s", type=float, default=5.0)
     ap.add_argument("--grace-s", type=float, default=10.0)
+    ap.add_argument("--max-behind-s", type=float, default=5.0,
+                    help="a committed line this much older than the mempool record is another order")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
-    r = join_files(a.mempool, a.committed, a.skip_first_s, a.grace_s)
+    r = join_files(a.mempool, a.committed, a.skip_first_s, a.grace_s, a.max_behind_s)
+    unknown = r["committed_unknown_status"]
+    if unknown:
+        print("join_mempool: %d committed events have a status outside the known list and time no order: %s"
+              % (sum(unknown.values()), unknown), file=sys.stderr)
     if a.json:
         print(json.dumps(r, sort_keys=True))
     else:
