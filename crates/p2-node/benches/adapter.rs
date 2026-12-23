@@ -78,6 +78,7 @@ fn adapter(c: &mut Criterion) {
             coin: format!("C{asset}"),
             px_decimals: 1,
             sz_decimals: 3,
+            usdc_quote: false,
         })
         .collect();
     let mut g = c.benchmark_group("adapter");
