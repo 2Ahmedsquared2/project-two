@@ -34,16 +34,17 @@ fn leg(asset: u64, bid: bool, px: u64, sz: &str, tif: &str, cloid: u64) -> Value
         "t": {"limit": {"tif": tif}}, "c": format!("{cloid:#034x}")})
 }
 
-/// Quote two orders, cancel them by cloid, take one lot: the book is then
-/// as it was, but for the taken lot.
+/// Quote two orders, cancel them by cloid, take a little: the book is then
+/// as it was, but for what was taken. Values are over native's $10 minimum,
+/// and $20 for the taker, whose book has no reference price.
 fn turn(k: u64) -> (String, [Value; 3]) {
     let asset = k % u64::from(ASSETS);
     let away = k % 20;
     let (bid, ask, take) = (3 * k + 1, 3 * k + 2, 3 * k + 3);
     let order = |legs: Value| json!({"type": "order", "orders": legs, "grouping": "na"});
     let quotes = json!([
-        leg(asset, true, 999 - away, "0.01", "Alo", bid),
-        leg(asset, false, 1001 + away, "0.01", "Alo", ask),
+        leg(asset, true, 999 - away, "0.02", "Alo", bid),
+        leg(asset, false, 1001 + away, "0.02", "Alo", ask),
     ]);
     let cloid = |c: u64| json!({"asset": asset, "cloid": format!("{c:#034x}")});
     (
@@ -51,7 +52,7 @@ fn turn(k: u64) -> (String, [Value; 3]) {
         [
             order(quotes),
             json!({"type": "cancelByCloid", "cancels": [cloid(bid), cloid(ask)]}),
-            order(json!([leg(asset, true, 1200, "0.001", "Ioc", take)])),
+            order(json!([leg(asset, true, 1200, "0.02", "Ioc", take)])),
         ],
     )
 }
@@ -97,6 +98,9 @@ fn adapter(c: &mut Criterion) {
         let turns: Vec<_> = (0..n.div_ceil(3)).map(turn).collect();
         let actions = block(&turns);
         let bundles = vec![3; turns.len()];
+        let first = format!("{:?}", run(&mut e, &actions, &bundles).results);
+        assert!(!first.contains("error"), "a leg was refused");
+        assert!(first.contains("resting") && first.contains("filled"));
         g.throughput(Throughput::Elements(u64::try_from(actions.len()).unwrap()));
         g.bench_function(name, |b| {
             b.iter(|| {
