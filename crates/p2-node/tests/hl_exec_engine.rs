@@ -745,13 +745,25 @@ fn always_place_modify_of_a_missing_order_is_unsupported() {
     }
 }
 
+/// Native cancels the old order before it places the new one: of the old orders
+/// of post-only refusals in blocks 1256340000..=1256359999, 0 were later seen
+/// alive and 258 gone. Every order here is worth over $10, or none would rest.
 #[test]
 fn modify_into_a_crossing_alo_removes_the_old_order() {
     let mut e = engine();
-    run(&mut e, B, &order(false, "101", "0.01", "Gtc"));
-    run(&mut e, B, &order(true, "99", "0.01", "Gtc"));
-    run(&mut e, A, &order(true, "98", "0.01", "Gtc"));
-    let (_, d) = run(&mut e, A, &modify(&json!(2), "101", "0.01", "Alo"));
+    run(&mut e, B, &order(false, "101000", "0.01", "Gtc"));
+    run(&mut e, B, &order(true, "99000", "0.01", "Gtc"));
+    let (r, _) = run(&mut e, A, &order(true, "98000", "0.01", "Gtc"));
+    assert_eq!(r, statuses(&json!([{"resting":{"oid":2}}])));
+    let (r, d) = run(&mut e, A, &modify(&json!(2), "101000", "0.01", "Alo"));
+    let ActionResult::Response(r) = r else {
+        panic!("{r:?}")
+    };
+    let text = r["response"].as_str().unwrap();
+    assert!(
+        text.starts_with("Error placing new order during modify: Post only"),
+        "{text}"
+    );
     assert_eq!(d.len(), 1);
     assert_eq!((d[0].oid, &d[0].raw_book_diff), (2, &DiffKind::Remove));
 }
