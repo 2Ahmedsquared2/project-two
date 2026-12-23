@@ -72,7 +72,7 @@ pub struct OrderReq {
     pub px: Px,
     /// Size in lots.
     pub sz: Sz,
-    /// Reduce-only flag. Needs position state: such a leg is answered
+    /// Reduce-only flag. Without known positions such a leg is answered
     /// [`OrderStatus::Unsupported`] and not placed.
     pub reduce_only: bool,
     /// Time in force.
@@ -155,6 +155,14 @@ pub enum UserAction<'a> {
     /// Applied at the action's place in the block and answered unsupported:
     /// the action does more than this.
     ReferencePrices(&'a [(Asset, Option<Sz>)]),
+    /// Orders without an answer that take their oids all the same.
+    SpendOids {
+        /// How many.
+        legs: u32,
+        /// Whether native runs the action after the cancels: it has a leg
+        /// that is not ALO.
+        taker: bool,
+    },
     /// `noop`: changes nothing in the modelled state.
     Noop,
     /// Any action the engine does not model (its `type` string).
@@ -188,6 +196,9 @@ pub enum RejectReason {
     /// A resting order worth less than native's minimum ([`MinValue`]):
     /// "Order must have minimum value of $10." It has taken its oid.
     MinValue,
+    /// Reduce-only with no position on the other side: native's "Reduce only
+    /// order would increase position." It has taken its oid.
+    ReduceOnlyIncrease,
     /// Cancel of an order that is not resting (or not this user's): native's
     /// "Order was never placed, already canceled, or filled."
     UnknownOrder,

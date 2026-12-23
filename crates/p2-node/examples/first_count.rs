@@ -10,9 +10,11 @@ use std::io::{BufRead, BufReader, Write};
 
 use hl_node_convert::node::{BlockBatches, BookDiff};
 use hl_node_convert::snapshot::L4Snapshot;
+use p2_node::accounts::NativeFill;
 use p2_node::engine::{bundle_lens, ActionResult, BlockOutcome, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, FillText, HlExecEngine, NextOid};
 use p2_node::replay::{compare, ReplayBlock};
+use serde::Deserialize;
 use serde_json::Value;
 
 type Err = Box<dyn std::error::Error>;
@@ -636,19 +638,23 @@ fn start_group(pairs: &[(u64, u64)], no_cause: bool, book_wrong: bool) -> (&'sta
     (group, at_first)
 }
 
-/// Native's matches of block `h`, the next line of its fills file, and the
-/// users in them.
+/// Native's matches of block `h`, the next line of its fills file, and
+/// each side of them.
 fn next_fills(
     lines: &mut impl Iterator<Item = std::io::Result<String>>,
     h: u64,
-) -> Result<(Vec<Option<FillText>>, Vec<String>), Err> {
+) -> Result<(Vec<Option<FillText>>, Vec<NativeFill>), Err> {
     let v: Value = serde_json::from_str(&lines.next().ok_or("fills ended")??)?;
     if v["block_number"].as_u64() != Some(h) {
         return Err(format!("fills at {} for block {h}", v["block_number"]).into());
     }
-    let users = v["events"].as_array().into_iter().flatten();
-    let users = users.filter_map(|x| x[0].as_str().map(str::to_owned));
-    Ok((native_fills(&v), users.collect()))
+    let mut sides = Vec::new();
+    for x in v["events"].as_array().into_iter().flatten() {
+        let mut f = NativeFill::deserialize(&x[1])?;
+        x[0].as_str().unwrap_or_default().clone_into(&mut f.user);
+        sides.push(f);
+    }
+    Ok((native_fills(&v), sides))
 }
 
 /// The files and switches of one pass.
@@ -690,9 +696,9 @@ impl<W: Write> Pass<W> {
         let ours = e.last_fills();
         let mut fills = "not compared";
         let mut native = Vec::new();
-        let mut traders = Vec::new();
+        let mut sides = Vec::new();
         if let Some(lines) = self.fills.as_mut() {
-            (native, traders) = next_fills(lines, h)?;
+            (native, sides) = next_fills(lines, h)?;
             let same = native.iter().map(Option::as_ref).eq(ours.iter().map(Some));
             fills = if same { "fills equal" } else { "fills differ" };
         }
@@ -731,7 +737,7 @@ impl<W: Write> Pass<W> {
         if !equal {
             e.resync_block(rb, &out);
             if self.fills.is_some() {
-                e.learn_traders(traders.iter().map(String::as_str));
+                e.learn_fills(&sides);
             }
             if let Some(why) = &e.last_resync_error {
                 writeln!(self.tsv, "{h}\tcorrection failed\t{why}")?;

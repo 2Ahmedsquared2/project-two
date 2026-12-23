@@ -51,7 +51,7 @@
 //! The next oid is an estimate when native's last legs print none; the next
 //! block's oids then differ, which is a miss, never a false match.
 
-use crate::accounts::{AccountSeed, Accounts, TimerAnswer};
+use crate::accounts::{AccountSeed, Accounts, NativeFill, TimerAnswer};
 use hl_exec::{
     Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, MinValue, ModifyReq, Oid,
     OrderRef, OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, Undecided,
@@ -88,6 +88,11 @@ pub struct AssetGrid {
 impl AssetGrid {
     fn is_spot(&self) -> bool {
         (10_000..100_000).contains(&self.asset)
+    }
+
+    /// Neither a spot pair nor an outcome market.
+    fn is_perp(&self) -> bool {
+        self.asset < 100_000_000 && !self.is_spot()
     }
 
     /// `dollars` in this asset's ticks times lots. Saturating is exact enough:
@@ -218,7 +223,11 @@ enum Plan {
     References(Vec<(Asset, Option<Sz>)>),
     /// An `order` with no answer for the reason named: its legs only spend
     /// their oids.
-    OidsOnly(User, Vec<OrderReq>, &'static str),
+    OidsOnly {
+        legs: u32,
+        taker: bool,
+        why: &'static str,
+    },
     /// `scheduleCancel`, with the time it is due.
     Timer(User, Option<u64>),
     Noop,
@@ -229,7 +238,11 @@ impl Plan {
     /// What the engine is given for it.
     fn typed(&self) -> hl_exec::UserAction<'_> {
         match self {
-            Plan::Order(u, l) | Plan::OidsOnly(u, l, _) => hl_exec::UserAction::Order {
+            Plan::OidsOnly { legs, taker, .. } => hl_exec::UserAction::SpendOids {
+                legs: *legs,
+                taker: *taker,
+            },
+            Plan::Order(u, l) => hl_exec::UserAction::Order {
                 user: *u,
                 orders: l,
             },
@@ -339,14 +352,49 @@ impl HlExecEngine {
             let user = parse_user(user).ok_or("a volume's address does not parse")?;
             self.accounts.set_volume(user, *cents);
         }
+        for (user, coin, lots) in &seed.positions {
+            let user = parse_user(user).ok_or("a position's address does not parse")?;
+            let g = self.grid_by_coin(coin).filter(|g| g.is_perp());
+            let asset = g.ok_or_else(|| format!("no perp {coin}"))?.asset;
+            if !self.inner.set_position(user, asset, *lots) {
+                return Err(format!("no room for a position on {coin}"));
+            }
+        }
+        for user in &seed.users {
+            let user = parse_user(user).ok_or("a user's address does not parse")?;
+            self.inner.set_positions_known(user, true);
+        }
         Ok(())
     }
 
-    /// Who traded in native's block, after [`Engine::resync_block`]. Without
-    /// this call every account may have.
-    pub fn learn_traders<'a>(&mut self, users: impl IntoIterator<Item = &'a str>) {
+    /// Native's fills of the block, in order, after [`Engine::resync_block`].
+    /// Without this call every account may have traded.
+    pub fn learn_fills(&mut self, fills: &[NativeFill]) {
         self.accounts
-            .traders(users.into_iter().filter_map(parse_user));
+            .traders(fills.iter().filter_map(|f| parse_user(&f.user)));
+        for f in fills {
+            let Some(user) = parse_user(&f.user) else {
+                self.inner.forget_positions();
+                return;
+            };
+            let after = self.grid_by_coin(&f.coin).and_then(|g| {
+                if !g.is_perp() {
+                    return None;
+                }
+                let lots = |s: &str| i64::try_from(lots_of(s, g)?).ok();
+                let start = match f.start_position.strip_prefix('-') {
+                    Some(s) => -lots(s)?,
+                    None => lots(&f.start_position)?,
+                };
+                let sz = lots(&f.sz)?;
+                let sz = if f.side == "B" { sz } else { -sz };
+                Some((g.asset, start.checked_add(sz)?))
+            });
+            let set = after.is_some_and(|(a, lots)| self.inner.set_position(user, a, lots));
+            if !set && self.grid_by_coin(&f.coin).is_none_or(AssetGrid::is_perp) {
+                self.inner.set_positions_known(user, false);
+            }
+        }
     }
 
     /// `fills`: this block's, because they add to the volume that is printed.
@@ -528,10 +576,13 @@ impl HlExecEngine {
         } else {
             return Plan::Order(user, out);
         };
-        for l in &mut out {
-            l.reduce_only = true;
+        // A leg off the grid takes none.
+        let spent = out.iter().filter(|l| l.pre_reject.is_none());
+        Plan::OidsOnly {
+            legs: u32::try_from(spent.count()).unwrap_or(u32::MAX),
+            taker: out.iter().any(|l| l.tif != Tif::Alo),
+            why,
         }
-        Plan::OidsOnly(user, out, why)
     }
 
     fn plan(&self, a: &UserAction<'_>) -> Plan {
@@ -661,7 +712,9 @@ impl HlExecEngine {
     fn leg(&self, o: &Value, priority: u64, ctx: Ctx) -> Option<OrderReq> {
         let asset = u32::try_from(o.get("a")?.as_u64()?).ok()?;
         let g = self.grid(asset)?;
-        if o.get("r")?.as_bool()? {
+        let reduce_only = o.get("r")?.as_bool()?;
+        // Recorded on perps only.
+        if reduce_only && !g.is_perp() {
             return None;
         }
         let tif = match o.get("t")?.get("limit")?.get("tif")?.as_str()? {
@@ -683,6 +736,9 @@ impl HlExecEngine {
             // Never recorded.
             _ => return None,
         };
+        if reduce_only && pre_reject == Some(RejectReason::ZeroSize) {
+            return None;
+        }
         let (px, sz) = (px.unwrap_or(0), sz.unwrap_or(0));
         // Native would print it as a double that may stand for another size.
         if sz >= SIZE_LIMIT {
@@ -701,7 +757,7 @@ impl HlExecEngine {
             },
             px: Px(px),
             sz: Sz(sz),
-            reduce_only: false,
+            reduce_only,
             tif,
             cloid,
             priority,
@@ -728,7 +784,7 @@ impl HlExecEngine {
         let leg = self.leg(&plain, 0, Ctx::Order)?;
         leg.pre_reject.is_none().then_some(OrderReq {
             reduce_only: o.get("r")?.as_bool()?,
-            tif: if trigger { Tif::Other } else { leg.tif },
+            tif: Tif::Other,
             ..leg
         })
     }
@@ -1313,7 +1369,9 @@ impl HlExecEngine {
     /// Notes the block's first oid and reads its actions.
     fn begin(&mut self, actions: &[UserAction<'_>]) -> Vec<Plan> {
         self.block_start_oid = self.inner.next_oid().0;
-        self.accounts.begin();
+        if self.accounts.begin() {
+            self.inner.forget_positions();
+        }
         self.forgotten = Some(Vec::new());
         for a in actions {
             self.forget_approvals(a);
@@ -1347,9 +1405,8 @@ impl HlExecEngine {
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(i).copied().unwrap_or_default();
             let st = out.statuses_of(i);
-            if let (Plan::OidsOnly(_, legs, why), false) = (p, r.expired) {
-                *self.undecided.entry(why).or_default() +=
-                    u64::try_from(legs.len()).unwrap_or(u64::MAX);
+            if let (Plan::OidsOnly { legs, why, .. }, false) = (p, r.expired) {
+                *self.undecided.entry(why).or_default() += u64::from(*legs);
             }
             let legs_n = match p {
                 Plan::Order(_, l) => l.len(),
@@ -1372,7 +1429,7 @@ impl HlExecEngine {
                 Plan::Modify(_, legs, _) if self.flag_in_doubt(legs) => None,
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
-                Plan::References(_) | Plan::OidsOnly(..) | Plan::Unsupported => None,
+                Plan::References(_) | Plan::OidsOnly { .. } | Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
                     .iter()
                     .zip(st)
@@ -1620,7 +1677,13 @@ impl HlExecEngine {
         for d in native_diffs {
             match d.raw_book_diff {
                 DiffKind::New { .. } => match placed.get(&d.oid) {
-                    None => drop(self.unexplained.insert(d.oid)),
+                    None => {
+                        self.unexplained.insert(d.oid);
+                        // It may be reduce-only: what fits the position is unknown.
+                        if let Some(user) = parse_user(&d.user) {
+                            self.inner.set_positions_known(user, false);
+                        }
+                    }
                     Some(p) if p.prio.is_none() => drop(self.prio_unknown.insert(d.oid)),
                     Some(_) => {}
                 },
@@ -1776,6 +1839,9 @@ fn static_refusal(r: RejectReason, asset: Asset) -> Option<String> {
             "Price must be divisible by tick size. asset={asset}"
         )),
         RejectReason::ZeroSize => Some(ZERO_SIZE.into()),
+        RejectReason::ReduceOnlyIncrease => Some(format!(
+            "Reduce only order would increase position. asset={asset}"
+        )),
         _ => None,
     }
 }

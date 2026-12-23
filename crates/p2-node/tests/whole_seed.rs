@@ -4,9 +4,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use hl_block::decode_block;
-use hl_node_convert::node::BookDiff;
+use hl_node_convert::node::{BookDiff, DiffKind};
 use hl_node_convert::snapshot::L4Snapshot;
-use p2_node::accounts::AccountSeed;
+use p2_node::accounts::{AccountSeed, NativeFill};
 use p2_node::engine::{bundle_lens, ActionResult, BlockOutcome, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
 use p2_node::replay::ReplayBlock;
@@ -642,6 +642,13 @@ fn a_size_two_doubles_share_is_not_read() {
     }
 }
 
+fn fill(user: &str, start: &str, side: &str, sz: &str) -> NativeFill {
+    let f = json!({"coin":"BTC","side":side,"sz":sz,"startPosition":start});
+    let mut f: NativeFill = serde_json::from_value(f).unwrap();
+    f.user = user.into();
+    f
+}
+
 /// Answers to A's `scheduleCancel` of `lead` ms from now, with the volume
 /// `cents` in the seed.
 fn timer(e: &mut HlExecEngine, height: u64, lead: Option<u64>) -> ActionResult {
@@ -721,7 +728,8 @@ fn a_correction_needs_natives_fills_for_the_volume() {
         let out = run(e, &b);
         e.resync_block(&b, &out);
         if let Some(t) = traders {
-            e.learn_traders(t);
+            let fills: Vec<NativeFill> = t.iter().map(|u| fill(u, "0.0", "B", "1.0")).collect();
+            e.learn_fills(&fills);
         }
         let after = timer(e, 12, Some(60_000));
         assert_eq!(after != ActionResult::Unsupported, known);
@@ -740,4 +748,93 @@ fn an_account_seed_of_another_height_is_refused() {
     assert!(e.seed_accounts(&s).is_ok());
     s.volume_cents = vec![("no address".into(), 1)];
     assert!(e.seed_accounts(&s).is_err());
+}
+
+/// A is short 3.0 (30 lots) unless `users` leaves it out.
+fn with_position(users: &Value) -> HlExecEngine {
+    let mut e = seeded(&json!([bid(B, 1, &json!({}))]), 5);
+    let seed = json!({"height":10,"users":users,"positions":[[A,"BTC",-30]]});
+    let seed: AccountSeed = serde_json::from_value(seed).unwrap();
+    e.seed_accounts(&seed).unwrap();
+    e
+}
+
+fn reduce(px: &str, sz: &str, tif: &str) -> Value {
+    let mut o = order(true, tif, None);
+    o["p"] = px.into();
+    o["s"] = sz.into();
+    o["r"] = true.into();
+    orders(&[o], &json!("na"))
+}
+
+fn answer(e: &mut HlExecEngine, height: u64, act: Value) -> (ActionResult, Vec<BookDiff>) {
+    let mut out = run(e, &block(height, &[(A, act, refused())], &json!([])));
+    (out.results.remove(0), out.book_diffs)
+}
+
+/// Cut to the position; the text of the refusal is recorded.
+#[test]
+fn a_reduce_only_order_follows_the_position() {
+    let e = &mut with_position(&json!([A]));
+    let (r, d) = answer(e, 11, reduce("99", "5", "Alo"));
+    assert!(matches!(r, ActionResult::Response(_)));
+    let native: Vec<BookDiff> = serde_json::from_value(json!([{"user":A,"oid":5,"coin":"BTC",
+        "px":"99.0","side":"B","raw_book_diff":{"new":{"sz":"3.0"}}}]))
+    .unwrap();
+    assert_eq!(d, native);
+    // The other way there is nothing to reduce.
+    let mut sell = reduce("101", "5", "Gtc");
+    sell["orders"][0]["b"] = false.into();
+    let text = "Reduce only order would increase position. asset=0";
+    let expect = ActionResult::Response(statuses("order", &json!([{"error":text}])));
+    assert_eq!(answer(e, 12, sell), (expect, vec![]));
+}
+
+/// No position known: no answer, whatever the rest of the state says.
+#[test]
+fn a_reduce_only_order_of_an_unknown_account_has_no_answer() {
+    let e = &mut with_position(&json!([]));
+    let (r, d) = answer(e, 11, reduce("99", "1", "Alo"));
+    assert_eq!((r, d), (ActionResult::Unsupported, vec![]));
+}
+
+/// After a correction the position is native's: the fill's start and size.
+/// Without the fills it is unknown, for everyone.
+#[test]
+fn a_correction_takes_the_position_from_natives_fills() {
+    for (fills, rests) in [
+        (Some(vec![fill(A, "-3.0", "B", "1.0")]), Some("2.0")),
+        (Some(vec![fill(A, "-3.0", "A", "1.0")]), Some("4.0")),
+        (Some(vec![fill(B, "0.0", "A", "1.0")]), Some("3.0")),
+        (Some(vec![fill(A, "what", "B", "1.0")]), None),
+        (None, None),
+    ] {
+        let e = &mut with_position(&json!([A]));
+        let b = block(11, &[], &json!([]));
+        let out = run(e, &b);
+        e.resync_block(&b, &out);
+        if let Some(f) = &fills {
+            e.learn_fills(f);
+        }
+        let (r, d) = answer(e, 12, reduce("99", "9", "Alo"));
+        assert_eq!(r != ActionResult::Unsupported, rests.is_some());
+        let sz = d.first().map(|d| match &d.raw_book_diff {
+            DiffKind::New { sz, .. } => sz.as_str(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(sz, rests);
+    }
+}
+
+/// An order that rests without an action to explain it may be reduce-only,
+/// so what still fits the position is unknown.
+#[test]
+fn an_unexplained_order_makes_the_reduce_only_answer_unknown() {
+    let e = &mut with_position(&json!([A]));
+    let b = block(11, &[], &json!([new_diff(A, 3, "1.0")]));
+    let out = run(e, &b);
+    e.resync_block(&b, &out);
+    e.learn_fills(&[]);
+    let (r, _) = answer(e, 12, reduce("99", "1", "Alo"));
+    assert_eq!(r, ActionResult::Unsupported);
 }
