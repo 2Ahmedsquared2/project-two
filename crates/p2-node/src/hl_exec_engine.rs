@@ -1167,11 +1167,11 @@ impl HlExecEngine {
                 ActionResult::Response(v) => list(v),
                 ActionResult::Unsupported => Vec::new(),
             };
-            for (i, n) in native.iter().enumerate() {
-                let Some(n) = *n else { continue };
-                next = next.max(n.saturating_add(1));
-                if let Some(Some(o)) = ours.get(i) {
-                    last = last.max(Some((n, *o)));
+            for (i, theirs) in native.iter().enumerate() {
+                let Some(theirs) = *theirs else { continue };
+                next = next.max(theirs.saturating_add(1));
+                if let Some(Some(our)) = ours.get(i) {
+                    last = last.max(Some((theirs, *our)));
                 }
             }
         }
@@ -1193,17 +1193,17 @@ impl HlExecEngine {
                 self.resync_errors += 1;
                 return;
             };
-            let sz = |s: &str| parse_printed(s, g.sz_decimals).map(Sz);
+            let size = |s: &str| parse_printed(s, g.sz_decimals).map(Sz);
             let kind = match &d.raw_book_diff {
                 DiffKind::New {
                     sz: s,
                     insert_before,
-                } => sz(s).map(|s| XDiff::New {
+                } => size(s).map(|s| XDiff::New {
                     sz: s,
                     insert_before: insert_before.map(Oid),
                 }),
-                DiffKind::Update { orig_sz, new_sz } => sz(orig_sz)
-                    .zip(sz(new_sz))
+                DiffKind::Update { orig_sz, new_sz } => size(orig_sz)
+                    .zip(size(new_sz))
                     .map(|(o, n)| XDiff::Update { orig: o, new: n }),
                 DiffKind::Remove => Some(XDiff::Remove),
             };
@@ -1442,18 +1442,12 @@ fn fixed(s: &str, dec: u32) -> Result<u64, BadNumber> {
 /// digits stay.
 fn fmt_fixed(v: u64, dec: u32, whole_dot0: bool) -> String {
     let p = 10u64.pow(dec);
-    let (w, f) = (v / p, v % p);
+    let (mut w, mut f, mut width) = (v / p, v % p, dec);
     if w >= 1 << 18 && f != 0 && v <= 1 << 53 {
-        #[allow(clippy::cast_precision_loss)]
-        let s = format!("{:.10}", v as f64 / p as f64);
-        let s = s.trim_end_matches('0');
-        return match s.strip_suffix('.') {
-            Some(whole) if !whole_dot0 => whole.to_owned(),
-            Some(whole) => format!("{whole}.0"),
-            None => s.to_owned(),
-        };
+        (w, f) = double_at_10_decimals(v, p);
+        width = 10;
     }
-    let f = format!("{f:0width$}", width = usize::try_from(dec).unwrap_or(0));
+    let f = format!("{f:0width$}", width = usize::try_from(width).unwrap_or(0));
     let f = f.trim_end_matches('0');
     if !f.is_empty() {
         format!("{w}.{f}")
@@ -1462,6 +1456,23 @@ fn fmt_fixed(v: u64, dec: u32, whole_dot0: bool) -> String {
     } else {
         w.to_string()
     }
+}
+
+/// The nearest double to `v / p`, rounded to 10 decimals: its whole part and
+/// its ten decimals. In integers: `v / p` is scaled by a power of two until it
+/// has 53 bits, as a double holds it. For `v <= 2^53` and a whole part of at
+/// least 2^18, so the scale is at most 2^34 and nothing overflows.
+fn double_at_10_decimals(v: u64, p: u64) -> (u64, u64) {
+    const TEN: u128 = 10_000_000_000;
+    let half_even = |n: u128, d: u128| {
+        let (q, rest) = (n / d, n % d);
+        q + u128::from(rest * 2 > d || (rest * 2 == d && q % 2 == 1))
+    };
+    let scale = 52_u32.saturating_sub((v / p).max(1).ilog2());
+    let mantissa = half_even(u128::from(v) << scale, u128::from(p));
+    let n = half_even(mantissa * TEN, 1 << scale);
+    let part = |x: u128| u64::try_from(x).unwrap_or(u64::MAX);
+    (part(n / TEN), part(n % TEN))
 }
 
 fn parse_user(s: &str) -> Option<User> {
@@ -1494,6 +1505,29 @@ fn parse_cloid(s: &str) -> Option<Cloid> {
 #[cfg(test)]
 mod tests {
     use super::{fmt_fixed, parse_fixed};
+
+    /// The first three are native's own; the others are Python's
+    /// `format(v / 10**d, ".10f")`, zeros cut.
+    #[test]
+    fn a_large_size_prints_as_the_nearest_double() {
+        for (v, dec, text) in [
+            (37483017, 1, "3748301.7000000002"),
+            (486655512, 2, "4866555.1200000001"),
+            (62169723, 1, "6216972.2999999998"),
+            (7888645623307976, 4, "788864562330.7976074219"),
+            (4877469848102872, 3, "4877469848102.8720703125"),
+            (2556620760762869, 5, "25566207607.6286888123"),
+            (681625957971229, 2, "6816259579712.2900390625"),
+            (1926388529666422, 7, "192638852.9666422009"),
+            (5104375769413323, 1, "510437576941332.3125"),
+            (6178153623611568, 4, "617815362361.1568603516"),
+            (8010401697500206, 3, "8010401697500.2060546875"),
+            (3013780332669910, 3, "3013780332669.91015625"),
+        ] {
+            assert_eq!(super::fmt_fixed(v, dec, true), text);
+            assert_eq!(super::parse_printed(text, dec), Some(v), "{text}");
+        }
+    }
 
     #[test]
     fn fixed_round_trip() {
