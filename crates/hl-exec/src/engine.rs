@@ -266,12 +266,11 @@ impl Engine {
             if e.oids.contains_key(&o.oid) {
                 return Err(LoadError::DuplicateOid(o.oid));
             }
-            // The snapshot's own reduce-only flag is not carried yet.
             let uid = e.accounts.user_id(o.user);
             let uid = uid.map_err(|_| LoadError::Book(o.oid, BookError::CapacityExhausted))?;
             let tag = OwnerTag {
                 uid,
-                reduce_only: false,
+                reduce_only: o.reduce_only,
             };
             let slot = e.books[ix(b)]
                 .rest_tagged(

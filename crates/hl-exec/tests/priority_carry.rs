@@ -88,6 +88,7 @@ fn snapshot_orders_without_priority_are_counted() {
         cloid: None,
         t_ms: 1000,
         prio,
+        reduce_only: false,
     };
     let e = Engine::from_l4_snapshot(
         &[0],

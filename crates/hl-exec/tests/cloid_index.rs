@@ -40,6 +40,7 @@ fn resting(asset: Asset, oid: u64, cloid: u128) -> RestingOrder {
         cloid: Some(Cloid(cloid)),
         t_ms: 0,
         prio: None,
+        reduce_only: false,
     }
 }
 

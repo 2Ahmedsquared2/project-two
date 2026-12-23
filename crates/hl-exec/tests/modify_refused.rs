@@ -34,6 +34,7 @@ fn resting(oid: u64, user: User, side: Side, px: u64, cloid: Option<Cloid>) -> R
         cloid,
         t_ms: 0,
         prio: None,
+        reduce_only: false,
     }
 }
 

@@ -482,7 +482,7 @@ impl Replay {
                     self.first_mismatch = Some(m);
                 }
                 self.resynced += 1;
-                engine.resync(b.height, b.native_diffs());
+                engine.resync_block(b, out);
                 self.resync_errors = engine.resync_errors();
             }
         }

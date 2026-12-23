@@ -561,6 +561,7 @@ fn the_refusals_hold_on_an_engine_built_from_a_snapshot() {
         cloid: None,
         timestamp_ms: Some(1),
         reduce_only: false,
+        priority: None,
     };
     let snap = L4Snapshot {
         height: 5,
