@@ -1,6 +1,7 @@
 //! One untimed pass from native's full state at H: which blocks are equal to native's, and why the rest are not.
 //! Blocks come on stdin. Usage: `first_count GRIDS SEED NEXT_OID DIFFS OUT_TSV [END]`
 //! `FILLS=<file>` also compares native's fills file; `TRACE=n` writes the differences of the first n blocks;
+//! `ACCOUNTS=<file>` seeds account facts (`p2_node::accounts::AccountSeed`).
 //! `CEILING=account` is a diagnostic, not a count: legs native refuses for the account's margin, spot balance, number of
 //! open orders or open interest cap get native's refusal as given, everything else is computed. Never report it as exact.
 //! `AT=h,h,..` writes everything of those blocks. Traces hold user addresses: keep them on the machine.
@@ -635,16 +636,19 @@ fn start_group(pairs: &[(u64, u64)], no_cause: bool, book_wrong: bool) -> (&'sta
     (group, at_first)
 }
 
-/// Native's matches of block `h`, the next line of its fills file.
+/// Native's matches of block `h`, the next line of its fills file, and the
+/// users in them.
 fn next_fills(
     lines: &mut impl Iterator<Item = std::io::Result<String>>,
     h: u64,
-) -> Result<Vec<Option<FillText>>, Err> {
+) -> Result<(Vec<Option<FillText>>, Vec<String>), Err> {
     let v: Value = serde_json::from_str(&lines.next().ok_or("fills ended")??)?;
     if v["block_number"].as_u64() != Some(h) {
         return Err(format!("fills at {} for block {h}", v["block_number"]).into());
     }
-    Ok(native_fills(&v))
+    let users = v["events"].as_array().into_iter().flatten();
+    let users = users.filter_map(|x| x[0].as_str().map(str::to_owned));
+    Ok((native_fills(&v), users.collect()))
 }
 
 /// The files and switches of one pass.
@@ -686,8 +690,9 @@ impl<W: Write> Pass<W> {
         let ours = e.last_fills();
         let mut fills = "not compared";
         let mut native = Vec::new();
+        let mut traders = Vec::new();
         if let Some(lines) = self.fills.as_mut() {
-            native = next_fills(lines, h)?;
+            (native, traders) = next_fills(lines, h)?;
             let same = native.iter().map(Option::as_ref).eq(ours.iter().map(Some));
             fills = if same { "fills equal" } else { "fills differ" };
         }
@@ -725,6 +730,9 @@ impl<W: Write> Pass<W> {
         )?;
         if !equal {
             e.resync_block(rb, &out);
+            if self.fills.is_some() {
+                e.learn_traders(traders.iter().map(String::as_str));
+            }
             if let Some(why) = &e.last_resync_error {
                 writeln!(self.tsv, "{h}\tcorrection failed\t{why}")?;
             }
@@ -748,6 +756,9 @@ fn main() -> Result<(), Err> {
     let (mut e, report) = HlExecEngine::from_snapshot(&grids, &seed, h0, &next)?;
     drop(seed);
     print!("{}", report.to_text());
+    if let Ok(p) = std::env::var("ACCOUNTS") {
+        e.seed_accounts(&serde_json::from_str(&std::fs::read_to_string(p)?)?)?;
+    }
     let open = |p: &str| std::fs::File::open(p).map(BufReader::new);
     let mut diffs = BlockBatches::<_, BookDiff>::new(open(&args[4])?);
     let env = |k: &str| std::env::var(k).ok();

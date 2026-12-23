@@ -51,6 +51,7 @@
 //! The next oid is an estimate when native's last legs print none; the next
 //! block's oids then differ, which is a miss, never a false match.
 
+use crate::accounts::{AccountSeed, Accounts, TimerAnswer};
 use hl_exec::{
     Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, MinValue, ModifyReq, Oid,
     OrderRef, OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, Undecided,
@@ -171,6 +172,9 @@ pub struct HlExecEngine {
     /// Highest approved fee by (user, builder), in the unit of an order's `f`.
     /// A pair that is missing is unknown, not refused.
     approvals: HashMap<(User, User), u64>,
+    accounts: Accounts,
+    /// Height of the snapshot, for [`Self::seed_accounts`].
+    seed_height: Option<u64>,
     /// The approvals this block's approval actions made unknown; `None` when
     /// it cannot be said whose they changed.
     forgotten: Option<Vec<((User, User), u64)>>,
@@ -215,8 +219,33 @@ enum Plan {
     /// An `order` with no answer for the reason named: its legs only spend
     /// their oids.
     OidsOnly(User, Vec<OrderReq>, &'static str),
+    /// `scheduleCancel`, with the time it is due.
+    Timer(User, Option<u64>),
     Noop,
     Unsupported,
+}
+
+impl Plan {
+    /// What the engine is given for it.
+    fn typed(&self) -> hl_exec::UserAction<'_> {
+        match self {
+            Plan::Order(u, l) | Plan::OidsOnly(u, l, _) => hl_exec::UserAction::Order {
+                user: *u,
+                orders: l,
+            },
+            Plan::Cancel(u, c, _) => hl_exec::UserAction::Cancel {
+                user: *u,
+                cancels: c,
+            },
+            Plan::Modify(u, m, _) => hl_exec::UserAction::Modify {
+                user: *u,
+                modifies: m,
+            },
+            Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
+            Plan::Noop | Plan::Timer(..) => hl_exec::UserAction::Noop,
+            Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
+        }
+    }
 }
 
 impl HlExecEngine {
@@ -236,6 +265,8 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            accounts: Accounts::default(),
+            seed_height: None,
             forgotten: None,
         };
         e.set_rules();
@@ -285,6 +316,70 @@ impl HlExecEngine {
     pub fn approve_builder(&mut self, user: &str, builder: &str, max_fee: u64) -> bool {
         let pair = parse_user(user).zip(parse_user(builder));
         pair.map(|p| self.approvals.insert(p, max_fee)).is_some()
+    }
+
+    /// Adds what native's state says of accounts at the snapshot's height.
+    ///
+    /// # Errors
+    /// Another height than the snapshot's, or an address that does not parse;
+    /// then part of `seed` may have been taken.
+    pub fn seed_accounts(&mut self, seed: &AccountSeed) -> Result<(), String> {
+        if self.seed_height != Some(seed.height) {
+            return Err(format!(
+                "accounts are of height {}, the snapshot of {:?}",
+                seed.height, self.seed_height
+            ));
+        }
+        for (user, builder, max) in &seed.approvals {
+            if !self.approve_builder(user, builder, *max) {
+                return Err("an approval's address does not parse".into());
+            }
+        }
+        for (user, cents) in &seed.volume_cents {
+            let user = parse_user(user).ok_or("a volume's address does not parse")?;
+            self.accounts.set_volume(user, *cents);
+        }
+        Ok(())
+    }
+
+    /// Who traded in native's block, after [`Engine::resync_block`]. Without
+    /// this call every account may have.
+    pub fn learn_traders<'a>(&mut self, users: impl IntoIterator<Item = &'a str>) {
+        self.accounts
+            .traders(users.into_iter().filter_map(parse_user));
+    }
+
+    /// `fills`: this block's, because they add to the volume that is printed.
+    /// The timer itself is not run: all four that came due in the recorded
+    /// blocks belonged to users with nothing on the book.
+    fn timer_json(
+        &self,
+        user: User,
+        time: Option<u64>,
+        now_ms: u64,
+        fills: &[hl_exec::Fill],
+    ) -> Option<Value> {
+        let text = match self.accounts.timer(user, time, now_ms) {
+            TimerAnswer::Set => {
+                return Some(json!({"status": "ok", "response": {"type": "default"}}));
+            }
+            TimerAnswer::TooEarly => {
+                "Scheduled cancel time too early, must be at least 5 seconds from now.".to_owned()
+            }
+            TimerAnswer::TooLittleVolume(cents) => {
+                let mine = |f: &hl_exec::Fill| f.taker_user == user || f.maker_user == user;
+                if fills.iter().any(mine) {
+                    return None;
+                }
+                format!(
+                    "Cannot set scheduled cancel time until enough volume traded. \
+                     Required: $1000000. Traded: ${}.",
+                    fmt_fixed(cents, 2, false)
+                )
+            }
+            TimerAnswer::Unknown => return None,
+        };
+        Some(json!({"status": "err", "response": text}))
     }
 
     /// What an approval action changed is not decoded, so its user's approvals
@@ -397,6 +492,48 @@ impl HlExecEngine {
         Plan::References(perps.map(|g| (g.asset, clear(g))).collect())
     }
 
+    fn plan_order(&self, a: &UserAction<'_>, user: User) -> Plan {
+        let v = a.action;
+        let fee = match v.get("builder") {
+            None | Some(Value::Null) => None,
+            Some(b) => match builder_fee(b) {
+                Some(f) => Some(f),
+                None => return Plan::Unsupported,
+            },
+        };
+        let grouping = v.get("grouping");
+        let grouped = grouping
+            .and_then(Value::as_str)
+            .is_some_and(|g| matches!(g, "normalTpsl" | "positionTpsl"));
+        let priority = match priority_of(grouping) {
+            Some(p) => p,
+            None if grouped => 0,
+            None => return Plan::Unsupported,
+        };
+        let Some(legs) = v.get("orders").and_then(Value::as_array) else {
+            return Plan::Unsupported;
+        };
+        let mut out = Vec::with_capacity(legs.len());
+        for o in legs {
+            let read = self.leg(o, priority, Ctx::Order);
+            match read.or_else(|| self.oid_only_leg(o)) {
+                Some(l) => out.push(l),
+                None => return Plan::Unsupported,
+            }
+        }
+        let why = if grouped {
+            GROUPED
+        } else if fee.is_some_and(|f| !self.builder_approved(a, user, &f)) {
+            BUILDER_UNKNOWN
+        } else {
+            return Plan::Order(user, out);
+        };
+        for l in &mut out {
+            l.reduce_only = true;
+        }
+        Plan::OidsOnly(user, out, why)
+    }
+
     fn plan(&self, a: &UserAction<'_>) -> Plan {
         // Sent by the chain itself, so there is no user.
         if a.action_type == "SetGlobalAction" {
@@ -408,46 +545,13 @@ impl HlExecEngine {
         let v = a.action;
         match a.action_type {
             "noop" => Plan::Noop,
-            "order" => {
-                let fee = match v.get("builder") {
-                    None | Some(Value::Null) => None,
-                    Some(b) => match builder_fee(b) {
-                        Some(f) => Some(f),
-                        None => return Plan::Unsupported,
-                    },
-                };
-                let grouping = v.get("grouping");
-                let grouped = grouping
-                    .and_then(Value::as_str)
-                    .is_some_and(|g| matches!(g, "normalTpsl" | "positionTpsl"));
-                let priority = match priority_of(grouping) {
-                    Some(p) => p,
-                    None if grouped => 0,
-                    None => return Plan::Unsupported,
-                };
-                let Some(legs) = v.get("orders").and_then(Value::as_array) else {
-                    return Plan::Unsupported;
-                };
-                let mut out = Vec::with_capacity(legs.len());
-                for o in legs {
-                    let read = self.leg(o, priority, Ctx::Order);
-                    match read.or_else(|| self.oid_only_leg(o)) {
-                        Some(l) => out.push(l),
-                        None => return Plan::Unsupported,
-                    }
-                }
-                let why = if grouped {
-                    GROUPED
-                } else if fee.is_some_and(|f| !self.builder_approved(a, user, &f)) {
-                    BUILDER_UNKNOWN
-                } else {
-                    return Plan::Order(user, out);
-                };
-                for l in &mut out {
-                    l.reduce_only = true;
-                }
-                Plan::OidsOnly(user, out, why)
-            }
+            "scheduleCancel" => match v.get("time") {
+                None | Some(Value::Null) => Plan::Timer(user, None),
+                Some(t) => t
+                    .as_u64()
+                    .map_or(Plan::Unsupported, |t| Plan::Timer(user, Some(t))),
+            },
+            "order" => self.plan_order(a, user),
             "modify" => match self.modify_leg(v, Ctx::Modify) {
                 Some(m) => Plan::Modify(user, vec![m], false),
                 None => Plan::Unsupported,
@@ -973,6 +1077,8 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            accounts: Accounts::default(),
+            seed_height: Some(snap.height),
             forgotten: None,
         };
         e.unheld = unheld;
@@ -1183,6 +1289,7 @@ impl Engine for HlExecEngine {
     }
 
     fn resync_block(&mut self, b: &ReplayBlock, out: &BlockOutcome) {
+        self.accounts.corrected();
         let placed = self.placed(b);
         let next = self.native_next_oid(b, out, &placed);
         self.note_unheld(b);
@@ -1206,6 +1313,7 @@ impl HlExecEngine {
     /// Notes the block's first oid and reads its actions.
     fn begin(&mut self, actions: &[UserAction<'_>]) -> Vec<Plan> {
         self.block_start_oid = self.inner.next_oid().0;
+        self.accounts.begin();
         self.forgotten = Some(Vec::new());
         for a in actions {
             self.forget_approvals(a);
@@ -1222,26 +1330,7 @@ impl HlExecEngine {
         bundle_lens: Option<&[u32]>,
     ) -> BlockOutcome {
         let plans = self.begin(actions);
-        let typed: Vec<hl_exec::UserAction<'_>> = plans
-            .iter()
-            .map(|p| match p {
-                Plan::Order(u, l) | Plan::OidsOnly(u, l, _) => hl_exec::UserAction::Order {
-                    user: *u,
-                    orders: l,
-                },
-                Plan::Cancel(u, c, _) => hl_exec::UserAction::Cancel {
-                    user: *u,
-                    cancels: c,
-                },
-                Plan::Modify(u, m, _) => hl_exec::UserAction::Modify {
-                    user: *u,
-                    modifies: m,
-                },
-                Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
-                Plan::Noop => hl_exec::UserAction::Noop,
-                Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
-            })
-            .collect();
+        let typed: Vec<hl_exec::UserAction<'_>> = plans.iter().map(Plan::typed).collect();
         let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
         let ms = block_time_ns / 1_000_000;
         let out = match bundle_lens {
@@ -1282,6 +1371,7 @@ impl HlExecEngine {
                 }
                 Plan::Modify(_, legs, _) if self.flag_in_doubt(legs) => None,
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
+                Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_) | Plan::OidsOnly(..) | Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
                     .iter()
@@ -1314,6 +1404,10 @@ impl HlExecEngine {
                     .map(|s| json!({"status": "ok", "response": {"type": "order", "data": {"statuses": s}}})),
             };
             results.push(res.map_or(ActionResult::Unsupported, ActionResult::Response));
+        }
+        for f in &out.fills {
+            self.accounts.traded(f.taker_user);
+            self.accounts.traded(f.maker_user);
         }
         let book_diffs = out.diffs.iter().filter_map(|d| self.diff_json(d)).collect();
         BlockOutcome {

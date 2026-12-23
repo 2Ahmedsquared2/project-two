@@ -6,6 +6,7 @@
 use hl_block::decode_block;
 use hl_node_convert::node::BookDiff;
 use hl_node_convert::snapshot::L4Snapshot;
+use p2_node::accounts::AccountSeed;
 use p2_node::engine::{bundle_lens, ActionResult, BlockOutcome, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
 use p2_node::replay::ReplayBlock;
@@ -639,4 +640,104 @@ fn a_size_two_doubles_share_is_not_read() {
         e.resync_block(&b, &out);
         assert_eq!(e.resync_errors, fails, "{size}");
     }
+}
+
+/// Answers to A's `scheduleCancel` of `lead` ms from now, with the volume
+/// `cents` in the seed.
+fn timer(e: &mut HlExecEngine, height: u64, lead: Option<u64>) -> ActionResult {
+    let mut act = json!({"type":"scheduleCancel"});
+    let mut b = block(height, &[(A, act.clone(), refused())], &json!([]));
+    if let Some(lead) = lead {
+        act["time"] = (b.block().time_ns / 1_000_000 + lead).into();
+        b = block(height, &[(A, act, refused())], &json!([]));
+    }
+    run(e, &b).results.remove(0)
+}
+
+fn with_volume(cents: u64) -> HlExecEngine {
+    let mut e = seeded(&json!([bid(A, 1, &json!({}))]), 5);
+    let seed = json!({"height":10,"volume_cents":[[A, cents]]});
+    let seed: AccountSeed = serde_json::from_value(seed).unwrap();
+    e.seed_accounts(&seed).unwrap();
+    e
+}
+
+fn error(text: &str) -> ActionResult {
+    ActionResult::Response(json!({"status":"err","response":text}))
+}
+
+/// The texts, the volume and its printing are recorded; users are made up.
+#[test]
+fn schedule_cancel_answers() {
+    let early = "Scheduled cancel time too early, must be at least 5 seconds from now.";
+    let volume = |v: &str| {
+        error(&format!(
+            "Cannot set scheduled cancel time until enough volume traded. \
+             Required: $1000000. Traded: ${v}."
+        ))
+    };
+    let done = ActionResult::Response(json!({"status":"ok","response":{"type":"default"}}));
+    let e = &mut with_volume(100_000_000);
+    assert_eq!(timer(e, 11, Some(5_000)), done);
+    assert_eq!(timer(e, 12, None), done);
+    assert_eq!(timer(e, 13, Some(4_999)), error(early));
+    for (cents, text) in [
+        (17_100_773, "171007.73"),
+        (120, "1.2"),
+        (99_999_900, "999999"),
+    ] {
+        let e = &mut with_volume(cents);
+        assert_eq!(timer(e, 11, Some(5_000)), volume(text));
+        assert_eq!(timer(e, 12, None), volume(text));
+        // Both reasons at once were never recorded.
+        assert_eq!(timer(e, 13, Some(10)), ActionResult::Unsupported);
+    }
+    // No volume in the seed.
+    let e = &mut seeded(&json!([]), 5);
+    assert_eq!(timer(e, 11, Some(60_000)), ActionResult::Unsupported);
+}
+
+/// A fill adds an unknown amount: enough volume stays enough, too little has
+/// no text to print any more.
+#[test]
+fn a_fill_makes_the_volume_a_lower_bound() {
+    for (cents, known) in [(100_000_000, true), (99_999_999, false)] {
+        let e = &mut with_volume(cents);
+        let sell = orders(&[order(false, "Gtc", None)], &json!("na"));
+        let b = block(11, &[(B, sell, refused())], &json!([]));
+        assert_eq!(run(e, &b).book_diffs.len(), 2);
+        let after = timer(e, 12, Some(60_000));
+        assert_eq!(after != ActionResult::Unsupported, known, "{cents}");
+    }
+}
+
+/// A correction takes native's fills, so who traded is known only when the
+/// caller passes them on.
+#[test]
+fn a_correction_needs_natives_fills_for_the_volume() {
+    for (traders, known) in [(None, false), (Some(vec![B]), true), (Some(vec![A]), false)] {
+        let e = &mut with_volume(5);
+        let b = block(11, &[], &json!([]));
+        let out = run(e, &b);
+        e.resync_block(&b, &out);
+        if let Some(t) = traders {
+            e.learn_traders(t);
+        }
+        let after = timer(e, 12, Some(60_000));
+        assert_eq!(after != ActionResult::Unsupported, known);
+    }
+}
+
+#[test]
+fn an_account_seed_of_another_height_is_refused() {
+    let mut e = seeded(&json!([]), 5);
+    let mut s = AccountSeed {
+        height: 9,
+        ..AccountSeed::default()
+    };
+    assert!(e.seed_accounts(&s).is_err());
+    s.height = 10;
+    assert!(e.seed_accounts(&s).is_ok());
+    s.volume_cents = vec![("no address".into(), 1)];
+    assert!(e.seed_accounts(&s).is_err());
 }
