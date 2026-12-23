@@ -53,7 +53,11 @@ def drive(args, steps=(), free=1 << 60):
 
     err = io.StringIO()
     old = [(s, signal.getsignal(s)) for s in (signal.SIGTERM, signal.SIGINT)]
-    disk = free if callable(free) else lambda _path: types.SimpleNamespace(free=free)
+
+    def disk(where):
+        os.fstat(where) if isinstance(where, int) else os.stat(where)  # raises as the real one does
+        return types.SimpleNamespace(free=free() if callable(free) else free)
+
     try:
         with mock.patch("time.sleep", sleep), mock.patch("shutil.disk_usage", disk), \
              contextlib.redirect_stderr(err):
@@ -465,9 +469,9 @@ class Limits(unittest.TestCase):
     def test_free_disk_is_checked_inside_a_backlog(self):
         looks = []
 
-        def shrinking(_path):
+        def shrinking():
             looks.append(1)
-            return types.SimpleNamespace(free=0 if len(looks) > 5 else 1 << 60)
+            return 0 if len(looks) > 5 else 1 << 60
 
         with tempfile.TemporaryDirectory() as d:
             _, args = self.backlog(d)
@@ -475,6 +479,16 @@ class Limits(unittest.TestCase):
                 code, stats, _ = drive([*args, "--flush-ms", "0"], free=shrinking)
         self.assertEqual((code, stats["low_disk"]), (1, 1))
         self.check_stopped_early(stats, 7)
+
+
+    def test_moving_the_output_away_does_not_stop_the_recording(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "f"), os.path.join(d, "o")
+            append(src, b"")
+            code, _, err = drive(["--file", src, "--out", out, "--flush-ms", "0"],
+                                 [lambda: os.rename(out, out + "2"), lambda: append(src, b"x\n")])
+            self.assertEqual(code, 0, err)
+            self.assertEqual([r[2] for r in parse(read(out + "2"))], [b"x"])
 
 
 class Switch(unittest.TestCase):
