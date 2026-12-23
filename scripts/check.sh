@@ -58,4 +58,6 @@ if PYTHONPATH="${HL_PYSDK:-$HOME/pysdk}" python3 -c "import hyperliquid.utils.si
 else
   echo "(python SDK not installed: skipping hl-order vector regeneration diff)"
 fi
+echo "== commands of docs/bench/SESSION1.md against host/session1.sh"
+bash host/session1_page_test.sh
 echo "all checks passed"

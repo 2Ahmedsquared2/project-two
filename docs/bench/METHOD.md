@@ -14,6 +14,16 @@ order book only, with no margin, balances or account limits, and can reproduce
 at most 106 of 2,000 real blocks. A time from it is not comparable with
 native's. This page makes no speed claim.
 
+Host session 1 ([SESSION1.md](SESSION1.md)) does not change that. It records
+native and runs nothing of ours. A comparison needs both sides on one machine, so
+it is not part of that session, and a replay of the recording on another machine
+is void as a comparison (rule 2 below).
+
+The window of session 1 is 20,100 blocks: 100 for the warm-up of a counted run
+(`--window-blocks 100`) and 20,000 after it. Fixed on 2026-12-14, before any run
+it applies to. 20,000 fill the peak bin only when nearly every block counts, and
+may be too few for the burst bin. Such a bin reads "not measured".
+
 The rules below are fixed before anyone measures. A change to one is a commit
 to this page with its reason, made before the run it applies to. Changing a
 rule after seeing that run's times voids the run.
@@ -87,6 +97,10 @@ A block counts only if all of these hold:
    since. A resync (book set from native's diffs after a mismatch) ends the
    stretch. The next one starts only at a later native snapshot our whole
    state was seeded from or found equal to.
+
+A height that native recorded twice, as it may after a restart, has no native
+sample: which of its two times is the right one cannot be told. It leaves both
+columns and is named, and it lowers the coverage.
 
 A missing native record is a mismatch, and a check that compared nothing is a
 failure. A block that does not count gets no sample in either column and is
