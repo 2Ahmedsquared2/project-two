@@ -423,7 +423,7 @@ fn an_order_without_an_answer_still_spends_its_oids() {
     for (act, spent) in cases {
         let mut e = seeded(&json!([]), 5);
         let any = json!({"status":"err","response":"x"});
-        let next = orders(&[plain.clone()], &json!("na"));
+        let next = orders(std::slice::from_ref(&plain), &json!("na"));
         let b = block(
             11,
             &[(A, act.clone(), any.clone()), (B, next, any)],
