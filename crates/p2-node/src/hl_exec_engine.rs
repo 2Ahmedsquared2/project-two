@@ -195,6 +195,9 @@ struct Unheld {
     oids: HashMap<User, Vec<(u64, u64)>>,
     /// Owners with such a span.
     open: HashSet<User>,
+    /// What is known of those whose oid is: the order rests with it when the
+    /// trigger fires.
+    known: HashMap<u64, Placed>,
 }
 
 impl Unheld {
@@ -205,6 +208,32 @@ impl Unheld {
                 .oids
                 .get(&user)
                 .is_some_and(|l| l.iter().any(|&(a, z)| (a..z).contains(&o.0))),
+        }
+    }
+
+    /// Triggers native answered `resting` with their oid: those sent on their
+    /// own (1,260 in blocks 1232430001..=1232440000).
+    fn note_resting(&mut self, user: User, action: &Value, action_type: &str, native: &Value) {
+        let prio = match action_type {
+            "order" => priority_of(action.get("grouping")),
+            _ => Some(0),
+        };
+        for (leg, s) in order_legs(action).into_iter().zip(statuses(native)) {
+            let (Some(_), Some(oid)) = (leg["t"].get("trigger"), placed_oid(s)) else {
+                continue;
+            };
+            let cloid = leg["c"].as_str().and_then(parse_cloid);
+            let asset = leg["a"].as_u64().and_then(|x| u32::try_from(x).ok());
+            let key = asset.zip(cloid).map(|(asset, c)| (user, asset, c));
+            self.cloids.extend(key);
+            let spans = self.oids.entry(user).or_default();
+            spans.push((oid, oid.saturating_add(1)));
+            let of = Placed {
+                cloid,
+                prio,
+                reduce_only: leg["r"] == true,
+            };
+            self.known.insert(oid, of);
         }
     }
 }
@@ -1100,6 +1129,15 @@ impl HlExecEngine {
                             l.push((at, at.saturating_add(1)));
                             let c = o.cloid.as_deref().and_then(parse_cloid);
                             unheld.cloids.extend(c.map(|c| (u, g.asset, c)));
+                            // A cloid that does not parse: as if not known.
+                            if c.is_some() == o.cloid.is_some() {
+                                let of = Placed {
+                                    cloid: c,
+                                    prio: o.priority,
+                                    reduce_only: o.reduce_only,
+                                };
+                                unheld.known.insert(at, of);
+                            }
                         }
                     } else if let Some(r) = resting_of(g, o, listed) {
                         rep.reduce_only += u64::from(o.reduce_only);
@@ -1529,6 +1567,7 @@ impl HlExecEngine {
                 spans.push((start, u64::MAX));
                 self.unheld.open.insert(user);
             }
+            self.unheld.note_resting(user, action, action_type, native);
         }
     }
 
@@ -1584,6 +1623,10 @@ impl HlExecEngine {
             let DiffKind::New { sz, .. } = &d.raw_book_diff else {
                 continue;
             };
+            // A trigger that fired rests with the oid it got when it was sent.
+            if let Some(&of) = self.unheld.known.get(&d.oid) {
+                by_oid.entry(d.oid).or_insert(of);
+            }
             if single.is_empty() || by_oid.contains_key(&d.oid) {
                 continue;
             }
@@ -1653,7 +1696,8 @@ impl HlExecEngine {
         }
         for d in b.native_diffs() {
             // A trigger that fires rests with the oid it got long ago.
-            let fresh = placed.contains_key(&d.oid) || d.oid >= self.block_start_oid;
+            let fired = self.unheld.known.contains_key(&d.oid);
+            let fresh = placed.contains_key(&d.oid) && !fired || d.oid >= self.block_start_oid;
             if fresh && matches!(d.raw_book_diff, DiffKind::New { .. }) {
                 next = next.max(d.oid.saturating_add(1));
             }
@@ -1749,6 +1793,7 @@ impl HlExecEngine {
 }
 
 /// What native's block says of an order it placed.
+#[derive(Clone, Copy, Debug)]
 struct Placed {
     cloid: Option<Cloid>,
     prio: Option<u64>,

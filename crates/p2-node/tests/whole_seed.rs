@@ -838,3 +838,52 @@ fn an_unexplained_order_makes_the_reduce_only_answer_unknown() {
     let (r, _) = answer(e, 12, reduce("99", "1", "Alo"));
     assert_eq!(r, ActionResult::Unsupported);
 }
+
+/// A trigger order sent on its own is answered `resting` with its oid, but it
+/// is not on the book. 1,260 recorded.
+#[test]
+fn a_resting_trigger_is_never_called_unknown() {
+    let e = &mut seeded(&json!([]), 5);
+    let act = orders(&[trigger(CLOID)], &json!("na"));
+    let placed = statuses("order", &json!([{"resting":{"oid":5}}]));
+    let b = block(11, &[(A, act, placed)], &json!([]));
+    let out = run(e, &b);
+    e.resync_block(&b, &out);
+    for (act, known) in [
+        (cancel(5), false),
+        (by_cloid(CLOID), false),
+        (cancel(4), true),
+    ] {
+        let r = answer(e, 12, act).0;
+        assert_eq!(r != ActionResult::Unsupported, known);
+    }
+}
+
+/// When a trigger we were told of fires, its order rests with what the
+/// trigger said: flag, cloid and priority are known.
+#[test]
+fn a_fired_trigger_is_explained_by_the_trigger() {
+    let extra = json!({"isTrigger":true,"reduceOnly":true,"cloid":CLOID,"priority":0});
+    let snap = json!([10, [["BTC", [[bid(A, 3, &extra)], []]]]]).to_string();
+    let grid = AssetGrid {
+        usdc_quote: false,
+        asset: 0,
+        coin: "BTC".into(),
+        px_decimals: 1,
+        sz_decimals: 1,
+    };
+    let snap = L4Snapshot::from_json(&snap).unwrap();
+    let (mut e, _) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(5)).unwrap();
+    let b = block(11, &[], &json!([new_diff(A, 3, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let end = |extra: &Value| {
+        let s = json!([11, [["BTC", [[bid(A, 3, extra)], []]]]]).to_string();
+        e.end_check(&L4Snapshot::from_json(&s).unwrap(), Some(11))
+    };
+    let c = end(&json!({"reduceOnly":true,"cloid":CLOID,"priority":0}));
+    assert_eq!((c.difference, c.in_doubt), (None, 0));
+    assert!(end(&json!({"reduceOnly":false,"cloid":CLOID,"priority":0}))
+        .difference
+        .is_some());
+}

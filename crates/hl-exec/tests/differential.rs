@@ -494,8 +494,12 @@ fn self_trade_removes_the_resting_order_and_continues() {
             orders: &take,
         }],
     );
-    assert_eq!(out.diffs[0].kind, DiffKind::Remove);
-    assert_eq!(out.diffs[0].oid, Oid(1));
+    // Native writes the own order's removal after the run (105 of 105 runs in
+    // blocks 1232430001..=1232440000), though it was met first.
+    assert_eq!(out.diffs.len(), 2);
+    assert!(matches!(out.diffs[0].kind, DiffKind::Update { .. }));
+    assert_eq!(out.diffs[1].kind, DiffKind::Remove);
+    assert_eq!(out.diffs[1].oid, Oid(1));
     assert_eq!(out.fills.len(), 1);
     assert_eq!(out.fills[0].px, Px(101));
 }

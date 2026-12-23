@@ -259,3 +259,25 @@ proptest! {
         }
     }
 }
+
+/// The taker's own orders it meets are cancelled; native writes that after
+/// the removals of the makers it filled, though it met them first.
+#[test]
+fn own_orders_go_after_the_filled_makers() {
+    let mut e = engine(&[], 0);
+    run(&mut e, ME, leg(Side::Ask, 101, 5, Tif::Alo, false));
+    run(&mut e, OTHER, leg(Side::Ask, 101, 5, Tif::Alo, false));
+    run(&mut e, ME, leg(Side::Ask, 102, 5, Tif::Alo, false));
+    run(&mut e, OTHER, leg(Side::Ask, 102, 5, Tif::Alo, false));
+    let out = run(&mut e, ME, leg(Side::Bid, 102, 8, Tif::Ioc, false));
+    assert_eq!(
+        changes(&out.diffs),
+        [
+            (1001, cut(5, 0)),
+            (1003, cut(5, 2)),
+            (1001, DiffKind::Remove),
+            (1000, DiffKind::Remove),
+            (1002, DiffKind::Remove),
+        ]
+    );
+}
