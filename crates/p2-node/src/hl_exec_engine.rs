@@ -3,8 +3,9 @@
 //! Translates decoded block actions into `hl-exec`'s typed legs, and its
 //! outcome back into native's response JSON and raw book diff schema.
 //!
-//! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
-//! or `{"p": N}`, with or without a builder fee), `modify`, `batchModify`, `cancel`,
+//! Modelled: `order` (limit Gtc/Alo/Ioc/FrontendMarket, reduce-only when the
+//! position is known, `grouping` `"na"` or `{"p": N}`, attached triggers, with
+//! or without a builder fee), TWAP slices, `modify`, `batchModify`, `cancel`,
 //! `cancelByCloid`, `noop` (also of a signer native does not know, see
 //! [`crate::signer`]), trigger orders while they wait, and from a seed
 //! `evmRawTx` (`evm_pool`) and the actions of [`crate::system`]. Everything else, and any action with a leg
@@ -1512,9 +1513,10 @@ impl HlExecEngine {
         };
         e.unheld = unheld;
         for (oid, user, asset, of) in waiting {
-            let _ = e
-                .inner
-                .add_waiting(oid, user, asset, of.cloid, of.reduce_only);
+            let (cloid, reduce_only) = (of.cloid, of.reduce_only);
+            if !e.inner.add_waiting(oid, user, asset, cloid, reduce_only) {
+                return Err(format!("trigger order {}: no asset {asset}", oid.0));
+            }
         }
         e.set_rules();
         Ok((e, rep))
