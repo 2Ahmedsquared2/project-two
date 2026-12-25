@@ -32,6 +32,10 @@ pub struct AccountSeed {
     /// The `HyperEVM` side; without it no `evmRawTx` gets an answer.
     #[serde(default)]
     pub evm: Option<EvmSeed>,
+    /// What three refusals need: open orders, open interest cap, spot
+    /// balance. Without it none of them is given.
+    #[serde(default)]
+    pub checks: Option<crate::checks::ChecksSeed>,
 }
 
 /// What native's state says of the `HyperEVM` transaction pools.

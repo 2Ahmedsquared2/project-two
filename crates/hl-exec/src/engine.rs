@@ -190,6 +190,8 @@ pub struct Engine<H = Rules> {
     accounts: Accounts,
     ro: ReduceOnly,
     waiting: WaitingOrders,
+    /// The leg being placed is an order native sends itself (a TWAP slice).
+    own_order: bool,
     hook: H,
     out: BlockOutcome,
     touched: Vec<u32>,
@@ -248,7 +250,7 @@ impl Engine {
     /// An empty engine for `assets` (Hyperliquid asset indexes).
     #[must_use]
     pub fn new(assets: &[Asset], cap: Capacity, config: EngineConfig) -> Self {
-        Self::with_hook(assets, cap, config, Rules)
+        Self::with_hook(assets, cap, config, Rules::default())
     }
 
     /// Load the resting orders of an `l4Snapshots` (each side in the
@@ -348,6 +350,7 @@ impl<H: AccountHook> Engine<H> {
             min_value: vec![None; books.len()],
             ro: ReduceOnly::default(),
             waiting: WaitingOrders::default(),
+            own_order: false,
             clear_sz: vec![None; books.len()],
             // Sized on their own: users are not spread evenly over assets.
             accounts: Accounts::with_capacity(config.accounts, books.len(), cap.events_per_block),
@@ -585,7 +588,9 @@ impl<H: AccountHook> Engine<H> {
                     let who = self.signer(user);
                     let b = self.by_asset.get(&order.asset).map(|&b| ix(b));
                     let clear = b.and_then(|b| self.clear_sz[b].replace(Sz(0)));
+                    self.own_order = true;
                     let s = self.place(who, order, block_time_ms);
+                    self.own_order = false;
                     if let Some(b) = b {
                         self.clear_sz[b] = clear;
                     }
@@ -714,6 +719,9 @@ impl<H: AccountHook> Engine<H> {
             uid,
             book,
             order: o,
+            crossing: self.books[ix(book)].crossing(o.side, o.px),
+            positions_known: self.ro.knows(uid),
+            own_order: self.own_order,
         };
         for c in self.config.rules.check_order {
             self.hook.check(c, &leg, &self.accounts)?;
@@ -772,7 +780,11 @@ impl<H: AccountHook> Engine<H> {
         };
         let tag = match self.admit_state(who, b, o) {
             Ok(t) => t,
-            Err(s) => return s,
+            Err(s) => {
+                let more = crate::checks::extra_oids(&s);
+                self.next_oid = self.next_oid.saturating_add(more);
+                return s;
+            }
         };
         let whole = room.is_some_and(|r| o.sz.0 >= r);
         let cut = OrderReq {
@@ -1104,6 +1116,7 @@ impl<H: AccountHook> Engine<H> {
     fn index_rest(&mut self, b: u32, slot: u32, user: User, cloid: Option<Cloid>, oid: Oid) {
         self.oids.insert(oid, (b, slot));
         let n = self.books[ix(b)].raw_node(slot);
+        self.accounts.checks_mut().rested(b, n);
         if n.reduce_only {
             self.ro.add(n.uid, b, n.side, oid);
         }
@@ -1117,6 +1130,7 @@ impl<H: AccountHook> Engine<H> {
     fn unindex(&mut self, oid: Oid, user: User) {
         if let Some((b, slot)) = self.oids.remove(&oid) {
             let n = self.books[ix(b)].raw_node(slot);
+            self.accounts.checks_mut().unrested(n);
             if n.reduce_only {
                 self.ro.remove(n.uid, b, n.side, oid);
             }
@@ -1301,6 +1315,7 @@ impl<H: AccountHook> Engine<H> {
     /// The first diff that does not fit the book; see [`ResyncError`].
     pub fn resync(&mut self, native: &[BookDiff]) -> Result<(), ResyncError> {
         self.undo_block();
+        self.accounts.checks_mut().corrected();
         let r = self.apply_native(native);
         if r.is_err() {
             self.undo_block();
@@ -1471,6 +1486,7 @@ impl<H: AccountHook> Engine<H> {
                     self.books[ix(b)]
                         .resize(slot, new)
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
+                    self.accounts.checks_mut().resized(d.oid, new);
                 }
                 DiffKind::Remove => {
                     let (slot, _) = self.named_by(i, b, d)?;

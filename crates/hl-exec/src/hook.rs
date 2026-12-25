@@ -6,11 +6,12 @@
 //! calls [`AccountHook::maker_filled`] once per fill, in fill order, after
 //! the taker's run.
 //!
-//! [`Rules`] is the engine's own hook. No rule is built yet: every check
-//! passes, so an engine answers as it did without accounts.
+//! [`Rules`] is the engine's own hook. Three rules are built, in
+//! [`crate::checks`], and each is off until the driver turns it on: until
+//! then every check passes, so an engine answers as it did without accounts.
 
 use crate::account::{Accounts, StateCheck, UserId};
-use crate::types::{Fill, OrderReq, OrderStatus};
+use crate::types::{Fill, OrderReq, OrderStatus, Px};
 
 /// An order leg about to reach the book.
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +22,12 @@ pub struct StateLeg<'a> {
     pub book: u32,
     /// The order.
     pub order: &'a OrderReq,
+    /// The best price on the other side if the order would match at once.
+    pub crossing: Option<Px>,
+    /// Every perp position of the signer is in the account tables.
+    pub positions_known: bool,
+    /// An order native sends itself, a TWAP's slice, not a leg of an action.
+    pub own_order: bool,
 }
 
 /// Answers the account checks. A type parameter of the engine, so the calls
@@ -42,26 +49,55 @@ pub trait AccountHook {
     fn maker_filled(&mut self, fill: &Fill, accounts: &mut Accounts);
 }
 
-/// The rules the engine knows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Rules;
+/// The rules the engine knows, and how often each had no answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Rules {
+    abstained: Vec<(&'static str, u64)>,
+}
+
+impl Rules {
+    /// Legs left without an answer so far, by reason. A block that is
+    /// undone keeps its counts.
+    #[must_use]
+    pub fn abstained(&self) -> &[(&'static str, u64)] {
+        &self.abstained
+    }
+}
 
 impl AccountHook for Rules {
     // One arm per rule as they are built, each rule in its own file.
     fn check(
         &mut self,
         check: StateCheck,
-        _leg: &StateLeg<'_>,
-        _accounts: &Accounts,
+        leg: &StateLeg<'_>,
+        accounts: &Accounts,
     ) -> Result<(), OrderStatus> {
-        match check {
-            StateCheck::OpenOrders
-            | StateCheck::ReduceOnly
-            | StateCheck::OiCap
-            | StateCheck::SpotBalance
-            | StateCheck::PerpMargin => Ok(()),
+        let checks = accounts.checks();
+        // The three rules were read from the legs of actions only.
+        if leg.own_order {
+            return Ok(());
+        }
+        let judged = match check {
+            StateCheck::OpenOrders => checks.judge_open_orders(leg),
+            StateCheck::OiCap => checks.cap.judge_leg(leg, accounts),
+            StateCheck::SpotBalance => checks.spot.judge(leg),
+            StateCheck::ReduceOnly | StateCheck::PerpMargin => return Ok(()),
+        };
+        match judged {
+            Ok(v) => v.status(),
+            Err(why) => {
+                match self.abstained.iter_mut().find(|(k, _)| *k == why) {
+                    Some((_, n)) => *n += 1,
+                    None => self.abstained.push((why, 1)),
+                }
+                Err(OrderStatus::Unsupported)
+            }
         }
     }
 
-    fn maker_filled(&mut self, _fill: &Fill, _accounts: &mut Accounts) {}
+    fn maker_filled(&mut self, fill: &Fill, accounts: &mut Accounts) {
+        let taker = accounts.lookup(&fill.taker_user);
+        let maker = accounts.lookup(&fill.maker_user);
+        accounts.checks_mut().filled(fill, taker, maker);
+    }
 }

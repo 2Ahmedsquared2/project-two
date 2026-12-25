@@ -16,6 +16,7 @@
 
 pub mod account;
 pub mod book;
+pub mod checks;
 pub mod decimal;
 pub mod engine;
 pub mod hook;
