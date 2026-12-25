@@ -446,7 +446,11 @@ impl<H: AccountHook> Engine<H> {
     }
 
     /// The minimum value's answer for an order that would rest; `None`: rest it.
-    fn too_small_to_rest(&self, b: u32, o: &OrderReq) -> Option<OrderStatus> {
+    ///
+    /// A spot sell is refused when some of the coin is left after it. Mainnet
+    /// blocks 1232430001..=1232440000: 96 of 96 sells whose seller had more.
+    /// The seven that went through may each have sold all there was.
+    fn too_small_to_rest(&self, b: u32, o: &OrderReq, uid: UserId) -> Option<OrderStatus> {
         let rule = self.min_value[ix(b)]?;
         if value(o) >= rule.limit {
             return None;
@@ -455,6 +459,9 @@ impl<H: AccountHook> Engine<H> {
             Side::Bid => rule.undecided_buy,
             Side::Ask => rule.undecided_sell,
         };
+        let spot = &self.accounts.checks().spot;
+        let undecided =
+            undecided.filter(|u| *u != Undecided::SpotSell || !spot.keeps_some(uid, b, o.sz));
         let refused = OrderStatus::Rejected(RejectReason::MinValue);
         Some(undecided.map_or(refused, OrderStatus::Undecided))
     }
@@ -916,7 +923,8 @@ impl<H: AccountHook> Engine<H> {
             sz: Sz(room.map_or(o.sz.0, |r| r.min(o.sz.0))),
             ..*o
         };
-        self.refused_later = self.refused_before_margin(b, &cut, whole);
+        self.refused_later =
+            self.refused_before_margin(b, &cut, who.uid.unwrap_or(UserId::NONE), whole);
         let crossing = self.books[ix(b)].crossing(o.side, o.px);
         let tag = match self.admit_checked(who, b, o, crossing) {
             Ok(t) => t,
@@ -1198,10 +1206,10 @@ impl<H: AccountHook> Engine<H> {
     /// reduce, an order that would rest below the minimum value (142, 7 and
     /// 13 such legs in mainnet blocks 1232430001..=1232432000, and no leg
     /// the other way round). The post-only crossing is the hook's.
-    fn refused_before_margin(&self, b: u32, o: &OrderReq, whole: bool) -> bool {
+    fn refused_before_margin(&self, b: u32, o: &OrderReq, uid: UserId, whole: bool) -> bool {
         let crosses = self.books[ix(b)].crossing(o.side, o.px).is_some();
         let nothing = o.reduce_only && o.sz.0 == 0;
-        let small = !crosses && !whole && self.too_small_to_rest(b, o).is_some();
+        let small = !crosses && !whole && self.too_small_to_rest(b, o, uid).is_some();
         match o.tif {
             Tif::Ioc => !crosses || nothing,
             Tif::Alo => !crosses && (nothing || small),
@@ -1309,7 +1317,7 @@ impl<H: AccountHook> Engine<H> {
                 return s;
             }
         } else if o.tif == Tif::Gtc && !whole {
-            if let Some(s) = self.too_small_to_rest(b, o) {
+            if let Some(s) = self.too_small_to_rest(b, o, tag.uid) {
                 return s;
             }
         }
@@ -1623,7 +1631,7 @@ impl<H: AccountHook> Engine<H> {
         if o.reduce_only && o.sz.0 == 0 {
             return OrderStatus::Rejected(RejectReason::ReduceOnlyIncrease);
         }
-        if let Some(s) = self.too_small_to_rest(b, o).filter(|_| !whole) {
+        if let Some(s) = self.too_small_to_rest(b, o, tag.uid).filter(|_| !whole) {
             return s;
         }
         let book = &mut self.books[ix(b)];

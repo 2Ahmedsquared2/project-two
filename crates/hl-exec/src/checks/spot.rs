@@ -421,6 +421,18 @@ impl SpotBalances {
         }
     }
 
+    /// Whether the account surely has more of the coin of `book` free than the
+    /// `sz` it sells.
+    pub(crate) fn keeps_some(&self, uid: UserId, book: u32, sz: Sz) -> bool {
+        let Market::Pair { base, base_wei, .. } = self.market(book) else {
+            return false;
+        };
+        let c = self.cell(uid, base);
+        let least = c.total.saturating_sub(c.hold).saturating_sub(c.owed);
+        let more = amount(u128::from(base_wei), sz.0.saturating_add(1));
+        !self.may_have_less(uid) && more.is_some_and(|m| m <= least)
+    }
+
     /// Adds `lots` (taken off when `release`) of an order's hold to its cell.
     fn move_hold(&mut self, h: &Held, lots: u64, release: bool) {
         let Some(wei) = amount(h.per_lot, lots) else {
