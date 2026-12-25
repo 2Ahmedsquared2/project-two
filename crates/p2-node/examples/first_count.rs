@@ -3,6 +3,8 @@
 //! `FILLS=<file>` also compares native's fills file; `TRACE=n` writes the differences of the first n blocks;
 //! `ACCOUNTS=<file>` seeds account facts (`p2_node::accounts::AccountSeed`).
 //! `ADDRESSES=<file>` seeds every address of the state file (`p2_node::signer::KnownAddresses`).
+//! `MARGIN_DUMP=<file>` writes the margin state of the followed accounts after the last block. The tsv has a
+//! row `margin` for every leg whose margin answer is not native's and a row `margin legs` with the block's counts.
 //! `CEILING=account` is a diagnostic, not a count: legs native refuses for the account's margin, spot balance, number of
 //! open orders or open interest cap get native's refusal as given, everything else is computed. Never report it as exact.
 //! `AT=h,h,..` writes everything of those blocks. Traces hold user addresses: keep them on the machine.
@@ -198,6 +200,131 @@ fn spends_two(status: &Value) -> bool {
         .is_some_and(|t| account_refusal(status) && !t.contains("open interest is at cap"))
 }
 
+/// What an answer says of one leg, for the margin refusal's own count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LegSays {
+    Margin,
+    Placed,
+    Other,
+}
+
+/// One entry per leg of an `order`, `modify` or `batchModify`.
+fn leg_says(response: &Value, legs: usize) -> Vec<LegSays> {
+    let of_text = |t: &str| {
+        if t.contains("Insufficient margin") {
+            LegSays::Margin
+        } else {
+            LegSays::Other
+        }
+    };
+    if let Some(t) = response["response"].as_str() {
+        return vec![of_text(t); legs];
+    }
+    let list = listed(response);
+    if list.is_empty() {
+        // A single `modify` that went through answers `default`.
+        let ok = response["status"] == "ok";
+        return vec![if ok { LegSays::Placed } else { LegSays::Other }; legs];
+    }
+    let one = |s: &Value| match s["error"].as_str() {
+        Some(t) => of_text(t),
+        None if s.get("resting").or_else(|| s.get("filled")).is_some() => LegSays::Placed,
+        None => LegSays::Other,
+    };
+    list.iter().map(one).collect()
+}
+
+/// The margin refusal leg by leg, in the run as it is: our own answers stay
+/// in the state until native's block corrects them.
+#[derive(Default)]
+struct MarginCount {
+    /// Native refused for margin and so did we.
+    refused: u64,
+    /// Native refused for margin, we answered something else.
+    missed: u64,
+    /// Native placed the leg, we refused it for margin.
+    wrong: u64,
+    /// Native placed the leg, and we did not refuse it for margin.
+    placed: u64,
+    /// We refused for margin where native refused for another reason.
+    other: u64,
+    /// Legs native refused for margin in actions we gave no answer to.
+    unanswered_refused: u64,
+    /// Legs native placed in actions we gave no answer to.
+    unanswered_placed: u64,
+    /// This block's legs answered otherwise than native: what, whose, asset,
+    /// native's and our answer.
+    notes: Vec<(&'static str, String, u64, String)>,
+    /// This block's own counts, in the order of the fields above.
+    block: [u64; 7],
+}
+
+impl MarginCount {
+    /// Writes the block's rows and adds its counts to the totals.
+    fn flush(&mut self, h: u64, tsv: &mut impl Write) -> Result<(), Err> {
+        for (what, who, asset, texts) in self.notes.drain(..) {
+            writeln!(tsv, "{h}\tmargin\t{what}\t{who}\t{asset}\t{texts}")?;
+        }
+        let block = std::mem::take(&mut self.block);
+        if block != [0; 7] {
+            let [refused, missed, wrong, placed, other, no_refused, no_placed] = block;
+            self.refused += refused;
+            self.missed += missed;
+            self.wrong += wrong;
+            self.placed += placed;
+            self.other += other;
+            self.unanswered_refused += no_refused;
+            self.unanswered_placed += no_placed;
+            writeln!(
+                tsv,
+                "{h}\tmargin legs\t{refused}\t{missed}\t{wrong}\t{placed}\t{other}\t{no_refused}\t{no_placed}"
+            )?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, x: &UserAction<'_>, native: &Value, ours: &ActionResult) {
+        if !matches!(x.action_type, "order" | "modify" | "batchModify") {
+            return;
+        }
+        let n = legs(x.action).len();
+        let says = leg_says(native, n);
+        let ActionResult::Response(ours) = ours else {
+            for s in says {
+                self.block[5] += u64::from(s == LegSays::Margin);
+                self.block[6] += u64::from(s == LegSays::Placed);
+            }
+            return;
+        };
+        let who = x.vault_address.or(x.user).unwrap_or_default();
+        let assets = legs(x.action).into_iter().map(|l| l["a"].as_u64());
+        let text = |v: &Value, i: usize| {
+            let leg = listed(v).get(i).unwrap_or(&v["response"]);
+            let t = leg["error"].as_str().or_else(|| leg.as_str());
+            let t = t.map_or_else(|| leg.to_string(), str::to_owned);
+            let kind = t.split(" asset=").next().unwrap_or_default();
+            kind.chars().take(60).collect::<String>()
+        };
+        let both = says.into_iter().zip(leg_says(ours, n)).zip(assets);
+        for (i, ((n, o), a)) in both.enumerate() {
+            let (at, note) = match (n, o) {
+                (LegSays::Margin, LegSays::Margin) => (0, None),
+                (LegSays::Margin, _) => (1, Some("missed")),
+                (LegSays::Placed, LegSays::Margin) => (2, Some("wrong")),
+                (LegSays::Placed, _) => (3, None),
+                (LegSays::Other, LegSays::Margin) => (4, Some("other")),
+                (LegSays::Other, _) => continue,
+            };
+            self.block[at] += 1;
+            if let Some(note) = note {
+                let texts = format!("{} / {}", text(native, i), text(ours, i));
+                let asset = a.unwrap_or(u64::MAX);
+                self.notes.push((note, who.to_owned(), asset, texts));
+            }
+        }
+    }
+}
+
 fn listed(response: &Value) -> &[Value] {
     let list = response["response"]["data"]["statuses"].as_array();
     list.map_or(&[], Vec::as_slice)
@@ -358,6 +485,7 @@ struct Totals {
     busy: u64,
     busy_equal: u64,
     slices: SliceCheck,
+    margin: MarginCount,
     first_wrong: BTreeMap<String, u64>,
     unsupported_blocks: BTreeMap<String, u64>,
     first_difference: BTreeMap<String, u64>,
@@ -569,6 +697,12 @@ impl Totals {
     }
 
     fn print(&self, blocks: u64, h0: u64, e: &HlExecEngine, ceiling: bool) {
+        let m = &self.margin;
+        println!(
+            "margin legs in answered actions: native refused {} (we too {}, missed {}), native placed {} (we refused {}); we refused where native refused otherwise {}; in unanswered actions: native refused {}, placed {}",
+            m.refused + m.missed, m.refused, m.missed, m.placed + m.wrong, m.wrong, m.other,
+            m.unanswered_refused, m.unanswered_placed
+        );
         let name = if ceiling {
             println!("CEILING, NOT A RESULT: native's account refusals were taken as given");
             "equal with native's refusals given"
@@ -700,6 +834,10 @@ impl<W: Write> Pass<W> {
                 give_refusals(n, &g.added, o);
             }
         }
+        for ((x, n), o) in acts.iter().zip(natives).zip(&out.results) {
+            self.totals.margin.add(x, n, o);
+        }
+        self.totals.margin.flush(h, &mut self.tsv)?;
         let run = Run {
             height: h,
             acts: &acts,
@@ -768,6 +906,7 @@ impl<W: Write> Pass<W> {
                 run.trace_answers(&mut self.tsv)?;
             }
         }
+        e.learn_block(rb, self.fills.is_some().then_some(&sides[..]), !equal);
         Ok(())
     }
 }
@@ -784,8 +923,13 @@ fn main() -> Result<(), Err> {
     let (mut e, report) = HlExecEngine::from_snapshot(&grids, &seed, h0, &next)?;
     drop(seed);
     print!("{}", report.to_text());
+    let mut followed = Vec::new();
     if let Ok(p) = std::env::var("ACCOUNTS") {
-        e.seed_accounts(&serde_json::from_str(&std::fs::read_to_string(p)?)?)?;
+        let seed: p2_node::accounts::AccountSeed =
+            serde_json::from_str(&std::fs::read_to_string(p)?)?;
+        e.seed_accounts(&seed)?;
+        let users = seed.margin.map(|m| m.users).unwrap_or_default();
+        followed = users.into_iter().map(|(user, _)| user).collect();
     }
     if let Ok(p) = std::env::var("ADDRESSES") {
         e.seed_addresses(KnownAddresses::from_bytes(&std::fs::read(p)?)?)?;
@@ -826,6 +970,9 @@ fn main() -> Result<(), Err> {
         pass.block(&mut e, h, &rb)?;
     }
     pass.tsv.flush()?;
+    if let Some(p) = env("MARGIN_DUMP") {
+        std::fs::write(p, e.margin_dump(&followed).join("\n"))?;
+    }
     pass.totals.print(h - h0, h0, &e, pass.ceiling);
     let mut bad = e.resync_errors() > 0;
     if let Some(p) = args.get(6) {

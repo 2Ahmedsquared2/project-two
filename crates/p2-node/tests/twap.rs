@@ -240,6 +240,9 @@ fn a_bad_seed_is_refused() {
 /// Native's side of a slice's fill.
 fn native_fill(user: &str, id: u64, sz: &str) -> p2_node::accounts::NativeFill {
     p2_node::accounts::NativeFill {
+        px: String::new(),
+        fee: None,
+        liquidation: None,
         user: user.into(),
         coin: "BTC".into(),
         side: "B".into(),
