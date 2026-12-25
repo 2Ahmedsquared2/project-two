@@ -11,6 +11,7 @@
 credentials
 credentials.json
 .aws/credentials
+__pycache__/
 
 # a recorded session names the host: it stays out of the repo
 /host/__pycache__/
