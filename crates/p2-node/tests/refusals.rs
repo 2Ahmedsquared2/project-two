@@ -55,6 +55,7 @@ fn run(e: &mut HlExecEngine, user: Option<&str>, action: &Value) -> (ActionResul
         user,
         vault_address: None,
         expires_after: None,
+        signature: None,
     };
     let mut out = e.execute_block(1_000_000_000, &[ua]);
     (out.results.remove(0), out.book_diffs)
@@ -519,6 +520,7 @@ fn an_approval_action_makes_the_table_unknown_again() {
         user: Some(A),
         vault_address: None,
         expires_after: None,
+        signature: None,
     };
     let block = [ua("order", &o), ua("approveBuilderFee", &approve)];
     let out = e.execute_block(1_000_000_000, &block);
@@ -541,6 +543,7 @@ fn a_vault_order_with_a_builder_is_undecided() {
         user: Some(A),
         vault_address: Some(A),
         expires_after: None,
+        signature: None,
     };
     let out = e.execute_block(1_000_000_000, &[ua]);
     assert_eq!(out.results, [ActionResult::Unsupported]);

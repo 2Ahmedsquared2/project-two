@@ -32,6 +32,7 @@ fn run(e: &mut HlExecEngine, user: &str, action: &Value) -> (ActionResult, Vec<B
         user: Some(user),
         vault_address: None,
         expires_after: None,
+        signature: None,
     };
     let mut out = e.execute_block(1_000_000_000, &[ua]);
     (out.results.remove(0), out.book_diffs)

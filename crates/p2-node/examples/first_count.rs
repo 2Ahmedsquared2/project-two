@@ -2,6 +2,7 @@
 //! Blocks come on stdin. Usage: `first_count GRIDS SEED NEXT_OID DIFFS OUT_TSV [END]`
 //! `FILLS=<file>` also compares native's fills file; `TRACE=n` writes the differences of the first n blocks;
 //! `ACCOUNTS=<file>` seeds account facts (`p2_node::accounts::AccountSeed`).
+//! `ADDRESSES=<file>` seeds every address of the state file (`p2_node::signer::KnownAddresses`).
 //! `CEILING=account` is a diagnostic, not a count: legs native refuses for the account's margin, spot balance, number of
 //! open orders or open interest cap get native's refusal as given, everything else is computed. Never report it as exact.
 //! `AT=h,h,..` writes everything of those blocks. Traces hold user addresses: keep them on the machine.
@@ -14,6 +15,7 @@ use p2_node::accounts::NativeFill;
 use p2_node::engine::{bundle_lens, ActionResult, BlockOutcome, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, FillText, HlExecEngine, NextOid};
 use p2_node::replay::{compare, ReplayBlock};
+use p2_node::signer::KnownAddresses;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -764,6 +766,9 @@ fn main() -> Result<(), Err> {
     print!("{}", report.to_text());
     if let Ok(p) = std::env::var("ACCOUNTS") {
         e.seed_accounts(&serde_json::from_str(&std::fs::read_to_string(p)?)?)?;
+    }
+    if let Ok(p) = std::env::var("ADDRESSES") {
+        e.seed_addresses(KnownAddresses::from_bytes(&std::fs::read(p)?)?)?;
     }
     let open = |p: &str| std::fs::File::open(p).map(BufReader::new);
     let mut diffs = BlockBatches::<_, BookDiff>::new(open(&args[4])?);
