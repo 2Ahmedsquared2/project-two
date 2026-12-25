@@ -98,14 +98,11 @@ pub struct FillAmounts {
 
 /// Actions that change no balance and no order (the node applies their
 /// effect, or they have none on spot funds).
-const HARMLESS: [&str; 29] = [
+const HARMLESS: [&str; 26] = [
     "updateLeverage",
     "updateIsolatedMargin",
     "topUpIsolatedOnlyMargin",
     "approveBuilderFee",
-    "reserveRequestWeight",
-    "priorityBid",
-    "gossipPriorityBid",
     "setReferrer",
     "registerReferrer",
     "evmUserModify",
@@ -130,6 +127,11 @@ const HARMLESS: [&str; 29] = [
     "twapOrder",
     "twapCancel",
 ];
+
+/// Whether an action moves no funds.
+pub(crate) fn is_harmless(ty: &str) -> bool {
+    HARMLESS.contains(&ty)
+}
 
 /// Native's own addresses: funds sent there leave for the `HyperEVM`.
 const SYSTEM: u8 = 0x20;

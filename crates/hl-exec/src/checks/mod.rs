@@ -104,11 +104,6 @@ impl<T: Copy + Default> Journaled<T> {
         }
     }
 
-    /// The cells changed in this block, each once per change.
-    pub(crate) fn changed(&self) -> Vec<u32> {
-        self.journal.iter().map(|e| e.0).collect()
-    }
-
     pub(crate) fn len(&self) -> u32 {
         u32::try_from(self.cells.len()).unwrap_or(u32::MAX)
     }

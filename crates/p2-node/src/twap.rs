@@ -14,9 +14,13 @@
 //!   significant figures (23 of 23 slices above 99,999 lots, all of one TWAP).
 //! - **Refused.** Native ends a TWAP when it refuses one of its slices; that
 //!   slice took an oid (94 TWAPs of one account, each refused at its first
-//!   slice). Why it refuses is not modelled: we learn of it when the block is
-//!   corrected.
-//! - **Not run here:** a randomised TWAP, because its sizes are not known.
+//!   slice). An account whose margin does not cover one lot is refused here
+//!   too; any other refusal we learn of when the block is corrected.
+//! - **Randomised.** The slice counts for 80 to 119 % of a share towards the
+//!   target instead of 100 %: `80 + block time in ms % 40`, so the same for
+//!   every TWAP of the block (216 of 219 blocks where the fills give the
+//!   percentage). It sends when the target is above what is done (470 of 470
+//!   filled slices), and its last slice takes what is left (3 of 3).
 
 use std::collections::BTreeMap;
 
@@ -64,7 +68,7 @@ pub(crate) struct Twap {
     pub asset: Asset,
     pub side: Side,
     pub reduce_only: bool,
-    pub randomize: bool,
+    randomize: bool,
     pub stop: Option<u64>,
     lots: u64,
     slices: u64,
@@ -122,14 +126,25 @@ impl Twap {
         u64::try_from(px).ok().filter(|&p| p > 0)
     }
 
-    /// The size of the slice that is due, if one is sent. `twelve`: 12 dollars
-    /// in the asset's ticks times lots.
-    pub(crate) fn size(&self, twice_mid: u128, twelve: u128) -> Option<u64> {
-        let target = u128::from(self.lots) * u128::from(self.slice.min(self.slices));
-        if target <= u128::from(self.done) * u128::from(self.slices) {
+    /// What the slice due in a block at `now_ns` counts for, in percent.
+    fn percent(&self, now_ns: u64) -> u128 {
+        if self.randomize && self.slice < self.slices {
+            80 + u128::from(now_ns / 1_000_000 % 40)
+        } else {
+            100
+        }
+    }
+
+    /// The size of the slice that is due, if one is sent in a block at
+    /// `now_ns`. `twelve`: 12 dollars in the asset's ticks times lots.
+    pub(crate) fn size(&self, now_ns: u64, twice_mid: u128, twelve: u128) -> Option<u64> {
+        let before = u128::from(self.slice.min(self.slices).checked_sub(1)?);
+        let whole = u128::from(self.slices) * 100;
+        let target = u128::from(self.lots).checked_mul(before * 100 + self.percent(now_ns))?;
+        if target <= u128::from(self.done).checked_mul(whole)? {
             return None;
         }
-        let owed = u64::try_from(target / u128::from(self.slices)).ok()? - self.done;
+        let owed = u64::try_from(target / whole).ok()?.checked_sub(self.done)?;
         // 12 dollars at the limit before it is rounded to a tick.
         let share = match self.side {
             Side::Bid => 103,
@@ -176,6 +191,8 @@ pub(crate) struct Twaps {
     ran: Vec<(u64, u64)>,
     /// `(id, lots filled)` of the slices sent in the last block.
     sent: Vec<(u64, u64)>,
+    /// Those the last block ended with a refused slice.
+    ended: Vec<Twap>,
     /// Slices not run because something about them is not known.
     pub(crate) in_doubt: u64,
 }
@@ -211,6 +228,7 @@ impl Twaps {
     pub(crate) fn due(&mut self, now_ns: u64) -> Vec<Twap> {
         self.ran.clear();
         self.sent.clear();
+        self.ended.clear();
         let second = now_ns / 1_000_000_000;
         let before = self.second.replace(second);
         if before.is_none_or(|b| b == second) {
@@ -226,6 +244,13 @@ impl Twaps {
         }
         due.sort_by_key(|t| (t.dex(), t.due_ns, t.id));
         due
+    }
+
+    /// Its slice was refused.
+    pub(crate) fn end(&mut self, id: u64) {
+        if let Some(i) = self.list.iter().position(|t| t.id == id) {
+            self.ended.push(self.list.remove(i));
+        }
     }
 
     /// A slice of `id` was sent and filled for `lots`.
@@ -263,6 +288,12 @@ impl Twaps {
     /// After a block that was corrected: puts native's fills in the place of
     /// ours. `fills`: `(id, lots)`.
     pub(crate) fn correct(&mut self, fills: &[(u64, u64)]) {
+        // Filled by native after all.
+        for t in std::mem::take(&mut self.ended) {
+            if fills.iter().any(|f| f.0 == t.id) {
+                self.list.push(t);
+            }
+        }
         for (id, before) in std::mem::take(&mut self.ran) {
             if let Some(t) = self.list.iter_mut().find(|t| t.id == id) {
                 t.done = before;
@@ -282,7 +313,39 @@ impl Twaps {
 
 #[cfg(test)]
 mod tests {
-    use super::five_figures;
+    use super::{five_figures, Twap, TwapSeed, Twaps};
+    use hl_exec::User;
+
+    /// A refused slice ends the TWAP, unless native's block shows a fill of it.
+    #[test]
+    fn a_refused_slice_ends_a_twap() {
+        for (fills, left) in [(vec![], vec![]), (vec![(7, 3)], vec![(7, 5, 2)])] {
+            let seed = TwapSeed {
+                id: 7,
+                user: String::new(),
+                asset: 0,
+                buy: true,
+                lots: 100,
+                secs: 3_000,
+                reduce_only: false,
+                randomize: false,
+                stop: None,
+                due_ns: 6_000_000_000,
+                slice: 1,
+                done: 2,
+            };
+            let mut all = Twaps::default();
+            all.list.extend(Twap::from_seed(&seed, User([1; 20])));
+            all.due(5_000_000_000);
+            assert_eq!(all.due(7_000_000_000).len(), 1);
+            all.end(7);
+            all.sent(7, 0);
+            assert!(all.list.is_empty());
+            all.correct(&fills);
+            let now: Vec<_> = all.list.iter().map(|t| (t.id, t.done, t.slice)).collect();
+            assert_eq!(now, left);
+        }
+    }
 
     #[test]
     fn sizes_keep_five_figures() {

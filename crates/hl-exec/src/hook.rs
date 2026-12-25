@@ -12,7 +12,7 @@
 //! an engine answers as it did without accounts.
 
 use crate::account::{Accounts, StateCheck, UserId};
-use crate::margin::{Margin, MarkInput, Verdict};
+use crate::margin::{Budget, Change, Margin, MarkInput, Verdict};
 use crate::types::{Asset, Fill, Oid, OrderReq, OrderStatus, Px, RejectReason, Side, Sz, Tif};
 
 /// An order leg about to reach the book.
@@ -64,6 +64,17 @@ pub trait AccountHook {
         accounts: &Accounts,
     ) -> Result<(), OrderStatus>;
 
+    /// The mark of a perp, when it is known.
+    fn mark_price(&self, _asset: Asset) -> Option<Px> {
+        None
+    }
+
+    /// What the account can spend on an order that matches at once; `None`:
+    /// no limit is known.
+    fn budget(&self, _uid: UserId, _order: &OrderReq) -> Option<Budget> {
+        None
+    }
+
     /// A resting order was filled.
     fn maker_filled(&mut self, fill: &Fill, accounts: &mut Accounts);
 
@@ -79,6 +90,9 @@ pub trait AccountHook {
 
     /// A resting order left the book for good.
     fn gone(&mut self, _oid: Oid) {}
+
+    /// What an action that is no order does to accounts, at its place.
+    fn changed(&mut self, _changes: &[Change]) {}
 
     /// New prices for an asset's mark, with its book's best bid and ask.
     fn mark(&mut self, _prices: &MarkInput, _bid: Option<Px>, _ask: Option<Px>) {}
@@ -123,7 +137,7 @@ impl Rules {
     /// ..." also where margin would refuse it (72,209 legs in mainnet blocks
     /// 1232430001..=1232433000), so that check, which the engine makes after
     /// this one, wins. A leg that matches at once is measured as one lot.
-    fn perp_margin(&self, leg: &StateLeg<'_>) -> Result<(), OrderStatus> {
+    fn perp_margin(&mut self, leg: &StateLeg<'_>) -> Result<(), OrderStatus> {
         let Some(m) = &self.margin else {
             return Ok(());
         };
@@ -135,12 +149,31 @@ impl Rules {
         match m.check(leg.uid.0, o.asset, o.side, o.px.0, o.sz.0, crosses) {
             Verdict::Pass => Ok(()),
             Verdict::Refuse => Err(OrderStatus::Rejected(RejectReason::InsufficientMargin)),
-            Verdict::Abstain => Err(OrderStatus::Unsupported),
+            Verdict::Abstain => {
+                let why = m.why(leg.uid.0);
+                Err(self.abstain(why))
+            }
         }
+    }
+
+    fn abstain(&mut self, why: &'static str) -> OrderStatus {
+        match self.abstained.iter_mut().find(|(k, _)| *k == why) {
+            Some((_, n)) => *n += 1,
+            None => self.abstained.push((why, 1)),
+        }
+        OrderStatus::Unsupported
     }
 }
 
 impl AccountHook for Rules {
+    fn mark_price(&self, asset: Asset) -> Option<Px> {
+        self.margin.as_ref()?.known_mark(asset).map(Px)
+    }
+
+    fn budget(&self, uid: UserId, o: &OrderReq) -> Option<Budget> {
+        self.margin.as_ref()?.budget(uid.0, o.asset, o.side)
+    }
+
     // One arm per rule as they are built, each rule in its own file.
     fn check(
         &mut self,
@@ -162,13 +195,7 @@ impl AccountHook for Rules {
         };
         match judged {
             Ok(v) => v.status(),
-            Err(why) => {
-                match self.abstained.iter_mut().find(|(k, _)| *k == why) {
-                    Some((_, n)) => *n += 1,
-                    None => self.abstained.push((why, 1)),
-                }
-                Err(OrderStatus::Unsupported)
-            }
+            Err(why) => Err(self.abstain(why)),
         }
     }
 
@@ -211,6 +238,14 @@ impl AccountHook for Rules {
     fn gone(&mut self, oid: Oid) {
         if let Some(m) = &mut self.margin {
             m.gone(oid.0);
+        }
+    }
+
+    fn changed(&mut self, changes: &[Change]) {
+        if let Some(m) = &mut self.margin {
+            for c in changes {
+                m.act(c);
+            }
         }
     }
 

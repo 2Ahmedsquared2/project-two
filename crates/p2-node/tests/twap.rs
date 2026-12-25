@@ -199,14 +199,54 @@ fn past_its_stop_price_or_with_nothing_to_reduce_a_slice_costs_no_oid() {
 #[test]
 fn what_is_not_known_is_not_run() {
     let mut e = engine();
-    let mut random = twap(1, T1, 0, 6 * S);
-    random.randomize = true;
     let mut reduce = twap(2, T2, 0, 6 * S);
     reduce.reduce_only = true;
-    e.seed_twaps(&[random, reduce]).unwrap();
+    e.seed_twaps(&[reduce]).unwrap();
     empty(&mut e, 7 * S);
     assert_eq!(fills(&e), []);
-    assert_eq!(e.slices_in_doubt(), 2);
+    assert_eq!(e.slices_in_doubt(), 1);
+}
+
+#[test]
+fn the_blocks_millisecond_sets_a_randomised_size() {
+    const MS: u64 = 1_000_000;
+    let mut e = engine();
+    // 1,000 lots a slice for each, and one draw for the whole block.
+    let mut a = twap(1, T1, 0, 6 * S);
+    a.randomize = true;
+    let b = TwapSeed {
+        id: 2,
+        user: T2.into(),
+        ..a.clone()
+    };
+    e.seed_twaps(&[a, b]).unwrap();
+    // 7,000 ms are a multiple of 40: 80 % of a slice.
+    empty(&mut e, 7 * S + 999_999);
+    assert_eq!(fills(&e), [(6, "0.8".to_owned()), (7, "0.8".to_owned())]);
+    // 39 more: 119 %, and what the slice before left out.
+    empty(&mut e, 37 * S + 39 * MS);
+    assert_eq!(fills(&e), [(8, "1.39".to_owned()), (9, "1.39".to_owned())]);
+    // 80 % again: 2,800 lots, of which 2,190 are done.
+    empty(&mut e, 67 * S + 40 * MS);
+    assert_eq!(
+        fills(&e),
+        [(10, "0.61".to_owned()), (11, "0.61".to_owned())]
+    );
+}
+
+#[test]
+fn a_randomised_twap_ahead_of_the_draw_waits_and_the_last_slice_takes_all() {
+    let mut e = engine();
+    // Slice 2 of 3: 80 % asks for 1,800 lots in all, 100 % for 2,000.
+    let mut ahead = twap(1, T1, 0, 6 * S);
+    ahead.randomize = true;
+    (ahead.lots, ahead.secs, ahead.slice, ahead.done) = (3_000, 60, 2, 1_800);
+    e.seed_twaps(&[ahead]).unwrap();
+    empty(&mut e, 7 * S);
+    assert_eq!(fills(&e), []);
+    // 80 % again, and still everything that is left.
+    empty(&mut e, 37 * S + 40_000_000);
+    assert_eq!(fills(&e), [(6, "1.2".to_owned())]);
 }
 
 #[test]
