@@ -1587,10 +1587,41 @@ impl<H: AccountHook> Engine<H> {
                     continue;
                 };
                 ok &= room >= f.sz.0 || !self.ro.contains(uid, b, side, oid);
+                let before = self.szi(uid, b);
                 ok &= self.add_position(uid, b, side, f.sz.0).is_some();
+                self.drop_closing(user, b, before, self.szi(uid, b));
             }
         }
         ok
+    }
+
+    /// The account's position on book `b`, long above 0.
+    fn szi(&self, uid: UserId, b: u32) -> i64 {
+        let slot = u16::try_from(b).ok().map(AssetIx);
+        let slot = slot.and_then(|asset| self.accounts.position_slot(uid, asset));
+        let held = slot.and_then(|s| self.accounts.position(s));
+        held.map_or(0, |p| p.szi)
+    }
+
+    /// Native drops the reduce-only trigger orders that would have closed a
+    /// position once it is closed or turned (395 of 395 in blocks
+    /// 1232430001..=1232440000), not those attached to an order that rests (2
+    /// of 2). It says so nowhere.
+    fn drop_closing(&mut self, user: User, b: u32, before: i64, after: i64) {
+        if before == 0 || before.signum() == after.signum() {
+            return;
+        }
+        let side = if before > 0 { Side::Ask } else { Side::Bid };
+        let of = self.waiting.closing(b, user, side);
+        let lone = of.filter(|&oid| {
+            let fire = self.waiting.get(oid).and_then(|w| w.fire);
+            let parent = fire.and_then(|f| f.parent);
+            !parent.is_some_and(|p| self.oids.contains_key(&p))
+        });
+        let lone: Vec<Oid> = lone.collect();
+        for oid in lone {
+            self.waiting.remove(oid);
+        }
     }
 
     /// The book the maker of `f` rested on, `b` being the taker's.
@@ -1669,11 +1700,14 @@ impl<H: AccountHook> Engine<H> {
     }
 
     fn try_set_position(&mut self, user: User, asset: Asset, lots: i64) -> Option<()> {
-        let book = AssetIx(u16::try_from(*self.by_asset.get(&asset)?).ok()?);
+        let b = *self.by_asset.get(&asset)?;
+        let book = AssetIx(u16::try_from(b).ok()?);
         let uid = self.accounts.user_id(user).ok()?;
+        let before = self.szi(uid, b);
         let slot = self.accounts.open_position(uid, book).ok()?;
         self.accounts.position_mut(slot)?.szi = lots;
         self.accounts.release_position(slot);
+        self.drop_closing(user, b, before, lots);
         Some(())
     }
 

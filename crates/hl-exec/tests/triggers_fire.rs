@@ -308,3 +308,82 @@ fn a_correction_puts_it_back() {
     assert!(price(&mut e, 95, None));
     assert_eq!(fills(&e), [], "cancelled, it is gone for good");
 }
+
+/// HOLDER, long 5, sells `sz` to the maker's bids.
+fn sell(e: &mut Engine, sz: u64) {
+    let o = OrderReq {
+        asset: PERP,
+        side: Side::Ask,
+        px: Px(98),
+        sz: Sz(sz),
+        reduce_only: false,
+        tif: Tif::Ioc,
+        cloid: None,
+        priority: 0,
+        pre_reject: None,
+        oid_hint: None,
+    };
+    let (user, orders) = (HOLDER, &[o][..]);
+    let out = e.execute_block(1_500, &[UserAction::Order { user, orders }]);
+    assert!(!out.has_unsupported && !out.fills.is_empty());
+}
+
+#[test]
+fn it_goes_with_the_position_it_closes() {
+    // Sold in part it stays; to nothing or beyond it goes.
+    for (sz, left) in [(4, 1), (5, 0), (7, 0)] {
+        let mut e = engine();
+        wait(&mut e, HOLDER, STOP, stop());
+        sell(&mut e, sz);
+        assert_eq!(e.waiting_count(), left, "sold {sz}");
+        // A position opened later is not its own.
+        assert!(e.set_position(HOLDER, PERP, 5));
+        assert!(price(&mut e, 95, None));
+        assert_eq!(fills(&e).is_empty(), left == 0, "sold {sz}");
+    }
+    // The same when native's fills say so.
+    for (lots, left) in [(1, 1), (0, 0), (-1, 0)] {
+        let mut e = engine();
+        wait(&mut e, HOLDER, STOP, stop());
+        assert!(e.set_position(HOLDER, PERP, lots));
+        assert_eq!(e.waiting_count(), left, "now {lots}");
+    }
+}
+
+#[test]
+fn others_stay_when_a_position_closes() {
+    let buys = Fire {
+        side: Side::Bid,
+        ..stop()
+    };
+    let opens = Fire {
+        reduce_only: false,
+        ..stop()
+    };
+    // Attached to an order that rests: the maker's first.
+    let attached = Fire {
+        parent: Some(Oid(100)),
+        ..stop()
+    };
+    for (user, fire) in [
+        (HOLDER, buys),
+        (HOLDER, opens),
+        (HOLDER, attached),
+        (MAKER, stop()),
+    ] {
+        let mut e = engine();
+        wait(&mut e, user, STOP, fire);
+        assert!(e.set_position(HOLDER, PERP, 0));
+        assert_eq!(e.waiting_count(), 1, "{fire:?}");
+    }
+}
+
+#[test]
+fn a_correction_brings_back_what_a_close_took() {
+    let mut e = engine();
+    wait(&mut e, HOLDER, STOP, stop());
+    sell(&mut e, 5);
+    assert_eq!(e.waiting_count(), 0);
+    e.resync(&[]).unwrap();
+    assert_eq!(e.waiting_count(), 1);
+}

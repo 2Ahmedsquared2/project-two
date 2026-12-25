@@ -4,12 +4,13 @@
 //! prices ([`crate::Engine::set_fire`]). In blocks 1232430001..=1232440000 the orders in this
 //! list, with those of the state before them, explain 2,139 of the 2,184
 //! successful or refused cancels that name one; the other 45 had fired or were
-//! dropped by native, which the driver learns from native's block.
+//! dropped by native, which the driver learns from native's block. Those that
+//! close a position go with it.
 
 use std::collections::{BTreeSet, HashMap};
 
 use crate::engine::Fx;
-use crate::types::{Cloid, Fire, Oid, OrderRef, Px, User};
+use crate::types::{Cloid, Fire, Oid, OrderRef, Px, Side, User};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Waiting {
@@ -30,6 +31,8 @@ pub(crate) struct WaitingOrders {
     by_cloid: HashMap<CloidKey, Oid, Fx>,
     /// Those with a [`Fire`]: book, whether it fires upwards, trigger price.
     by_price: BTreeSet<(u32, bool, Px, Oid)>,
+    /// Those with a reduce-only [`Fire`]: book, owner, whether it buys.
+    by_owner: BTreeSet<(u32, User, bool, Oid)>,
     /// This block's changes, with what they replaced.
     oid_journal: Vec<(Oid, Option<Waiting>)>,
     cloid_journal: Vec<(CloidKey, Option<Oid>)>,
@@ -54,7 +57,7 @@ impl WaitingOrders {
         }
     }
 
-    /// Sets what `oid` is, in the price index too; what it was.
+    /// Sets what `oid` is, in the two indexes too; what it was.
     fn put(&mut self, oid: Oid, new: Option<Waiting>) -> Option<Waiting> {
         let old = match new {
             Some(w) => self.by_oid.insert(oid, w),
@@ -66,6 +69,16 @@ impl WaitingOrders {
         }
         if let Some(k) = new.and_then(key) {
             self.by_price.insert(k);
+        }
+        let closing = |w: Waiting| {
+            let f = w.fire.filter(|f| f.reduce_only)?;
+            Some((w.book, w.user, f.side == Side::Bid, oid))
+        };
+        if let Some(k) = old.and_then(closing) {
+            self.by_owner.remove(&k);
+        }
+        if let Some(k) = new.and_then(closing) {
+            self.by_owner.insert(k);
         }
         old
     }
@@ -88,6 +101,18 @@ impl WaitingOrders {
         let down = (book, false, mark, low)..=(book, false, Px(u64::MAX), high);
         let both = self.by_price.range(up).chain(self.by_price.range(down));
         both.map(|k| k.3)
+    }
+
+    /// The reduce-only orders of `user` on `book` that trade on `side`.
+    pub(crate) fn closing(
+        &self,
+        book: u32,
+        user: User,
+        side: Side,
+    ) -> impl Iterator<Item = Oid> + '_ {
+        let buys = side == Side::Bid;
+        let all = (book, user, buys, Oid(0))..=(book, user, buys, Oid(u64::MAX));
+        self.by_owner.range(all).map(|k| k.3)
     }
 
     pub(crate) fn get(&self, oid: Oid) -> Option<Waiting> {
