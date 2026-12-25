@@ -6,7 +6,7 @@
 //! counts below are "blocks read, blocks checked". What was not recorded, or
 //! needs margin or balances, has no answer.
 //!
-//! State changes with our own answers; [`System::learn`] puts it right from
+//! State changes with our own answers; `System::learn` puts it right from
 //! native's after a correction. An answer never uses native's answer to the
 //! same action.
 
