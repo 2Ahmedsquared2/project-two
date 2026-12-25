@@ -156,7 +156,7 @@ pub enum Mode {
     Standard,
     /// One balance over spot and every dex of the same collateral.
     Unified,
-    /// Portfolio margin: never answered.
+    /// Portfolio margin: answered only where a unified account could pay.
     Portfolio,
 }
 
@@ -302,6 +302,9 @@ struct Entry {
 struct Acct {
     mode: Mode,
     followed: bool,
+    /// Its spot balance, part of its margin, changed in a way that is not
+    /// booked yet: no answer until [`Margin::settle_spot`] gives it.
+    spot_open: bool,
     /// By dex.
     cash: Vec<i128>,
     /// `(token, total, hold)`.
@@ -378,6 +381,10 @@ pub struct Margin {
     last_journal: Vec<(Asset, u64)>,
     /// The block's isolated margin updates, in order.
     asked: Vec<((u32, Asset, i128), Option<IsoFigures>)>,
+    /// What was free at the block's updates to a lower cross leverage.
+    lowered: Vec<((u32, Asset, u32), Option<i128>)>,
+    /// Accounts that may wait for [`Margin::settle_spot`].
+    open: Vec<u32>,
     epoch: u32,
     on: bool,
     funding: bool,
@@ -468,6 +475,7 @@ impl Margin {
         let a = Acct {
             mode,
             followed: true,
+            spot_open: false,
             cash: Vec::new(),
             spot: Vec::new(),
             pos: Vec::new(),
@@ -579,6 +587,7 @@ impl Margin {
         self.order_journal.clear();
         self.last_journal.clear();
         self.asked.clear();
+        self.lowered.clear();
         self.on = true;
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -659,11 +668,39 @@ impl Margin {
     }
 
     /// The account's spot balance changed in a way that is not booked: no
-    /// answer for it any more if that balance is part of its margin.
+    /// answer for it, if that balance is part of its margin, until
+    /// [`Margin::settle_spot`].
     pub fn spot_moved(&mut self, uid: u32) {
-        if self.mode(uid).is_some_and(|m| m != Mode::Standard) {
-            self.unfollow(uid);
+        let waits = |a: &Acct| a.mode == Mode::Standard || a.spot_open;
+        if self.users.get(&uid).is_none_or(waits) {
+            return;
         }
+        if let Some(a) = self.user_mut(uid) {
+            a.spot_open = true;
+            self.open.push(uid);
+        }
+    }
+
+    /// The accounts whose spot balances are to be given again.
+    #[must_use]
+    pub fn open_spot(&self) -> &[u32] {
+        &self.open
+    }
+
+    /// The dexes' collateral tokens, some more than once.
+    #[must_use]
+    pub fn collaterals(&self) -> &[u32] {
+        &self.coll
+    }
+
+    /// Between blocks: `(token, total, held)` of every collateral token of
+    /// an account that [`Margin::open_spot`] names.
+    pub fn settle_spot(&mut self, uid: u32, spot: Vec<(u32, i128, i128)>) {
+        if let Some(a) = self.user_mut(uid).filter(|a| a.spot_open) {
+            a.spot = spot;
+            a.spot_open = false;
+        }
+        self.open.retain(|u| *u != uid);
     }
 
     /// Load: a resting order on something that is not a perp, of an account
@@ -870,7 +907,27 @@ impl Margin {
                 return;
             }
         }
+        if let Change::Leverage(uid, asset, lev, true) = *change {
+            let own = self.position(uid, asset);
+            if own.unwrap_or(self.default_pos(asset)).lev > lev {
+                let room = self.room_at(uid, asset, lev);
+                self.lowered.push(((uid, asset, lev), room));
+                // Refused: 75 of 75 with less than nothing free, none of 86
+                // others, in blocks 1232430001..=1232440000.
+                if room.is_some_and(|r| r < 0) {
+                    return;
+                }
+            }
+        }
         self.apply(change);
+    }
+
+    /// What was free at the block's next update to a lower cross leverage
+    /// like this.
+    pub fn lowered(&mut self, uid: u32, asset: Asset, lev: u32) -> Option<i128> {
+        let key = (uid, asset, lev);
+        let at = self.lowered.iter().position(|x| x.0 == key)?;
+        self.lowered.remove(at).1
     }
 
     /// The figures of the block's next `updateIsolatedMargin` like this.
@@ -882,7 +939,7 @@ impl Margin {
 
     fn iso_figures(&self, uid: u32, asset: Asset) -> Option<IsoFigures> {
         let am = self.assets.get(&asset).filter(|a| a.known && !self.blind)?;
-        let acct = self.users.get(&uid).filter(|a| a.followed)?;
+        let acct = self.known(uid)?;
         if self.funding || acct.mode == Mode::Portfolio {
             return None;
         }
@@ -942,6 +999,12 @@ impl Margin {
         if let Some(a) = self.user_mut(uid) {
             a.followed = false;
         }
+    }
+
+    /// The account, if all that its margin depends on is known.
+    fn known(&self, uid: u32) -> Option<&Acct> {
+        let a = self.users.get(&uid)?;
+        (a.followed && !a.spot_open).then_some(a)
     }
 
     /// The account's mode, while it is followed.
@@ -1069,10 +1132,26 @@ impl Margin {
         sz: u64,
         one_lot: bool,
     ) -> Option<Figures> {
+        if self.mode(uid)? == Mode::Portfolio {
+            return None;
+        }
+        self.measure(uid, asset, side, px, sz, one_lot)
+    }
+
+    /// [`Self::figures`], a portfolio-margin account taken as unified.
+    fn measure(
+        &self,
+        uid: u32,
+        asset: Asset,
+        side: Side,
+        px: u64,
+        sz: u64,
+        one_lot: bool,
+    ) -> Option<Figures> {
         let am = self.assets.get(&asset).filter(|a| a.known && !self.blind)?;
-        let acct = self.users.get(&uid).filter(|a| a.followed)?;
+        let acct = self.known(uid)?;
         let open = acct.pos.iter().any(|x| x.1.s != 0);
-        if acct.mode == Mode::Portfolio || (self.funding && open) {
+        if self.funding && open {
             return None;
         }
         let buy = side == Side::Bid;
@@ -1108,6 +1187,34 @@ impl Margin {
         })
     }
 
+    /// What would be free with a cross leverage of `lev` for `asset`, position
+    /// and orders as they are. `None` where [`Self::figures`] has none, or
+    /// the asset is isolated.
+    #[must_use]
+    pub fn room_at(&self, uid: u32, asset: Asset, lev: u32) -> Option<i128> {
+        let am = self.assets.get(&asset).filter(|a| a.known && !self.blind)?;
+        let acct = self.known(uid)?;
+        let open = acct.pos.iter().any(|x| x.1.s != 0);
+        if acct.mode == Mode::Portfolio || (self.funding && open) {
+            return None;
+        }
+        let own = acct.pos(asset).copied();
+        let own = own.unwrap_or(self.default_pos(asset));
+        if own.iso {
+            return None;
+        }
+        let none = Entry::default();
+        let entry = acct.entry(asset).unwrap_or(&none);
+        let (pos, mark) = (i128::from(own.s), i128::from(am.mark));
+        let orders = need(entry.ntl, entry.sz, pos, mark);
+        let value = mul(pos.abs(), mark);
+        let (free, _) = self.free_and_gross(acct, am.dex, entry.reserved)?;
+        let back = fdiv(value, i128::from(own.lev.max(1)));
+        let lev = i128::from(lev.max(1));
+        let held = fdiv(value, lev).saturating_add(fdiv(orders, lev));
+        Some(free.saturating_add(back).saturating_sub(held))
+    }
+
     /// What the account can spend on an order that matches at once. `None`
     /// where the rule was not seen to hold: the order reduces a position, adds
     /// to an isolated one or adds no reservation, or there are no figures.
@@ -1138,7 +1245,7 @@ impl Margin {
     /// position values there. Isolated positions count in the second only.
     fn free_and_gross(&self, acct: &Acct, dex: u32, back: i128) -> Option<(i128, i128)> {
         let coll = self.collateral(dex)?;
-        let unified = acct.mode == Mode::Unified;
+        let unified = acct.mode != Mode::Standard;
         let shares = |d: u32| d == dex || (unified && self.collateral(d) == Some(coll));
         let mut free = back;
         let mut gross = 0i128;
@@ -1174,6 +1281,16 @@ impl Margin {
         Some((free, gross))
     }
 
+    /// Free margin of a followed account in the dexes with collateral
+    /// `token`, in micro-dollars.
+    #[must_use]
+    pub fn free_of(&self, uid: u32, token: u32) -> Option<i128> {
+        let acct = self.known(uid)?;
+        let dexes = 0..u32::try_from(self.coll.len()).unwrap_or(u32::MAX);
+        let mut held = dexes.filter(|&d| self.collateral(d) == Some(token));
+        Some(self.free_and_gross(acct, held.next()?, 0)?.0)
+    }
+
     /// Why [`Margin::check`] abstained.
     #[must_use]
     pub fn why(&self, uid: u32) -> &'static str {
@@ -1181,6 +1298,7 @@ impl Margin {
             _ if self.blind => "margin: fills of a block were not given",
             None => "margin: account not in the state file",
             Some(a) if !a.followed => "margin: account not followed any more",
+            Some(a) if a.spot_open => "margin: spot funds moved, balance not known",
             Some(a) if a.mode == Mode::Portfolio => "margin: portfolio margin",
             Some(a) if self.funding && a.pos.iter().any(|x| x.1.s != 0) => {
                 "margin: funding was settled"
@@ -1206,8 +1324,16 @@ impl Margin {
             // Not a perp: this rule says nothing.
             return Verdict::Pass;
         }
-        self.figures(uid, asset, side, px, sz, crosses)
-            .map_or(Verdict::Abstain, |f| f.verdict())
+        let verdict = self
+            .measure(uid, asset, side, px, sz, crosses)
+            .map_or(Verdict::Abstain, |f| f.verdict());
+        // Portfolio margin asks for no more than a unified account's rule: of
+        // the orders that pass it in blocks 1232430001..=1232440000 none was
+        // refused for margin (1,211); of 427 that do not, 11 were.
+        if verdict == Verdict::Refuse && self.mode(uid) == Some(Mode::Portfolio) {
+            return Verdict::Abstain;
+        }
+        verdict
     }
 }
 
@@ -1367,7 +1493,11 @@ mod tests {
     #[test]
     fn no_answer_for_accounts_and_assets_we_do_not_follow() {
         let mut m = state(Mode::Portfolio, 1_000);
-        assert_eq!(m.check(U, BTC, Side::Bid, 100, 1, false), Verdict::Abstain);
+        // What a unified account could not pay, portfolio margin may allow.
+        assert_eq!(m.check(U, BTC, Side::Bid, 100, 1, false), Verdict::Pass);
+        let much = m.check(U, BTC, Side::Bid, 100, 1_000_000, false);
+        assert_eq!(much, Verdict::Abstain);
+        assert!(m.figures(U, BTC, Side::Bid, 100, 1, false).is_none());
         assert_eq!(m.check(8, BTC, Side::Bid, 100, 1, false), Verdict::Abstain);
         let mut s = state(Mode::Standard, 1_000);
         s.unfollow(U);
@@ -1380,7 +1510,7 @@ mod tests {
     }
 
     #[test]
-    fn spot_activity_ends_the_answers_of_a_unified_account_only() {
+    fn spot_activity_stops_a_unified_account_until_its_balance_is_given() {
         const SPOT: Asset = 10_107;
         let mut m = state(Mode::Unified, 1_000);
         m.add_user(8, Mode::Standard);
@@ -1388,14 +1518,26 @@ mod tests {
         m.seed_spot_order(9, SPOT, 77);
         m.rested(8, SPOT, 1, Side::Bid, 5, 5);
         m.fill(8, SPOT, true, 5, 5, 0);
-        assert!(m.follows(8) && m.follows(U) && m.follows(9));
+        assert_eq!(m.open_spot(), [0u32; 0]);
+        let ask = |m: &Margin| m.check(U, BTC, Side::Bid, 100, 1, false);
+        assert_eq!(ask(&m), Verdict::Pass);
         m.rested(U, SPOT, 2, Side::Bid, 5, 5);
-        assert!(!m.follows(U));
-        m.gone(77);
-        assert!(!m.follows(9));
-        let mut m = state(Mode::Unified, 1_000);
         m.fill(U, SPOT, false, 5, 5, 0);
-        assert!(!m.follows(U));
+        m.gone(77);
+        assert_eq!(m.open_spot(), [U, 9]);
+        assert_eq!(ask(&m), Verdict::Abstain);
+        assert!(m.figures(U, BTC, Side::Bid, 100, 1, false).is_none());
+        // What the account has now is what is given, not what it had.
+        m.settle_spot(U, vec![(0, 70_000, 10_000)]);
+        assert_eq!(m.open_spot(), [9]);
+        assert_eq!(ask(&m), Verdict::Pass);
+        let f = m.figures(U, BTC, Side::Bid, 100, 1, false);
+        let mut fresh = state(Mode::Unified, 1_000);
+        fresh.set_spot(U, 0, 70_000, 10_000);
+        assert_eq!(f, fresh.figures(U, BTC, Side::Bid, 100, 1, false));
+        // Nothing is open, so nothing is taken.
+        m.settle_spot(U, vec![(0, 0, 0)]);
+        assert_eq!(f, m.figures(U, BTC, Side::Bid, 100, 1, false));
     }
 
     #[test]

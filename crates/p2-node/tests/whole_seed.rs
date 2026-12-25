@@ -1338,3 +1338,114 @@ fn a_fired_trigger_is_explained_by_the_trigger() {
         .difference
         .is_some());
 }
+
+fn twap_order(sz: &str, minutes: u64, reduce_only: bool) -> Value {
+    json!({"type": "twapOrder", "twap":
+        {"a": 0, "b": true, "s": sz, "r": reduce_only, "m": minutes, "t": false}})
+}
+
+fn twap_status(s: &Value) -> Value {
+    json!({"status": "ok", "response": {"type": "twapOrder", "data": {"status": s}}})
+}
+
+fn answers(e: &mut HlExecEngine, h: u64, acts: &[Value]) -> Vec<Option<Value>> {
+    let any = json!({"status": "err", "response": "x"});
+    let acts: Vec<_> = acts.iter().map(|a| (A, a.clone(), any.clone())).collect();
+    let b = block(h, &acts, &json!([]));
+    let results = run(e, &b).results;
+    let one = |r| match r {
+        ActionResult::Response(v) => Some(v),
+        ActionResult::Unsupported => None,
+    };
+    results.into_iter().map(one).collect()
+}
+
+/// The next ids after the last one native gave; nothing before it gave one,
+/// nor for orders of a kind it was not seen to take.
+#[test]
+fn a_twap_order_gets_the_next_id() {
+    let running = |id: u64| Some(twap_status(&json!({"running": {"twapId": id}})));
+    let mut e = seeded(&json!([bid(A, 1, &json!({}))]), 5);
+    let mut sell = order(false, "Gtc", None);
+    sell["p"] = json!("101");
+    let rests = statuses("order", &json!([{"resting": {"oid": 5}}]));
+    let mut ask = new_diff(B, 5, "1.0");
+    ask["side"] = json!("A");
+    ask["px"] = json!("101.0");
+    let first = twap_order("5", 30, false);
+    let b = block(
+        11,
+        &[
+            (B, orders(&[sell], &json!("na")), rests),
+            (A, first.clone(), running(7).unwrap()),
+        ],
+        &json!([ask]),
+    );
+    let out = run(&mut e, &b);
+    assert_eq!(out.results[1], ActionResult::Unsupported);
+    e.resync_block(&b, &out);
+    let asked = [
+        first,
+        twap_order("1.1", 30, false), // 110.55 dollars
+        twap_order("5", 4, false),
+        twap_order("5", 10_081, false),
+        twap_order("5", 30, true),
+        twap_order("1.2", 5, false),
+    ];
+    let want = [running(8), None, None, None, None, running(9)];
+    assert_eq!(answers(&mut e, 12, &asked), want);
+}
+
+/// A TWAP of our own answer runs without a correction, and one that native
+/// refused after all does not.
+#[test]
+fn a_twap_we_answered_runs_until_a_correction_takes_it_back() {
+    let running = |id: u64| twap_status(&json!({"running": {"twapId": id}}));
+    let mut sell = order(false, "Gtc", None);
+    sell["p"] = json!("101");
+    sell["s"] = json!("40");
+    let rests = statuses("order", &json!([{"resting": {"oid": 5}}]));
+    let mut ask = new_diff(B, 5, "40.0");
+    ask["side"] = json!("A");
+    ask["px"] = json!("101.0");
+    for (corrected, ids, next) in [(false, vec![7, 8], 9), (true, vec![7], 8)] {
+        let mut e = seeded(&json!([bid(A, 1, &json!({}))]), 5);
+        let acts = [
+            (B, orders(&[sell.clone()], &json!("na")), rests.clone()),
+            (A, twap_order("5", 5, false), running(7)),
+        ];
+        let b = block(11, &acts, &json!([ask]));
+        let out = run(&mut e, &b);
+        e.resync_block(&b, &out);
+        let no = json!({"status": "err", "response": "x"});
+        let b = block(12, &[(A, twap_order("6", 5, false), no)], &json!([]));
+        let out = run(&mut e, &b);
+        assert_eq!(out.results, [ActionResult::Response(running(8))]);
+        if corrected {
+            e.resync_block(&b, &out);
+        }
+        e.execute_block(b.block().time_ns + 1_000_000_000, &[]);
+        assert_eq!(e.compare_slices(&[]).only_ours, ids);
+        let said = answers(&mut e, 13, &[twap_order("5", 5, false)]);
+        assert_eq!(said, [Some(running(next))]);
+    }
+}
+
+/// A market native called halted stays so until something says it trades.
+#[test]
+fn a_twap_order_on_a_halted_market_is_refused() {
+    let halted = twap_status(&json!({"error": "Trading is halted."}));
+    let ask = [twap_order("5", 30, false)];
+    let mut e = seeded(&json!([]), 5);
+    assert_eq!(answers(&mut e, 11, &ask), [None]);
+    let b = block(12, &[(A, ask[0].clone(), halted.clone())], &json!([]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    assert_eq!(answers(&mut e, 13, &ask), [Some(halted.clone())]);
+    let resume = json!({"type": "perpDeploy", "haltTrading": {"coin": "BTC", "isHalted": false}});
+    let done = json!({"status": "ok", "response": {"type": "default"}});
+    let b = block(14, &[(B, resume, done)], &json!([]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    assert_eq!(answers(&mut e, 15, &ask), [None]);
+}

@@ -98,7 +98,7 @@ pub struct FillAmounts {
 
 /// Actions that change no balance and no order (the node applies their
 /// effect, or they have none on spot funds).
-const HARMLESS: [&str; 26] = [
+const HARMLESS: [&str; 28] = [
     "updateLeverage",
     "updateIsolatedMargin",
     "topUpIsolatedOnlyMargin",
@@ -123,6 +123,8 @@ const HARMLESS: [&str; 26] = [
     "validatorL1UpdateReferenceOracle",
     "validatorL1Status",
     "trailingStop",
+    "voteL1Hash",
+    "voteAbciDigest",
     // Its slices are orders, their fills are native's.
     "twapOrder",
     "twapCancel",
@@ -265,6 +267,24 @@ fn unwrapped<'a>(a: &UserAction<'a>) -> (Option<User>, &'a str, &'a Value) {
     let inner = &payload["action"];
     let of = payload["multiSigUser"].as_str().and_then(address);
     (of, inner["type"].as_str().unwrap_or_default(), inner)
+}
+
+/// Whether the action sets an account's mode to the one it has: in blocks
+/// 1232430001..=1232440000 431 of 454 accepted ones did.
+fn keeps_mode(engine: &mut Exec, ty: &str, x: &Value, who: Option<User>) -> bool {
+    if !matches!(ty, "userSetAbstraction" | "agentSetAbstraction") {
+        return false;
+    }
+    let named = x["user"].as_str().and_then(address).or(who);
+    let uid = named.and_then(|u| engine.accounts().lookup(&u));
+    let has = uid.and_then(|u| engine.accounts().checks().spot.mode(u));
+    let to = match x["abstraction"].as_str() {
+        Some("i") => Mode::Standard,
+        Some("u") => Mode::Unified,
+        Some("p") => Mode::Portfolio,
+        _ => return false,
+    };
+    has == Some(to)
 }
 
 /// The legs of an order or modify action that are trigger orders.
@@ -608,6 +628,9 @@ impl Driver {
             let (who, ty, body) = unwrapped(a);
             let applied = APPLIED.contains(&a.action_type);
             if applied || ty == "evmRawTx" || HARMLESS.contains(&ty) || !went_through(i) {
+                continue;
+            }
+            if keeps_mode(engine, ty, body, who) {
                 continue;
             }
             let signer = a.user.and_then(address);

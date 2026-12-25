@@ -16,6 +16,7 @@ use hl_exec::{Asset, User};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::auction::{Auction, AuctionSeed, Bid};
 use crate::engine::UserAction;
 use crate::hl_exec_engine::parse_user;
 
@@ -44,6 +45,8 @@ pub struct SystemSeed {
     pub oracle_dexes: Vec<OracleDex>,
     /// `(account, its signers, signatures needed)` of the updaters above.
     pub multisigs: Vec<(String, Vec<String>, usize)>,
+    /// The auctions of `gossipPriorityBid`, by slot.
+    pub gossip: Vec<AuctionSeed>,
 }
 
 /// Leverage limits of one perp.
@@ -87,11 +90,16 @@ pub(crate) struct Holdings<'a> {
     pub(crate) position: &'a dyn Fn(Asset) -> Option<i64>,
     /// Whether it has, or had in this block, an order on the book.
     pub(crate) resting: &'a dyn Fn(Asset) -> bool,
+    /// The free margin that a lower cross leverage would leave, at the
+    /// action's place, when that is known.
+    pub(crate) room: Option<i128>,
 }
 
 /// Best bid and ask by coin, in [`SCALE`] parts.
 pub(crate) type Quotes = HashMap<String, (Option<u128>, Option<u128>)>;
 
+/// 75 of 75 with less than nothing free at the new leverage.
+const NO_ROOM: &str = "Cross position does not have sufficient margin available to decrease leverage. To decrease leverage, deposit more collateral.";
 /// Decimals prices are compared at.
 pub(crate) const SCALE: u32 = 12;
 /// Cross leverage of a pair that was never set, if the asset allows it: 26 of
@@ -101,6 +109,8 @@ const DEFAULT_LEVERAGE: u64 = 20;
 /// are 2,697 ms apart; that native refuses under 2.5 s is from memory of the
 /// docs, not read again. It only ever withholds an answer.
 const ORACLE_GAP_MS: u64 = 2_500;
+/// Native's answer to a bid after the round was won.
+const ROUND_WON: &str = "Gas auction completed. Try again later.";
 /// Heights whose votes are kept.
 const VOTE_HEIGHTS: usize = 16;
 
@@ -168,6 +178,9 @@ pub(crate) struct System {
     deposits: HashSet<(User, String)>,
     dexes: HashMap<String, Dex>,
     multisigs: HashMap<User, (HashSet<User>, usize)>,
+    gossip: Vec<Auction>,
+    /// The block's time.
+    now_ns: u64,
 }
 
 /// The types answered here. `SetGlobalAction` is too, but the book needs its
@@ -189,6 +202,7 @@ pub(crate) fn handles(action_type: &str) -> bool {
             | "NetChildVaultPositionsAction"
             | "perpDeploy"
             | "multiSig"
+            | "gossipPriorityBid"
     )
 }
 
@@ -267,12 +281,23 @@ impl System {
             y.multisigs
                 .insert(address(user)?, (addresses(signers)?, *needed));
         }
+        for g in &s.gossip {
+            let a = Auction::seed(g).ok_or("an auction's numbers contradict each other")?;
+            y.gossip.push(a);
+        }
         Ok(y)
     }
 
-    /// Before a block.
-    pub(crate) fn begin(&mut self) {
+    /// Before a block at `now_ns`.
+    pub(crate) fn begin(&mut self, now_ns: u64) {
         self.replaced.clear();
+        self.now_ns = now_ns;
+        self.gossip.iter_mut().for_each(Auction::begin);
+    }
+
+    fn slot(&mut self, v: &Value) -> Option<&mut Auction> {
+        let slot = usize::try_from(v["slotId"].as_u64()?).ok()?;
+        self.gossip.get_mut(slot)
     }
 
     /// Native's answer to `a`, sent for `user`; `None` when it is not known.
@@ -328,6 +353,15 @@ impl System {
             }
             // 89 and 134 answers, none refused, of one bridge signer.
             "SetGlobalAction" => (self.bridge.contains(&user) && is_set_global(v)).then(set_global),
+            "gossipPriorityBid" => {
+                let (max, now) = (v["maxGas"].as_u64()?, self.now_ns);
+                self.slot(v)?.answer(max, now).map(|b| {
+                    refused(match b {
+                        Bid::Low => "Gas fee is greater than the maximum fee set by user",
+                        Bid::Late => ROUND_WON,
+                    })
+                })
+            }
             "perpDeploy" => {
                 let known = self.dex_prices(user, v, now_ms, quotes);
                 known.then(set_global)
@@ -345,8 +379,9 @@ impl System {
         self.modes.get(&user).map(String::as_str)
     }
 
-    /// 1,322 and 1,979 answers. Without one: what lowers a leverage that a
-    /// position, an order or the cross account needs margin for.
+    /// 1,322 and 1,979 answers. Without one: what lowers a leverage that an
+    /// isolated position or its order needs margin for, or a cross account
+    /// whose free margin is not known.
     fn update_leverage(&mut self, user: User, v: &Value, held: &Holdings<'_>) -> Option<Value> {
         let (asset, new) = leverage_of(v)?;
         let limit = *self.limits.get(&asset)?;
@@ -379,8 +414,11 @@ impl System {
                 (!new.cross || new.value >= old.value) && free()
             }
             Some(old) if new.value > old.value => new.value <= limit.last_tier || empty,
-            Some(_) => !new.cross && free(),
-            None => free(),
+            Some(_) if new.cross => match held.room {
+                Some(room) if room < 0 => return Some(refused(NO_ROOM)),
+                room => room.is_some(),
+            },
+            _ => free(),
         };
         accepted.then(|| {
             let before = self.leverage.insert((user, asset), new);
@@ -546,6 +584,12 @@ impl System {
             }
             "setReferrer" if native["response"] == "Referrer already set" => {
                 self.referrers.insert(user, Referrer::Set);
+            }
+            "gossipPriorityBid" if accepted || native["response"] == ROUND_WON => {
+                let now = self.now_ns;
+                if let Some(a) = self.slot(v) {
+                    a.learn(accepted, now);
+                }
             }
             "voteAbciDigest" | "voteL1Hash" => self.learn_vote(user, kind, v, native),
             "perpDeploy" if v.get("setOracle").is_some() => {

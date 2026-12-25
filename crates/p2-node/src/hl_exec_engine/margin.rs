@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 
+use hl_exec::account::UserId;
 use hl_exec::hook::Rules;
 use hl_exec::margin::{Change, Margin, MarkInput, Mode, Pos, Purse};
 use hl_exec::{Asset, Side};
@@ -31,7 +32,8 @@ const HOUR_MS: u64 = 3_600_000;
 const USDC: u32 = 0;
 
 /// Actions that move spot balances only: nothing to a standard account.
-const SPOT_ONLY: [&str; 6] = [
+const SPOT_ONLY: [&str; 7] = [
+    "borrowLend",
     "spotSend",
     "claimRewards",
     "cDeposit",
@@ -40,7 +42,7 @@ const SPOT_ONLY: [&str; 6] = [
     "userOutcome",
 ];
 /// Actions that move money in ways that are not modelled.
-const NOT_MODELLED: [&str; 3] = ["vaultTransfer", "withdraw3", "borrowLend"];
+const NOT_MODELLED: [&str; 2] = ["vaultTransfer", "withdraw3"];
 /// Transfers that are modelled, unless a multi-sig sends them.
 const MODELLED: [&str; 6] = [
     "sendAsset",
@@ -64,8 +66,11 @@ const NAMED_LOSE: [&str; 9] = [
     "priorityBid",
     "topUpIsolatedOnlyMargin",
 ];
-/// Orders: native's fills and book changes say what they do.
-const NO_MONEY: [&str; 6] = [
+/// Orders: native's fills and book changes say what they do. And votes of
+/// validators, which move nothing.
+const NO_MONEY: [&str; 8] = [
+    "voteL1Hash",
+    "voteAbciDigest",
     "order",
     "cancel",
     "cancelByCloid",
@@ -364,6 +369,51 @@ impl HlExecEngine {
         for op in &ops {
             m.apply(op);
         }
+        self.settle_spot();
+    }
+
+    /// Gives the margin state the spot balances that the block changed, from
+    /// the state of the spot rule, which books them to the wei.
+    fn settle_spot(&mut self) {
+        let Some(m) = self.inner.hook().margin() else {
+            return;
+        };
+        let spot = &self.inner.accounts().checks().spot;
+        let mut tokens = m.collaterals().to_vec();
+        tokens.sort_unstable();
+        tokens.dedup();
+        let balances = |uid: u32| -> Option<Vec<(u32, i128, i128)>> {
+            let one = |&t: &u32| {
+                let (total, held) = spot.exact(UserId(uid), u16::try_from(t).ok()?)?;
+                Some((t, total, held))
+            };
+            tokens.iter().map(one).collect()
+        };
+        let open = m.open_spot().iter();
+        let known: Vec<_> = open
+            .map(|&u| (u, balances(u), spot.is_lost(UserId(u))))
+            .collect();
+        let Some(m) = self.inner.hook_mut().margin_mut() else {
+            return;
+        };
+        for (uid, spot, lost) in known {
+            match spot {
+                Some(s) => m.settle_spot(uid, s),
+                None if lost => {
+                    m.unfollow(uid);
+                    m.settle_spot(uid, Vec::new());
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Whether an accepted change of an account's mode is to the one it has.
+    fn keeps_mode(&self, x: &Value, me: Option<u32>) -> bool {
+        let named = text(x, "user").map_or(me, |a| self.uid(a));
+        let margin = self.inner.hook().margin();
+        let has = named.and_then(|u| margin?.mode(u));
+        has.is_some() && has == text(x, "abstraction").and_then(mode_of)
     }
 
     /// The margin state of every followed account in `users`, one line of
@@ -589,6 +639,7 @@ impl HlExecEngine {
                     _ => ops.extend(me.map(Change::Lose)),
                 }
             }
+            "userSetAbstraction" | "agentSetAbstraction" if self.keeps_mode(x, me) => {}
             "userSetAbstraction" | "agentSetAbstraction" => ops.extend(me.map(Change::Lose)),
             _ if MODELLED.contains(&ty) && !multi => {
                 match me.and_then(|u| self.transfer(ty, x, u)) {

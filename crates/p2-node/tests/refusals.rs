@@ -119,6 +119,50 @@ fn a_whole_price_may_have_any_number_of_figures() {
     assert_eq!(run(&mut e, Some(A), &o).0, want);
 }
 
+/// Prices and sizes made up; the rule is of blocks 1232430001..=1232440000.
+#[test]
+fn a_price_twenty_times_off_is_refused_and_takes_no_oid() {
+    let book = |e: &mut HlExecEngine| {
+        let two = order(&[
+            leg(0, true, "40000", "0.01", "Gtc"),
+            leg(0, false, "40010", "0.01", "Gtc"),
+        ]);
+        run(e, Some(B), &two);
+    };
+    let text = "Order price cannot be more than 95% away from the reference price";
+    let trigger = json!({"a":0,"b":true,"p":"900000","s":"0.01","r":true,
+        "t":{"trigger":{"isMarket":true,"triggerPx":"890000","tpsl":"sl"}}});
+    for (far, rests) in [
+        (leg(0, true, "1000", "0.001", "Ioc"), false),
+        (leg(0, false, "900000", "0.01", "Alo"), false),
+        (trigger, false),
+        (leg(0, true, "2300", "0.01", "Gtc"), true),
+        (leg(0, false, "650000", "0.01", "Gtc"), true),
+    ] {
+        let mut e = engine();
+        book(&mut e);
+        let good = leg(0, true, "39000", "0.01", "Gtc");
+        let (r, _) = run(&mut e, Some(A), &order(&[far.clone(), good]));
+        let want = if rests {
+            json!([{"resting":{"oid":2}}, {"resting":{"oid":3}}])
+        } else {
+            json!([{ "error": text }, {"resting":{"oid":2}}])
+        };
+        assert_eq!(r, statuses(&want), "{far}");
+    }
+    // Too close to the edge to tell, and never recorded on a modify.
+    let mut e = engine();
+    book(&mut e);
+    let near = order(&[leg(0, true, "2000", "0.01", "Gtc")]);
+    assert_eq!(run(&mut e, Some(A), &near).0, ActionResult::Unsupported);
+    let far = batch(0, &leg(0, true, "1000", "0.01", "Gtc"));
+    assert_eq!(run(&mut e, Some(B), &far).0, ActionResult::Unsupported);
+    // Without a book there is no price to be far from.
+    let o = order(&[leg(1, true, "1", "20", "Gtc")]);
+    let want = statuses(&json!([{"resting":{"oid":0}}]));
+    assert_eq!(run(&mut engine(), Some(A), &o).0, want);
+}
+
 /// Every refusal is per leg, and a leg refused by these checks takes no oid.
 #[test]
 fn a_refused_leg_leaves_its_neighbours_alone() {

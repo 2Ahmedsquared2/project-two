@@ -29,9 +29,14 @@
 //! native's took more than we had. An order that the least amount covers
 //! passes; one that the most amount does not cover is refused.
 //!
-//! No answer (abstention): an order between the two; a portfolio-margin
-//! account; a unified account with perp exposure on a collateral token; an
-//! account after an action that moves funds and is not applied here, after an
+//! What the free balance covers also passes for a portfolio-margin account
+//! (322 orders, none refused for the balance) and for a unified account whose
+//! perp positions use the token as collateral (933, none refused); there the
+//! hook asks the margin too.
+//!
+//! No answer (abstention): an order between the two; one that the balance of
+//! those two kinds of account does not cover, as they can borrow or use
+//! margin; an account after an action that moves funds and is not applied here, after an
 //! EVM transaction or after a fill of ours whose fee is not known; a market
 //! whose tokens the state file does not hold; a short IOC on an outcome market.
 
@@ -257,6 +262,29 @@ impl SpotBalances {
                 f.moved = false;
             }
         }
+    }
+
+    /// The account's mode, if the state file was read for it.
+    #[must_use]
+    pub fn mode(&self, uid: UserId) -> Option<Mode> {
+        self.facts(uid).mode
+    }
+
+    /// Whether what the account has will not be known again.
+    #[must_use]
+    pub fn is_lost(&self, uid: UserId) -> bool {
+        let f = self.facts(uid);
+        let account = f.mode.is_none() || f.moved || f.evm || f.gained;
+        !self.on || self.lost || account || self.flags.get(uid.0).broken
+    }
+
+    /// `(total, held)` of a token, where both are known to the last wei.
+    #[must_use]
+    pub fn exact(&self, uid: UserId, token: u16) -> Option<(i128, i128)> {
+        let c = self.cell(uid, token);
+        let open = c.owed != 0 || c.rebate != 0 || self.above.contains_key(&(uid.0, token));
+        let known = !self.is_lost(uid) && !open && c.hold >= 0 && c.total >= c.hold;
+        known.then_some((c.total, c.hold))
     }
 
     /// Whether the account's funds may have moved unseen.
@@ -630,6 +658,21 @@ impl SpotBalances {
         self.judge(leg).unwrap_or(Verdict::Abstain)
     }
 
+    /// The token is collateral of a unified account's perp positions.
+    fn exposed(&self, uid: UserId, token: u16) -> bool {
+        let f = self.facts(uid);
+        f.mode == Some(Mode::Unified) && f.perp && self.collateral.contains(&token)
+    }
+
+    /// The token and the wei of it an order holds, when they are also
+    /// collateral of its unified account's perp positions.
+    pub(crate) fn holds_collateral(&self, leg: &StateLeg<'_>) -> Option<(u16, i128)> {
+        let o = leg.order;
+        let (token, per_lot) = self.holds(leg.book, o.side, o.px)?;
+        let need = amount(per_lot, o.sz.0)?;
+        self.exposed(leg.uid, token).then_some((token, need))
+    }
+
     /// [`SpotBalances::check`], with the reason of an abstention.
     ///
     /// # Errors
@@ -659,9 +702,6 @@ impl SpotBalances {
         let Some(mode) = facts.mode else {
             return Err("spot: account not in the state file");
         };
-        if mode == Mode::Portfolio {
-            return Err("spot: portfolio margin");
-        }
         if facts.moved {
             return Err("spot: funds moved by an action that is not applied");
         }
@@ -676,13 +716,16 @@ impl SpotBalances {
         if flags.broken || c.hold < 0 {
             return Err("spot: an amount did not fit");
         }
-        if mode == Mode::Unified && facts.perp && self.collateral.contains(&token) {
-            return Err("spot: unified account with perp exposure, collateral token");
-        }
         // Native holds no more than there is: a hold above our total shows a
         // credit we did not see.
         if c.total.max(c.hold) - c.hold - c.owed >= need {
             return Ok(Verdict::Pass);
+        }
+        if mode == Mode::Portfolio {
+            return Err("spot: portfolio margin");
+        }
+        if self.exposed(leg.uid, token) {
+            return Err("spot: unified account with perp exposure, collateral token");
         }
         let above = self.above.get(&(leg.uid.0, token)).copied();
         let most = c.total.saturating_add(above.unwrap_or(0));
@@ -876,6 +919,9 @@ mod tests {
         let mut r = rule();
         r.track(U, Mode::Portfolio);
         assert_eq!(verdict(&r, &o), Verdict::Abstain);
+        // It can borrow what it lacks, but what it has always pays.
+        r.set_total(U, 0, 1_000_000_000);
+        assert_eq!(verdict(&r, &o), Verdict::Pass);
         let mut r = rule();
         r.mark_evm(U);
         assert_eq!(verdict(&r, &o), Verdict::Abstain);
@@ -904,6 +950,9 @@ mod tests {
         assert_eq!(verdict(&r, &buy), REFUSED);
         r.mark_perp(U);
         assert_eq!(verdict(&r, &buy), Verdict::Abstain);
+        r.set_total(U, 0, 1_000_000_000);
+        assert_eq!(verdict(&r, &buy), Verdict::Pass);
+        r.set_total(U, 0, 0);
         // Token 5 is no collateral.
         assert_eq!(verdict(&r, &order(Side::Ask, 3, 1, Tif::Alo)), REFUSED);
     }
