@@ -340,7 +340,24 @@ keep_state() { # keep_state FILE : a hard link in abci/ (a copy where that fails
 hash_now() {
   local pid
   pid="$(native_pid)"
-  if [ -n "$pid" ]; then sha256sum "/proc/$pid/exe" | cut -d' ' -f1; fi
+  if [ -n "$pid" ]; then sha256sum "$PROC/$pid/exe" | cut -d' ' -f1; fi
+}
+start_hash() { head -n1 "$SESSION_DIR/binary-hash.txt" | cut -d' ' -f1; }
+HASHED_ID="" # exe_id of the binary that was last read whole and has the start hash
+exe_id() { # "<pid> <device>:<inode>" of the running binary, or empty. Linux lets nobody write a file that runs: another build is another process or file
+  local pid id
+  pid="$(native_pid)"
+  if [ -n "$pid" ] && id="$(stat -L -c '%d:%i' "$PROC/$pid/exe" 2> /dev/null)"; then echo "$pid $id"; fi
+}
+hash_changed() { # for the stop checks: reads the binary only when its process or file is another one, since each read loads the machine beside native
+  local id h
+  id="$(exe_id)"
+  if [ -n "$id" ] && [ "$id" = "$HASHED_ID" ]; then return 1; fi
+  h="$(hash_now 2> /dev/null || true)"
+  if [ -z "$h" ]; then return 1; fi # native between two starts: looked at again next time
+  if [ "$h" != "$(start_hash)" ]; then return 0; fi
+  HASHED_ID="$id"
+  return 1
 }
 
 halt() { # halt REASON : stop native, pack what exists, exit 3
@@ -393,7 +410,7 @@ check_stops() {
   avail="$(avail_mb)"
   if ((avail < MIN_AVAIL_MB)); then halt "memory pressure: MemAvailable ${avail} MB is under ${MIN_AVAIL_MB} MB"; fi
   if [ -s "$SESSION_DIR/binary-hash.txt" ]; then
-    if hash_differs; then halt "the hl-node binary hash changed since the start (a run on two builds is void)"; fi
+    if hash_changed; then halt "the hl-node binary hash changed since the start (a run on two builds is void)"; fi
   fi
   mf="$(native_majflt)"
   now="$(uptime_s)"
@@ -564,12 +581,14 @@ wait_for_tip() { # wait_for_tip MINUTES LABEL : returns 0 at the tip, 1 on the l
 }
 
 record_hash() { # record_hash LABEL
-  local pid exe sum
+  local pid exe sum id
   pid="$(native_pid)"
   if [ -z "$pid" ]; then halt "no hl-node process: its hash cannot be recorded"; fi
   exe="$(readlink "$PROC/$pid/exe")"
+  id="$(exe_id)"
   sum="$(sha256sum "$PROC/$pid/exe" | cut -d' ' -f1)"
   printf '%s  %s  %s  %s\n' "$sum" "$exe" "$1" "$(date -u +%FT%TZ)" >> "$SESSION_DIR/binary-hash.txt"
+  if [ "$sum" = "$(start_hash)" ]; then HASHED_ID="$id"; fi # the stop checks need not read it again
   printf '%s\n' "$exe" > "$SESSION_DIR/hl-node.path"
   { echo "== $1 $(date -u +%FT%TZ)"; "$exe" --version 2>&1 | head -n3; } >> "$SESSION_DIR/binary-version.txt" || true
 }
@@ -1240,7 +1259,7 @@ list_expected() {
 hash_differs() { # a native that is just starting again has no hash to read: that is no other hash
   local h
   h="$(hash_now 2> /dev/null || true)"
-  [ -n "$h" ] && [ "$h" != "$(head -n1 "$SESSION_DIR/binary-hash.txt" | cut -d' ' -f1)" ]
+  [ -n "$h" ] && [ "$h" != "$(start_hash)" ]
 }
 hash_unchanged() {
   if hash_differs; then

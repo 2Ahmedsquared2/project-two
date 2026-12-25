@@ -1637,4 +1637,27 @@ for d in "$DIFFS" "$STATUSES" "$FILLS" "$MISC"; do
   sed -n '/temporary volume may be deleted only when/,/^## /p' "$page" | grep -q "$d" && ok "D3: with $d in its file list" || bad "D3: with $d in its file list"
 done
 
+# ==== the gate findings of PR 136 ====
+# L1: the stop checks read native's binary once, and again only when its process or its file is another one.
+stub stat '[ "$1 $2" = "-L -c" ] || exit 9
+[ -e "$HOME/stat-broken" ] && exit 1
+/usr/bin/stat -L -c "$3" "$4" 2> /dev/null || /usr/bin/stat -L -f %d:%i "$4"' # GNU, else macOS
+h1="$work/hash1"
+hashed() { # hashed CODE : native is process 77; $HOME/reads has a line for each time its binary is read whole
+  rm -rf "$h1"; mkbin "$h1"; cp -R "$h1/proc/77" "$h1/proc/78"; echo 77 > "$h1/pid"
+  fn "$h1" "$stops"'sched 400; at_min 100; PROC="$HOME/proc"; native_pid() { cat "$HOME/pid"; }; native_majflt() { :; }
+    sha256sum() { echo read >> "$HOME/reads"; command sha256sum "$@"; }; record_hash start; for i in 1 2 3; do check_stops; done; '"$1"'; echo WENT-ON'
+}
+reads() { wc -l < "$h1/reads" | tr -d ' '; }
+out="$(hashed :)"; expect "L1: the stop checks go on with the same binary" 0 $? "^WENT-ON" "$out"
+[ "$(reads)" = 1 ] && ok "L1: it is read once, not at each check" || bad "L1: it is read once, not at each check ($(reads) times)"
+out="$(hashed 'echo 78 > "$HOME/pid"; check_stops; check_stops')"; expect "L1: another process of the same build goes on" 0 $? "^WENT-ON" "$out"
+[ "$(reads)" = 2 ] && ok "L1: and is read once more" || bad "L1: and is read once more ($(reads) times)"
+out="$(hashed 'echo other > "$HOME/new"; mv "$HOME/new" "$HOME/run-bin"; check_stops')"
+expect "L1: another file under the same process number still stops" 3 $? "STOP CONDITION.*hash changed" "$out"
+out="$(hashed ': > "$HOME/stat-broken"; check_stops; check_stops')"
+[ "$(reads)" = 3 ] && ok "L1: a file that cannot be told apart is read each time" || bad "L1: a file that cannot be told apart is read each time ($(reads) times)"
+out="$(hashed 'echo "aaa  x" > "$SESSION_DIR/binary-hash.txt"; HASHED_ID=""; record_hash capture-A; check_stops')"
+expect "L1: a build that is recorded later and is not the start build still stops" 3 $? "STOP CONDITION.*hash changed" "$out"
+
 exit "$fail"
