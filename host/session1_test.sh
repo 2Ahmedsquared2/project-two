@@ -1743,9 +1743,9 @@ expect "L3: test b sums the files written since the restart" 0 0 "^1 0.250000\$"
 # S9: after a failed pack the last line fits what the host does next.
 for n in yes no; do
   packed; if [ "$n" = yes ]; then echo x > "$c/upload.conf"; fi
-  out="$(T_TAR=fail fn "$k" "$seven"'bash() { :; }; step7')"
-  if [ "$n" = yes ]; then expect "S9: with an upload.conf it says that the machine powers off" 4 $? "PACK FAILED.*powers off in 2 min and the sudo grant is gone" "$out"
-  else expect "S9: without one that it stays on" 4 $? "PACK FAILED.*The machine is on and billed" "$out"; fi
+  out="$(T_TAR=fail fn "$k" "$seven"'bash() { :; }; step7')"; rc=$?
+  if [ "$n" = yes ]; then expect "S9: with an upload.conf it says that the machine powers off" 4 "$rc" "PACK FAILED.*powers off in 2 min and the sudo grant is gone" "$out"
+  else expect "S9: without one that it stays on" 4 "$rc" "PACK FAILED.*The machine is on and billed" "$out"; fi
 done
 
 # S8: what comes out of the archives names the machine and the bucket too: git ignores it, and the page says what it holds.
