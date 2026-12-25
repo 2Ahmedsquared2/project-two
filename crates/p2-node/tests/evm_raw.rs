@@ -93,6 +93,26 @@ fn a_waiting_transaction_of_the_seed_has_no_answer() {
     assert_eq!(send(&mut e, 1_000_500, &[RAW]), [ActionResult::Unsupported]);
 }
 
+/// The seed gives the content of what came in since the pool's last block.
+#[test]
+fn a_fresh_transaction_of_the_seed_is_known() {
+    let mut s = seed();
+    s["pending"] = json!([[SENDER, 0]]);
+    s["fresh"] = json!([RAW]);
+    let mut e = engine(&s);
+    let known = refused("L1 eth api error: already known");
+    assert_eq!(send(&mut e, 1_000_500, &[RAW]), [known]);
+}
+
+#[test]
+fn a_fresh_transaction_that_does_not_decode_is_refused() {
+    let mut s = seed();
+    s["fresh"] = json!(["0x02"]);
+    let seed: AccountSeed = serde_json::from_value(json!({"height": 0, "evm": s})).unwrap();
+    let mut e = HlExecEngine::new(&[]);
+    assert!(e.seed_accounts(&seed).is_err());
+}
+
 #[test]
 fn a_seed_that_does_not_parse_is_refused() {
     let mut s = seed();

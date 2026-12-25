@@ -86,6 +86,10 @@ pub struct EvmSeed {
     pub last_second: u64,
     /// `(address, nonce)` of every waiting transaction, both pools.
     pub pending: Vec<(String, u64)>,
+    /// Of `pending`, the raw transactions in hex that came in after their
+    /// pool's last block. `None`: not said which did, so any may have.
+    #[serde(default)]
+    pub fresh: Option<Vec<String>>,
     /// `(address, t)` of every account with a `t` above 0: at least its nonce.
     pub counts: Vec<(String, u64)>,
     /// Accounts whose transactions go to big blocks.
