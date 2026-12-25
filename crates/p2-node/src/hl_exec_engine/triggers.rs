@@ -5,7 +5,10 @@
 use hl_exec::{Fire, Oid, Px, Side, Sz};
 use serde_json::Value;
 
-use super::{lots_of, order_legs, parse_fixed, parse_user, placed_oid, statuses, HlExecEngine};
+use super::{
+    lots_of, order_legs, parse_fixed, parse_user, placed_oid, priority_of, statuses, HlExecEngine,
+    Placed,
+};
 use crate::accounts::{TriggerSeed, TriggersSeed};
 use crate::replay::ReplayBlock;
 
@@ -51,9 +54,10 @@ impl HlExecEngine {
     }
 
     /// After a block and its correction, if it needed one: what the trigger
-    /// orders do that wait since this block. One we cannot read never fires.
+    /// orders are and do that wait since this block. One we cannot read never
+    /// fires.
     pub(super) fn learn_triggers(&mut self, b: &ReplayBlock) {
-        if !self.triggers || self.waits.is_empty() {
+        if self.waits.is_empty() {
             return;
         }
         for (i, (a, native)) in b
@@ -68,6 +72,20 @@ impl HlExecEngine {
                 .unwrap_or(a.action);
             let legs = order_legs(action);
             let oid = |l: usize| self.waits.get(&(i, l)).copied().map(Oid);
+            // What rests when one fires. A correction has noted it already.
+            let prio = match action["type"].as_str() {
+                Some("order") => priority_of(action.get("grouping")),
+                _ => Some(0),
+            };
+            for (l, leg) in legs.iter().enumerate() {
+                if let Some(oid) = oid(l) {
+                    let of = Placed::of(leg, prio);
+                    self.unheld.known.entry(oid.0).or_insert(of);
+                }
+            }
+            if !self.triggers {
+                continue;
+            }
             let grouped = matches!(
                 action.get("grouping").and_then(Value::as_str),
                 Some("normalTpsl" | "positionTpsl")

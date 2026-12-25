@@ -207,6 +207,8 @@ pub struct Engine<H = Rules> {
     waiting: WaitingOrders,
     /// Scratch: the waiting orders that new prices fire.
     firing: Vec<(Asset, Oid)>,
+    /// Waiting orders that fired in this block and found no match.
+    unmatched: Vec<Oid>,
     /// The leg being placed is an order native sends itself (a TWAP slice).
     own_order: bool,
     families: Vec<Vec<User>>,
@@ -409,6 +411,7 @@ impl<H: AccountHook> Engine<H> {
             ro: ReduceOnly::default(),
             waiting: WaitingOrders::default(),
             firing: Vec::new(),
+            unmatched: Vec::new(),
             own_order: false,
             families: Vec::new(),
             clear_sz: vec![None; books.len()],
@@ -647,6 +650,7 @@ impl<H: AccountHook> Engine<H> {
         self.hook.begin();
         self.ro.begin();
         self.waiting.begin();
+        self.unmatched.clear();
         self.block_start_oid = self.next_oid;
         self.out.clear(block_time_ms);
     }
@@ -939,11 +943,15 @@ impl<H: AccountHook> Engine<H> {
             oid_hint: None,
         };
         self.touch(w.book);
-        // A refusal other than for want of a match was not recorded.
-        matches!(
-            self.place_as(who, &o, now, w.book, oid),
-            OrderStatus::Placed { .. } | OrderStatus::Rejected(RejectReason::IocNoMatch)
-        )
+        match self.place_as(who, &o, now, w.book, oid) {
+            OrderStatus::Placed { .. } => true,
+            OrderStatus::Rejected(RejectReason::IocNoMatch) => {
+                self.unmatched.push(oid);
+                true
+            }
+            // Other refusals were not recorded.
+            _ => false,
+        }
     }
 
     fn signer(&mut self, user: User) -> Signer {
@@ -2074,6 +2082,16 @@ impl<H: AccountHook> Engine<H> {
         let r = self.apply_native(native);
         if r.is_err() {
             self.undo_block();
+            return r;
+        }
+        // Native never filled or rested one of these in a later block (22 of 22).
+        for oid in std::mem::take(&mut self.unmatched) {
+            if let Some(w) = self.waiting.get(oid) {
+                self.waiting.remove(oid);
+                if let Some(pair) = w.fire.and_then(|f| f.pair) {
+                    self.waiting.remove(pair);
+                }
+            }
         }
         r
     }

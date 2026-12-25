@@ -6,7 +6,7 @@
 use hl_block::decode_block;
 use hl_node_convert::node::BookDiff;
 use hl_node_convert::snapshot::L4Snapshot;
-use p2_node::engine::{BlockOutcome, Engine};
+use p2_node::engine::{ActionResult, BlockOutcome, Engine};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
 use p2_node::replay::ReplayBlock;
 use serde_json::{json, Value};
@@ -145,5 +145,40 @@ fn a_pair_sent_since_fires_once() {
         e.learn_block(&b, Some(&[]), !equal);
         assert_eq!(price(&mut e, "97.0").book_diffs, []);
         assert_eq!(price(&mut e, "96.0").book_diffs, sold(), "equal: {equal}");
+    }
+}
+
+/// A take-profit with a limit fires and rests with its old oid. Its action
+/// explains it, also when the block that brought it needed no correction: its
+/// owner's position stays known, and the stop of the snapshot fires.
+#[test]
+fn a_trigger_native_fired_leaves_its_owners_position_known() {
+    for equal in [true, false] {
+        let mut e = seeded(&stop_at_95());
+        let act = json!({"type":"order","grouping":{"p":0},"orders":[
+            {"a":0,"b":false,"p":"102","s":"1","r":false,
+             "t":{"trigger":{"isMarket":false,"triggerPx":"110","tpsl":"tp"}}}]});
+        let ok = json!({"status":"ok","response":{"type":"order",
+            "data":{"statuses":[{"resting":{"oid":5}}]}}});
+        let b = block(11, &[(HOLDER, act, ok)], &json!([]));
+        let out = e.execute_block(b.block().time_ns, &b.user_actions());
+        assert_eq!(
+            out.results,
+            [ActionResult::Response(b.native_responses()[0].clone())]
+        );
+        if !equal {
+            e.resync_block(&b, &out);
+            e.learn_fills(&[]);
+        }
+        e.learn_block(&b, Some(&[]), !equal);
+        let rests = json!([{"user":HOLDER,"oid":5,"coin":"BTC","px":"102.0","side":"A",
+            "raw_book_diff":{"new":{"sz":"1.0"}}}]);
+        let b = block(12, &[], &rests);
+        let out = e.execute_block(b.block().time_ns, &b.user_actions());
+        assert_eq!(out.book_diffs, []);
+        e.resync_block(&b, &out);
+        e.learn_fills(&[]);
+        e.learn_block(&b, Some(&[]), true);
+        assert_eq!(price(&mut e, "95.0").book_diffs, sold(), "equal: {equal}");
     }
 }

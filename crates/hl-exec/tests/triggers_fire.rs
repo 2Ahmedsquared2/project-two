@@ -387,3 +387,39 @@ fn a_correction_brings_back_what_a_close_took() {
     e.resync(&[]).unwrap();
     assert_eq!(e.waiting_count(), 1);
 }
+
+/// Native filled or rested 11 of the 33 that found no match with us, in that
+/// very block, and never showed the other 22 again (blocks
+/// 1232430001..=1232440000).
+#[test]
+fn a_correction_does_not_bring_back_what_found_no_match() {
+    let mut e = engine();
+    let pair = Some(Oid(11));
+    let limit = Px(100);
+    wait(
+        &mut e,
+        HOLDER,
+        STOP,
+        Fire {
+            limit,
+            pair,
+            ..stop()
+        },
+    );
+    let f = Fire {
+        px: Px(120),
+        up: true,
+        pair: Some(STOP),
+        ..stop()
+    };
+    wait(&mut e, HOLDER, Oid(11), f);
+    assert!(price(&mut e, 95, None));
+    assert_eq!((fills(&e), e.waiting_count()), (vec![], 0));
+    e.resync(&[]).unwrap();
+    assert_eq!(e.waiting_count(), 0);
+    // Only that block's: another waits on.
+    wait(&mut e, HOLDER, STOP, stop());
+    assert!(price(&mut e, 95, None));
+    e.resync(&[]).unwrap();
+    assert_eq!(e.waiting_count(), 1);
+}
