@@ -204,6 +204,14 @@ class Reuse(unittest.TestCase):
                       [(0.5, IDLE), (1.25, committed("open", "0xA", "0xp"))])
         self.assertEqual((r["matched"], r["p50_ms"], r["reused_ids"]), (1, 250, 0))
 
+    def test_the_earliest_committed_stamp_wins_whatever_the_order_of_the_rows(self):
+        # hour files given as 10 9 11, and a status repeated on a later line
+        for keys in (("0xA", None), (None, "0xp")):
+            with self.subTest(keys=keys):
+                r = join_rows([(1.0, order(keys[0], "0xp"))],
+                              [(0.5, IDLE), *((t, committed("open", *keys)) for t in (1.5, 1.25, 1.75))])
+                self.assertEqual((r["matched"], r["p50_ms"]), (1, 250))
+
     def test_an_order_is_not_joined_to_a_much_older_one(self):
         r = join_rows(self.M + [(100.0, order("0xA", "0xq"))],
                       self.C + [(2.0, committed("open", "0xA", "0xp", oid=1))], skip_first_s=5, grace_s=10)
