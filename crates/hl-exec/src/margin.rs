@@ -21,6 +21,7 @@ use std::collections::HashMap;
 
 use crate::engine::Fx;
 use crate::types::{Asset, Side};
+use crate::votes::{VoteInput, Votes};
 
 /// Floor of `a / b`; 0 when `b` is not positive.
 fn fdiv(a: i128, b: i128) -> i128 {
@@ -364,6 +365,25 @@ struct AssetM {
     known: bool,
 }
 
+impl AssetM {
+    /// The book's own price times [`MARK_SCALE`]: the middle of bid, ask and
+    /// last trade; the last trade when a side is empty.
+    fn book_price(&self, bid: Option<u64>, ask: Option<u64>) -> Option<u128> {
+        let last = if self.last != 0 { self.last } else { self.mark };
+        let price = match (bid, ask) {
+            (Some(bid), Some(ask)) if last != 0 => {
+                let mut three = [bid, ask, last];
+                three.sort_unstable();
+                Some(three[1])
+            }
+            // Never priced and never traded: the tested code took the mid.
+            (Some(_), Some(_)) => None,
+            _ => Some(last).filter(|&l| l != 0),
+        };
+        price.map(|p| u128::from(p) * MARK_SCALE)
+    }
+}
+
 /// Bid and ask notional, bid and ask lots, and what they reserve.
 pub type OrderTotals = ([i128; 2], [i128; 2], i128);
 
@@ -390,6 +410,8 @@ pub struct MarkInput {
     /// Main dex: the first price alone unless there are two more to take
     /// the middle of. Else: the middle of all of them.
     pub main: bool,
+    /// Main dex: the spot price sent with them, scaled alike; 0: none.
+    pub spot: u128,
 }
 
 /// [`MarkInput::cands`] carry this many parts of a grid step.
@@ -430,6 +452,9 @@ pub struct Margin {
     funding: bool,
     /// Something happened that the state did not see: no answer any more.
     blind: bool,
+    /// The validators' votes, a part of the main dex's marks. Like the
+    /// marks they stay when a block is undone.
+    votes: Votes,
 }
 
 /// The mean of two scaled prices on the grid, half to even.
@@ -443,7 +468,7 @@ fn mean_half_even(low: u128, high: u128) -> u64 {
     u64::try_from(whole + u128::from(up)).unwrap_or(u64::MAX)
 }
 
-fn half_even(v: u128) -> u64 {
+pub(crate) fn half_even(v: u128) -> u64 {
     let (q, r) = (v / MARK_SCALE, v % MARK_SCALE);
     let up = r * 2 > MARK_SCALE || (r * 2 == MARK_SCALE && q % 2 == 1);
     u64::try_from(q + u128::from(up)).unwrap_or(u64::MAX)
@@ -1192,6 +1217,35 @@ impl Margin {
         self.asset(asset).mark
     }
 
+    /// Loads the validators' votes: main-dex marks go by them from here on.
+    pub fn set_votes(&mut self, votes: Votes) {
+        self.votes = votes;
+    }
+
+    /// Whether an asset's mark goes by votes, so that it is native's.
+    #[must_use]
+    pub fn has_votes(&self, asset: Asset) -> bool {
+        self.votes.has(asset)
+    }
+
+    /// Native sets main-dex prices now; [`Self::mark_from`] follows for each.
+    pub fn prices_at(&mut self, now_ms: u64) {
+        self.votes.prices_at(now_ms);
+    }
+
+    /// A vote of `voter`, with the book's best bid and ask at its place.
+    pub fn vote(&mut self, voter: usize, v: &VoteInput, bid: Option<u64>, ask: Option<u64>) {
+        let asset = self.assets.get(&v.asset);
+        if let Some(book) = asset.and_then(|a| a.book_price(bid, ask)) {
+            self.votes.vote(voter, v, book);
+        }
+    }
+
+    /// After all of one validator's votes.
+    pub fn voted(&mut self, now_ms: u64) {
+        self.votes.renew(now_ms);
+    }
+
     /// New prices for an asset's mark, with the book's best bid and ask of
     /// that moment. The book's own price (the middle of bid, ask and last
     /// trade; the last trade when a side is empty) is one more candidate.
@@ -1203,22 +1257,16 @@ impl Margin {
         if count == 0 && given.main {
             return;
         }
-        let last = if asset.last != 0 {
-            asset.last
-        } else {
-            asset.mark
-        };
-        let local = match (bid, ask) {
-            (Some(bid), Some(ask)) if last != 0 => {
-                let mut three = [bid, ask, last];
-                three.sort_unstable();
-                Some(three[1])
+        let local = asset.book_price(bid, ask);
+        if let (Some(book), true) = (local, given.main) {
+            let sent = [given.spot, given.cands[0]];
+            let twice = bid.zip(ask);
+            let twice = twice.map(|(b, a)| (u128::from(b) + u128::from(a)) * MARK_SCALE);
+            if let Some(mark) = self.votes.mark(given.asset, sent, book, twice) {
+                asset.mark = mark;
+                return;
             }
-            // Never priced and never traded: the tested code took the mid.
-            (Some(_), Some(_)) => None,
-            _ => Some(last).filter(|&l| l != 0),
-        };
-        let local = local.map(|l| u128::from(l) * MARK_SCALE);
+        }
         let mut prices: Vec<u128> = given.cands[..count].to_vec();
         if given.main {
             prices.truncate(1);
@@ -1813,6 +1861,7 @@ mod tests {
             cands: [97 * MARK_SCALE; 8],
             n: 1,
             main: true,
+            spot: 0,
         };
         m.mark_from(&new_mark, None, None);
         m.undo();
@@ -1840,6 +1889,7 @@ mod tests {
             cands: c,
             n: 2,
             main: true,
+            spot: 0,
         };
         // Book 101 / 103, last 100: its price is 101; middle of 104, 101, 110.
         m.mark_from(&main, Some(101), Some(103));
@@ -1855,6 +1905,7 @@ mod tests {
             cands: c,
             n: 3,
             main: false,
+            spot: 0,
         };
         m.mark_from(&dex, None, Some(49));
         // Last 50 joins: 50, 51, 52.5, 60 -> 51.75 -> 52.

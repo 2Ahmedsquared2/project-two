@@ -58,6 +58,7 @@
 
 use crate::accounts::{AccountSeed, Accounts, NativeFill, TimerAnswer};
 use hl_exec::margin::{Change, IsoAnswer, MarkInput};
+use hl_exec::votes::VoteInput;
 use hl_exec::{
     Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, MinValue, ModifyReq, Oid,
     OrderRef, OrderReq, OrderStatus, PairRule, Px, RejectReason, RestingOrder, Side, Sz, Tif,
@@ -296,6 +297,8 @@ enum Plan {
     /// its reference prices and the prices marks are made of are used, and
     /// the quotes its answer needs.
     References(Vec<(Asset, Option<Sz>)>, Vec<MarkInput>, Quotes),
+    /// `validatorL1UpdateReferenceOracle`: who votes, and the prices.
+    Votes(usize, Vec<VoteInput>),
     /// An `order` with no answer for the reason named, or an action of
     /// [`oids_taken`]: its legs only spend their oids.
     OidsOnly {
@@ -347,6 +350,10 @@ impl Plan {
                 modifies: m,
             },
             Plan::References(l, m, _) => hl_exec::UserAction::ReferencePrices(l, m),
+            Plan::Votes(voter, given) => hl_exec::UserAction::PriceVotes {
+                voter: *voter,
+                votes: given,
+            },
             Plan::System(_, changes) | Plan::Money(changes) => hl_exec::UserAction::Accounts {
                 changes,
                 answered: true,
@@ -1162,7 +1169,14 @@ impl HlExecEngine {
             return Plan::Evm;
         }
         if system::handles(a.action_type) {
-            return Plan::System(self.quotes(a.action), self.margin_changes(a));
+            let changes = self.margin_changes(a);
+            let votes = Some(a).filter(|a| {
+                a.action_type == "validatorL1UpdateReferenceOracle" && changes.is_empty()
+            });
+            if let Some((voter, given)) = votes.and_then(|a| self.price_votes(a)) {
+                return Plan::Votes(voter, given);
+            }
+            return Plan::System(self.quotes(a.action), changes);
         }
         let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
@@ -2244,6 +2258,7 @@ impl HlExecEngine {
                 Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_, _, quotes) | Plan::System(quotes, _) => self.system_answer(&actions[i], quotes, ms),
+                Plan::Votes(..) => self.system_answer(&actions[i], &Quotes::new(), ms),
                 Plan::Money(_) => self.money_answer(&actions[i], i, ms),
                 Plan::Twap => self.twap_answer(&actions[i], &mut new_twaps),
                 Plan::OidsOnly { .. } | Plan::Moves(_) | Plan::Unsupported => None,

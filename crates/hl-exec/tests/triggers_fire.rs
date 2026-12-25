@@ -98,6 +98,7 @@ fn price(e: &mut Engine, px: u64, others: Option<u64>) -> bool {
         cands,
         n,
         main: true,
+        spot: 0,
     }];
     let out = e.execute_block(2_000, &[UserAction::ReferencePrices(&[], &marks)]);
     assert_eq!(out.has_unsupported, out.responses[0].unsupported);

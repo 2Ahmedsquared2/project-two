@@ -14,6 +14,7 @@
 use crate::account::{Accounts, StateCheck, UserId};
 use crate::margin::{Change, Cover, Margin, MarkInput, Verdict};
 use crate::types::{Asset, Fill, Oid, OrderReq, OrderStatus, Px, RejectReason, Side, Sz, Tif};
+use crate::votes::VoteInput;
 
 /// An order leg about to reach the book.
 #[derive(Clone, Copy, Debug)]
@@ -92,6 +93,21 @@ pub trait AccountHook {
 
     /// What an action that is no order does to accounts, at its place.
     fn changed(&mut self, _changes: &[Change]) {}
+
+    /// Native sets main-dex prices at this time; [`AccountHook::mark`]
+    /// follows for each.
+    fn prices_at(&mut self, _now_ms: u64) {}
+
+    /// Whether an asset's mark is made with the validators' votes.
+    fn has_votes(&self, _asset: Asset) -> bool {
+        false
+    }
+
+    /// A validator's price vote, with its book's best bid and ask.
+    fn vote(&mut self, _voter: usize, _v: &VoteInput, _bid: Option<Px>, _ask: Option<Px>) {}
+
+    /// After all of one validator's votes.
+    fn voted(&mut self, _now_ms: u64) {}
 
     /// New prices for an asset's mark, with its book's best bid and ask.
     fn mark(&mut self, _prices: &MarkInput, _bid: Option<Px>, _ask: Option<Px>) {}
@@ -274,6 +290,28 @@ impl AccountHook for Rules {
             for c in changes {
                 m.act(c);
             }
+        }
+    }
+
+    fn prices_at(&mut self, now_ms: u64) {
+        if let Some(m) = &mut self.margin {
+            m.prices_at(now_ms);
+        }
+    }
+
+    fn has_votes(&self, asset: Asset) -> bool {
+        self.margin.as_ref().is_some_and(|m| m.has_votes(asset))
+    }
+
+    fn vote(&mut self, voter: usize, v: &VoteInput, bid: Option<Px>, ask: Option<Px>) {
+        if let Some(m) = &mut self.margin {
+            m.vote(voter, v, bid.map(|p| p.0), ask.map(|p| p.0));
+        }
+    }
+
+    fn voted(&mut self, now_ms: u64) {
+        if let Some(m) = &mut self.margin {
+            m.voted(now_ms);
         }
     }
 

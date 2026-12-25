@@ -68,6 +68,7 @@ use crate::types::{
     Fire, MinValue, ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, PairRule, Px, RejectReason,
     RestingOrder, Side, Sz, Tif, Undecided, User, UserAction,
 };
+use crate::votes::VoteInput;
 use crate::waiting::{Waiting, WaitingOrders};
 
 /// A small multiplicative hasher (`FxHash` constant): deterministic and fast
@@ -285,7 +286,10 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
             let sends = |c: &Change| matches!(c, Change::Send(..) | Change::Create(..));
             u8::from(changes.iter().any(sends)) * 2
         }
-        UserAction::ReferencePrices(..) | UserAction::Noop | UserAction::Unsupported(_) => 0,
+        UserAction::ReferencePrices(..)
+        | UserAction::PriceVotes { .. }
+        | UserAction::Noop
+        | UserAction::Unsupported(_) => 0,
     }
 }
 
@@ -680,6 +684,7 @@ impl<H: AccountHook> Engine<H> {
                 | UserAction::Cancel { .. }
                 | UserAction::SpendOids { .. }
                 | UserAction::ReferencePrices(..)
+                | UserAction::PriceVotes { .. }
                 | UserAction::Accounts { .. }
                 | UserAction::Noop
                 | UserAction::Unsupported(_) => {}
@@ -710,18 +715,7 @@ impl<H: AccountHook> Engine<H> {
                         }
                     }
                 }
-                UserAction::Slice { user, order } => {
-                    let who = self.signer(user);
-                    let b = self.by_asset.get(&order.asset).map(|&b| ix(b));
-                    let clear = b.and_then(|b| self.clear_sz[b].replace(Sz(0)));
-                    self.own_order = true;
-                    let s = self.place(who, order, block_time_ms);
-                    self.own_order = false;
-                    if let Some(b) = b {
-                        self.clear_sz[b] = clear;
-                    }
-                    self.push_status(s);
-                }
+                UserAction::Slice { user, order } => self.slice(user, order, block_time_ms),
                 UserAction::Cancel { user, cancels } => {
                     for c in cancels {
                         let s = self.cancel(user, c);
@@ -738,6 +732,9 @@ impl<H: AccountHook> Engine<H> {
                 UserAction::Noop => {}
                 UserAction::ReferencePrices(list, marks) => {
                     unsupported = !self.reference_prices(list, marks, block_time_ms);
+                }
+                UserAction::PriceVotes { voter, votes } => {
+                    self.price_votes(voter, votes, block_time_ms);
                 }
                 UserAction::Accounts { changes, answered } => {
                     self.hook.changed(changes);
@@ -818,6 +815,32 @@ impl<H: AccountHook> Engine<H> {
         Ok(b)
     }
 
+    /// An order native sends itself: no minimum value applies.
+    fn slice(&mut self, user: User, order: &OrderReq, now: u64) {
+        let who = self.signer(user);
+        let b = self.by_asset.get(&order.asset).map(|&b| ix(b));
+        let clear = b.and_then(|b| self.clear_sz[b].replace(Sz(0)));
+        self.own_order = true;
+        let s = self.place(who, order, now);
+        self.own_order = false;
+        if let Some(b) = b {
+            self.clear_sz[b] = clear;
+        }
+        self.push_status(s);
+    }
+
+    /// A validator's price votes, each with its book's prices of this moment.
+    fn price_votes(&mut self, voter: usize, prices: &[VoteInput], now: u64) {
+        for v in prices {
+            if let Some(&b) = self.by_asset.get(&v.asset) {
+                let book = &self.books[ix(b)];
+                let (bid, ask) = (book.best(Side::Bid), book.best(Side::Ask));
+                self.hook.vote(voter, v, bid, ask);
+            }
+        }
+        self.hook.voted(now);
+    }
+
     /// New prices, then the trigger orders they fire. `false`: which ones
     /// fire, or what one does, is not known.
     fn reference_prices(
@@ -830,6 +853,9 @@ impl<H: AccountHook> Engine<H> {
             if let Some(&b) = self.by_asset.get(&asset) {
                 self.clear_sz[ix(b)] = clear;
             }
+        }
+        if marks.iter().any(|m| m.main) {
+            self.hook.prices_at(now);
         }
         for m in marks {
             if let Some(&b) = self.by_asset.get(&m.asset) {
@@ -862,16 +888,19 @@ impl<H: AccountHook> Engine<H> {
             let Some(&b) = self.by_asset.get(&m.asset) else {
                 continue;
             };
-            // The mark is the middle of this price, the book's and the outside
-            // one. Of 71 orders 66 fired when this price reached theirs; where
-            // the two disagree there is no answer.
+            // Made with the validators' votes the mark is native's: 166 of
+            // 167 orders fired when it reached their price. Without them it is
+            // the middle of this price, the book's and the outside one. Of 71
+            // orders 66 fired when this price reached theirs; where the two
+            // disagree there is no answer.
             let sent = u64::try_from(m.cands[0] / MARK_SCALE).map(Px);
             let sent = sent.ok().filter(|_| m.n > 0);
             let Some(mark) = self.hook.mark_price(m.asset) else {
                 known &= sent.is_none_or(|p| self.waiting.reached(b, p).next().is_none());
                 continue;
             };
-            let sent = sent.filter(|_| m.main).unwrap_or(mark);
+            let sent = sent.filter(|_| m.main && !self.hook.has_votes(m.asset));
+            let sent = sent.unwrap_or(mark);
             let (low, high) = (mark.min(sent), mark.max(sent));
             for oid in self.waiting.reached(b, high) {
                 known &= self.fires(oid, low, high, m.asset, firing);

@@ -222,6 +222,7 @@ fn a_correction_takes_back_the_last_trade_price() {
         cands: [0; 8],
         n: 0,
         main: false,
+        spot: 0,
     }];
     e.execute_block(3, &[UserAction::ReferencePrices(&[], &marks)]);
     assert_eq!(e.hook().margin().map(|m| m.mark(PERP)), Some(100));
@@ -311,6 +312,7 @@ fn new_mark_prices_apply_at_their_place_in_the_block() {
         cands,
         n: 1,
         main: true,
+        spot: 0,
     }];
     let leg = [req(Side::Bid, 50, 300, Tif::Gtc)];
     // At mark 50 the 300 lots need 750, not 1,500.
