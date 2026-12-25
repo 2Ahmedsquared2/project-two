@@ -26,6 +26,9 @@ pub struct AccountSeed {
     /// `(user, coin, lots)`, long above 0.
     #[serde(default)]
     pub positions: Vec<(String, String, i64)>,
+    /// Running TWAPs.
+    #[serde(default)]
+    pub twaps: Vec<crate::twap::TwapSeed>,
 }
 
 /// One side of a fill as native's fills file has it.
@@ -43,6 +46,9 @@ pub struct NativeFill {
     pub sz: String,
     /// The position before it, signed.
     pub start_position: String,
+    /// The TWAP whose slice it is.
+    #[serde(default)]
+    pub twap_id: Option<u64>,
 }
 
 /// Volume `scheduleCancel` asks for, in cents.

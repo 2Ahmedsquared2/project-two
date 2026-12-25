@@ -14,6 +14,7 @@ use p2_node::accounts::NativeFill;
 use p2_node::engine::{bundle_lens, ActionResult, BlockOutcome, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, FillText, HlExecEngine, NextOid};
 use p2_node::replay::{compare, ReplayBlock};
+use p2_node::twap::SliceCheck;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -354,6 +355,7 @@ struct Totals {
     /// Blocks with more than 25 actions, and those of them that are equal.
     busy: u64,
     busy_equal: u64,
+    slices: SliceCheck,
     first_wrong: BTreeMap<String, u64>,
     unsupported_blocks: BTreeMap<String, u64>,
     first_difference: BTreeMap<String, u64>,
@@ -595,6 +597,15 @@ impl Totals {
             "blocks with more than 25 actions {}: {name} {}",
             self.busy, self.busy_equal
         );
+        let s = &self.slices;
+        println!(
+            "TWAP slices: equal {}, sent and unfilled {}, other size {}, only native {}, only ours {}",
+            s.equal,
+            s.unfilled,
+            s.other_size.len(),
+            s.only_native.len(),
+            s.only_ours.len()
+        );
         top(
             "first wrong action of the block, right starts only, by blocks",
             &self.first_wrong,
@@ -701,6 +712,15 @@ impl<W: Write> Pass<W> {
             (native, sides) = next_fills(lines, h)?;
             let same = native.iter().map(Option::as_ref).eq(ours.iter().map(Some));
             fills = if same { "fills equal" } else { "fills differ" };
+            let c = e.compare_slices(&sides);
+            self.totals.slices.equal += c.equal;
+            self.totals.slices.unfilled += c.unfilled;
+            if !(c.other_size.is_empty() && c.only_native.is_empty() && c.only_ours.is_empty()) {
+                writeln!(self.tsv, "{h}\tslices\t{c:?}")?;
+            }
+            self.totals.slices.other_size.extend(c.other_size);
+            self.totals.slices.only_native.extend(c.only_native);
+            self.totals.slices.only_ours.extend(c.only_ours);
         }
         if self.at.contains(&h) {
             run.dump(&mut self.tsv, &native, &ours)?;
