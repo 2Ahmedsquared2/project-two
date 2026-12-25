@@ -1741,4 +1741,15 @@ done
 git -C "$here/.." check-ignore -q --no-index formal/replay/run.sh && bad "S8: but not our own formal/replay" || ok "S8: but not our own formal/replay"
 expect "S8: the page names the asset tag and the bucket among what records.tgz holds" 0 0 "No file from .records.tgz. is committed[^|]*asset tag[^|]*upload.conf[^|]*bucket" "$pagetext"
 
+# C2, C3, S1, S2, S3: what only the page can say.
+expect "C2: the page gives the least disk speed and calls it an estimate" 0 0 "At least \*\*1,000 MB/s\*\*. This is an estimate" "$pagetext"
+expect "C2: with the arithmetic of the check" 0 0 "173 GB / 300 s = 577 MB/s" "$pagetext"
+[ "$(fn "$work/home" 'echo "$CHECK_S $((PACK_STOP_MIN * 60 - STOP_WAIT_S - CHECK_S - PACK_RESERVE_S))"')" = "300 900" ] && ok "C2: on the script's own limits" || bad "C2: on the script's own limits: change the page too"
+expect "C2: and how to read it back" 0 0 "describe-volumes.*Throughput.*iflag=direct" "$pagetext"
+expect "C3: the page mounts the volume over native's folder" 0 0 "mount --bind /mnt/s1/hl <NODE_HOME>/hl" "$pagetext"
+expect "C3: with the session folder under the same mount" 0 0 "<SESSION_DIR>. is .<NODE_HOME>/hl/session1" "$pagetext"
+expect "S1: the page turns native's own service off before the download" 0 0 "systemctl disable --now hl-visor.service.*curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor " "$pagetext"
+expect "S2: the page tests the removal with a file that grants nothing" 0 0 "removal test, grants nothing' > /etc/sudoers.d/90-session1 *systemctl reboot.*test ! -e /etc/sudoers.d/90-session1" "$pagetext"
+expect "S3: the page names the grant file as the only one" 0 0 "without a password, by the file ./etc/sudoers.d/90-session1. and by no other" "$pagetext"
+
 exit "$fail"

@@ -8,6 +8,8 @@ It needs Ahmed's yes. The script runs no AWS command: it prints what the `aws`
 agent must do as `MANUAL (aws agent)`. Words in `<...>` are placeholders; the
 real values never go into this repo. `<NODE_USER>` is the Linux user whose home,
 `<NODE_HOME>`, holds `hl-visor`. `<REPO_DIR>` is this repo on the machine.
+`<SESSION_DIR>` is `<NODE_HOME>/hl/session1`, on the temporary volume; the text
+calls it `session1/`.
 
 ## What the session gives, and what it does not
 
@@ -47,13 +49,52 @@ What the script expects from the aws side, and how the script checks it.
 | The code is at the exact commit (end of this page). The repo is public, so no credential is needed | step 1 writes `git rev-parse HEAD` to `steps.log`. It does not compare it |
 | The script runs as `<NODE_USER>`, not as root | preflight looks for `hl-visor`, `visor.json`, `override_gossip_config.json` and `hl/` in the home of the user it runs as |
 | `hl-visor.asc` is next to `hl-visor`, and the key of `pub_key.asc` is imported by `<NODE_USER>` (the Install section of `docs/NODE_SETUP.md`) | preflight runs `gpg --verify hl-visor.asc hl-visor` and wants a `VALIDSIG` line with the vendor key's fingerprint (step 3 of "Start"); a missing file, a missing key, a bad signature or a good one of another key exits 2 and names what is missing. Step 2 checks it again right before native starts; a failure there exits 2 too, native is not started and nothing is recorded. Not checked again before the restart in step 5 |
-| `<NODE_USER>` may use `sudo` without a password | `--detach` and the power-off timer need it; without it nothing starts |
+| `<NODE_USER>` may use `sudo` without a password, by the file `/etc/sudoers.d/90-session1` and by no other: both removals know only that name | `--detach` and the power-off timer need it; without it nothing starts. The name is not checked by the script |
 | `systemd-run` and python3 3.9 or later are there | preflight |
-| 250 GB are free on the disk that holds `<NODE_HOME>/hl` | preflight |
+| A new, empty temporary volume of 800 GB is mounted over `<NODE_HOME>/hl` ("The temporary volume") and its price is told to Ahmed | preflight wants 250 GB free on the disk that holds `<NODE_HOME>/hl`. It does not check that this is the volume |
+| The volume and the machine's link to it both give at least 1,000 MB/s ("How fast the disk must be") | not checked by the script: read it back before the start |
 | The clock is synchronized and at most 0.5 s off | preflight |
 | No native runs, and `hl-visor.service` is stopped and disabled (step 2 of "Start") | preflight, and again before native starts: exit 2 when `hl-visor` or `hl-node` runs or the service is active or enabled |
 
 No `cargo` and no build: the session runs none of our tools.
+
+### How fast the disk must be
+
+At least **1,000 MB/s**. This is an estimate, not a measurement on the machine. The
+sizes per block come from native files of 2026-11-24, the one for the statuses from
+folder sizes on an older disk. A quieter day gives less.
+
+| Data | Per block | Blocks | Total |
+|---|---|---|---|
+| `replica_cmds` | 0.728 MB | 137,000 | 100 GB |
+| diffs | 0.160 MB | 137,000 | 22 GB |
+| order statuses, flag set A only | about 0.45 MB | about 113,000 | 51 GB |
+| all that the check reads | | | 173 GB |
+| states | 2.04 GB each | about 11 | 22 GB |
+| all that the pack reads | | | 195 GB |
+
+137,000 blocks is the stretch from the state the window starts from to the end of
+step 5, at about 0.07 seconds a block.
+
+- **The check** has 300 seconds: 173 GB / 300 s = 577 MB/s.
+- **The pack** has what is left of the 30 minutes: 1,800 s, less at most 300 to stop
+  native, 300 for the check and 300 kept for the small records, is 900 s. The archive
+  is then unpacked twice to read it back. At about 1 GB/s of unpacked data (measured
+  on a Mac, not on the machine) that is 2 x 195 = 390 s, so 510 s are left:
+  195 GB / 510 s = 382 MB/s to read, and the archive is written in the same time.
+- So about 600 MB/s is the least that can work, and 1,000 MB/s leaves a margin of
+  1.7 over the check. Whether the processor keeps up was not measured.
+- At 125 MB/s, what a gp3 volume has when nothing else is asked for, the check alone
+  would take 173 GB / 125 MB/s = 23 minutes. It would end as `NOT CHECKED`, then
+  `PACK FAILED`, with nothing raw uploaded and the machine to be paid for again.
+
+A gp3 volume gives 0.25 MB/s per IOPS, so ask for at least 4,000 IOPS with it.
+Read both limits back, the volume's and the machine's; the lower one counts:
+
+```
+aws ec2 describe-volumes --volume-ids <VOLUME> --region <REGION> --query 'Volumes[].[VolumeType,Size,Iops,Throughput]'
+aws ec2 describe-instance-types --instance-types <INSTANCE_TYPE> --region <REGION> --query 'InstanceTypes[].EbsInfo.EbsOptimizedInfo.[BaselineThroughputInMBps,MaximumThroughputInMBps]'
+```
 
 Set termination protection and the shutdown behaviour before the start:
 
@@ -138,8 +179,12 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
    sudo -u <NODE_USER> -H git -C <REPO_DIR> rev-parse HEAD
    ```
 
+   Then "The boot unit" and "The temporary volume" below, in this order, because a
+   reboot drops the mounts. Only then step 4.
+
 4. Run the preflight alone. It does not start the node. It may take 10 minutes,
-   because it tries native's `compute-l4-snapshots` on an old state. It ends with `PREFLIGHT PASSED`,
+   because it tries native's `compute-l4-snapshots` on an old state. On the empty
+   volume there is no old state or timing line: it says `not checked` for both. It ends with `PREFLIGHT PASSED`,
    or exits 2 and names what is wrong:
 
    ```
@@ -153,8 +198,11 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
 6. **Start the session:**
 
    ```
-   sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --port-3001-closed --detach
+   sudo -u <NODE_USER> -H env SESSION1_DIR=<SESSION_DIR> bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --port-3001-closed --detach
    ```
+
+   Without `SESSION1_DIR` the session folder would be on the root disk, whose free
+   space nothing watches, and every state would be copied beside native.
 
    It returns at once. The script goes on as the systemd unit `session1`. Native
    runs in its own unit, `visor-A`, and from step 5 on `visor-B`. A lost
@@ -167,13 +215,87 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
    whether the recording can leave the disk, so use it only when somebody will
    copy it by hand.
 
+### The boot unit
+
+The marker `/run/p2-s1-sudoers-rm.done` shows that the unit ran, not that it can
+remove the file: `rm -f` of a missing file succeeds too. An earlier unit did not
+remove the grant at a real boot, and the cause was never found. So before the one
+reboot, put a file there that grants nothing:
+
+```
+install -m 0644 <REPO_DIR>/host/p2-s1-sudoers-rm.service /etc/systemd/system/p2-s1-sudoers-rm.service
+systemctl daemon-reload
+systemctl enable p2-s1-sudoers-rm.service
+install -m 0440 /dev/null /etc/sudoers.d/90-session1
+echo '# removal test, grants nothing' > /etc/sudoers.d/90-session1
+systemctl reboot
+```
+
+After the reboot this must print `REMOVED`:
+
+```
+test ! -e /etc/sudoers.d/90-session1 && test -e /run/p2-s1-sudoers-rm.done && echo REMOVED
+```
+
+If it does not, do not write the real grant: remove the file by hand, stop the
+machine and report it. If it does, write the real grant now, under the same name.
+
+After a refusal, a death in step 1 or an end without `upload.conf` the script does
+not take the grant away: the `aws` agent removes the file then, before it stops the
+machine.
+
+### The temporary volume
+
+Native writes under `<NODE_HOME>/hl` and has no other place for its data. So the new
+volume is mounted over that folder, with the session folder inside it. Both are
+then under one mount, which hard links need. The old node data underneath is hidden,
+not changed and not deleted. Native starts from an empty folder; in the session of
+2026-12-19 it was at the tip after 6 minutes that way.
+
+As root, after the last reboot. `<DEVICE>` is the new volume in `lsblk`. The second
+command must print nothing for it; anything else means that the volume is not empty:
+stop, because `mkfs` would erase it.
+
+```
+lsblk -o NAME,SIZE,SERIAL,FSTYPE,MOUNTPOINTS
+blkid <DEVICE>
+mkfs.ext4 <DEVICE>
+mkdir -p /mnt/s1
+mount -o noatime <DEVICE> /mnt/s1
+install -d -o <NODE_USER> /mnt/s1/hl /mnt/s1/hl/session1
+mount --bind /mnt/s1/hl <NODE_HOME>/hl
+```
+
+Check it. `findmnt` must name `<DEVICE>`, `df` must show the size of the new volume,
+and `ln` must work between the two folders:
+
+```
+findmnt -T <SESSION_DIR>
+df -h <NODE_HOME>/hl
+sudo -u <NODE_USER> -H sh -c 'cd <NODE_HOME>/hl && touch t && ln t session1/t && rm t session1/t && echo LINKS'
+```
+
+Then the speed, with 20 GB written and read past the page cache. Under 1,000 MB/s
+find out why; under 600 MB/s do not start:
+
+```
+dd if=/dev/zero of=/mnt/s1/speed.tmp bs=4M count=5000 oflag=direct
+dd if=/mnt/s1/speed.tmp of=/dev/null bs=4M iflag=direct
+rm /mnt/s1/speed.tmp
+```
+
+Then write `upload.conf` into `<SESSION_DIR>`, readable by `<NODE_USER>`.
+
+The mounts do not survive a boot. To look at the recording after one, mount the
+volume again (`mount <DEVICE> /mnt/s1`, then the bind mount), without `mkfs`.
+
 ### Watch it
 
 ```
 systemctl is-active session1
 systemctl is-active visor-A visor-B
-tail -n 50 <NODE_HOME>/session1/run.log
-tail -n 20 <NODE_HOME>/session1/STATUS.txt
+tail -n 50 <SESSION_DIR>/run.log
+tail -n 20 <SESSION_DIR>/STATUS.txt
 ```
 
 `STATUS.txt` has one dated line for each event the operator must know of, in
@@ -195,7 +317,7 @@ Look within the first minutes: a failed preflight shows only in `run.log`. When
 ### Run one step again
 
 ```
-sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --port-3001-closed --detach --only <N>
+sudo -u <NODE_USER> -H env SESSION1_DIR=<SESSION_DIR> bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --port-3001-closed --detach --only <N>
 ```
 
 `<N>` is 1 to 5 or 7; there is no step 6. `--only` runs that step and no later
@@ -452,8 +574,10 @@ can see it ran at this boot.
 
 ## If the sync cannot finish
 
-The node's data on the disk is about 13 days old, and how fast native catches up
-was never measured. This is the likeliest way to end early.
+On the empty temporary volume native fetches a fresh state; that took 6 minutes in
+the one session that did it. Without the volume it starts from the node's data on
+the root disk, about 13 days old, and how fast it catches up from there was never
+measured. That would be the likeliest way to end early.
 
 - Cost by then: about $3. That is 20 minutes for step 1, 120 for the sync and
   up to 30 to pack, at $1.09 an hour. The minutes between boot and the start
@@ -471,12 +595,12 @@ conditions. The raw files stay. Either run the step it was in again and go on fr
 stop native and pack:
 
 ```
-sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --detach --only 7
+sudo -u <NODE_USER> -H env SESSION1_DIR=<SESSION_DIR> bash <REPO_DIR>/host/session1.sh --i-have-ahmeds-yes --detach --only 7
 ```
 
 ## What comes back
 
-Step 7 writes to `<NODE_HOME>/session1/out`:
+Step 7 writes to `<SESSION_DIR>/out`:
 
 - `session1-<utc>.tar.zst` (`.tar.gz` without zstd), the raw capture: the data
   files changed since the tip was first reached, the linked states and the
@@ -518,7 +642,7 @@ session ran with `--upload-unchecked`) the same holds for the volume, and:
    `sha256sum` of the local file:
 
    ```
-   aws s3 cp <NODE_HOME>/session1/out/<FILE> s3://<BUCKET>/session1-<utc>/<FILE> --region <REGION>
+   aws s3 cp <SESSION_DIR>/out/<FILE> s3://<BUCKET>/session1-<utc>/<FILE> --region <REGION>
    aws s3 cp s3://<BUCKET>/session1-<utc>/<FILE> - --region <REGION> | sha256sum
    ```
 
@@ -610,7 +734,7 @@ knows no price.
 
 None of this was seen on a real machine. The script was tested on macOS only, with
 stand-ins for native, systemd and the tools. Files named here are in
-`<NODE_HOME>/session1` unless a path is given.
+`<SESSION_DIR>` unless a path is given.
 
 | Not confirmed | Check on the machine |
 |---|---|

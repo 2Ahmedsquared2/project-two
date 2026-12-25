@@ -33,7 +33,12 @@ try() { # try COMMAND : COMMAND is a line of the page with its step number fille
   local -a words=()
   case "$line" in
     "bash <REPO_DIR>/host/session1.sh "* | "sudo -u <NODE_USER> -H bash <REPO_DIR>/host/session1.sh "*) ;;
+    "sudo -u <NODE_USER> -H env SESSION1_DIR=<SESSION_DIR> bash <REPO_DIR>/host/session1.sh "*) ;;
     *) bad "not started as 'bash <REPO_DIR>/host/session1.sh ...': $line"; return ;;
+  esac
+  case "$line" in # else the recording goes to the root disk and not to the temporary volume
+    *" SESSION1_DIR=<SESSION_DIR> "*) ;;
+    *--i-have-ahmeds-yes*) bad "a real run without SESSION1_DIR: $line"; return ;;
   esac
   args="${line#*/host/session1.sh }"
   args="${args//<RECORDING_DIR>/$work/recording}"
