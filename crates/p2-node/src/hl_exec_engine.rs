@@ -6,8 +6,9 @@
 //! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
 //! or `{"p": N}`, with or without a builder fee), `modify`, `batchModify`, `cancel`,
 //! `cancelByCloid`, `noop` (also of a signer native does not know, see
-//! [`crate::signer`]). Everything else, and any action with a leg the
-//! engine rejected for a reason whose native text is not recorded, is
+//! [`crate::signer`]), trigger orders while they wait, and from a seed
+//! `evmRawTx` (`evm_pool`). Everything else, and any action with a leg
+//! the engine rejected for a reason whose native text is not recorded, is
 //! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
 //! block never counts as reproduced. Texts and shapes come from recorded
 //! blocks 1256340001.. (counts are in the tests and the PR).
@@ -67,6 +68,7 @@ use std::fmt::Write as _;
 use serde_json::{json, Value};
 
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
+use crate::evm_pool::EvmPool;
 use crate::replay::ReplayBlock;
 use crate::signer::{unknown_signer, KnownAddresses};
 use crate::twap::{SliceCheck, Twap, TwapSeed, Twaps};
@@ -185,6 +187,7 @@ pub struct HlExecEngine {
     approvals: HashMap<(User, User), u64>,
     accounts: Accounts,
     twaps: Twaps,
+    evm: EvmPool,
     /// Height of the snapshot, for [`Self::seed_accounts`].
     seed_height: Option<u64>,
     /// The approvals this block's approval actions made unknown; `None` when
@@ -251,6 +254,8 @@ enum Plan {
     },
     /// `scheduleCancel`, with the time it is due.
     Timer(User, Option<u64>),
+    /// `evmRawTx`: [`EvmPool`] answers it.
+    Evm,
     Noop,
     /// A `noop` native resolved no user for.
     NoUser,
@@ -278,7 +283,7 @@ impl Plan {
                 modifies: m,
             },
             Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
-            Plan::Noop | Plan::NoUser | Plan::Timer(..) => hl_exec::UserAction::Noop,
+            Plan::Noop | Plan::NoUser | Plan::Evm | Plan::Timer(..) => hl_exec::UserAction::Noop,
             Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
         }
     }
@@ -304,6 +309,7 @@ impl HlExecEngine {
             approvals: HashMap::new(),
             accounts: Accounts::default(),
             twaps: Twaps::default(),
+            evm: EvmPool::default(),
             seed_height: None,
             forgotten: None,
             known: None,
@@ -389,6 +395,9 @@ impl HlExecEngine {
         for user in &seed.users {
             let user = parse_user(user).ok_or("a user's address does not parse")?;
             self.inner.set_positions_known(user, true);
+        }
+        if let Some(evm) = &seed.evm {
+            self.evm.seed(evm, address)?;
         }
         self.seed_twaps(&seed.twaps)
     }
@@ -784,6 +793,10 @@ impl HlExecEngine {
         }
         if a.action_type == "noop" && a.user.is_none() {
             return Plan::NoUser;
+        }
+        // Its sender is in the transaction, not native's `user`.
+        if a.action_type == "evmRawTx" {
+            return Plan::Evm;
         }
         let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
@@ -1341,6 +1354,7 @@ impl HlExecEngine {
             approvals: HashMap::new(),
             twaps: Twaps::default(),
             accounts: Accounts::default(),
+            evm: EvmPool::default(),
             seed_height: Some(snap.height),
             forgotten: None,
             known: None,
@@ -1581,11 +1595,13 @@ impl Engine for HlExecEngine {
     }
 
     fn resync(&mut self, _height: u64, native_diffs: &[BookDiff]) {
+        self.evm.correct(&[]);
         self.resync_diffs(native_diffs, &HashMap::new());
     }
 
     fn resync_block(&mut self, b: &ReplayBlock, out: &BlockOutcome) {
         self.accounts.corrected();
+        self.evm.correct(b.native_responses());
         let placed = self.placed(b);
         let next = self.native_next_oid(b, out, &placed);
         let waiting = self.note_waiting(b, out);
@@ -1695,6 +1711,9 @@ impl HlExecEngine {
             }
         }
         self.waits.clear();
+        let expired = |i: usize| out.responses.get(own + i).is_some_and(|r| r.expired);
+        let sent = actions.iter().enumerate().map(|(i, a)| (a, expired(i)));
+        let mut evm = self.evm.run(ms, sent, address);
         let mut results = Vec::with_capacity(actions.len());
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(own + i).copied().unwrap_or_default();
@@ -1737,6 +1756,7 @@ impl HlExecEngine {
                         let text = format!("User or API Wallet {} does not exist.", fmt_user(User(s)));
                         json!({"status": "err", "response": text})
                     }),
+                Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_) | Plan::OidsOnly { .. } | Plan::Unsupported => None,
                 Plan::Order(_, legs, ctx) => legs
@@ -2399,6 +2419,10 @@ fn double_at_10_decimals(v: u64, p: u64) -> (u64, u64) {
     let n = half_even(mantissa * TEN, 1 << scale);
     let part = |x: u128| u64::try_from(x).unwrap_or(u64::MAX);
     (part(n / TEN), part(n % TEN))
+}
+
+fn address(s: &str) -> Option<[u8; 20]> {
+    parse_user(s).map(|u| u.0)
 }
 
 fn parse_user(s: &str) -> Option<User> {

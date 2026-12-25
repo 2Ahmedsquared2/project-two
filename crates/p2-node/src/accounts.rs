@@ -29,6 +29,25 @@ pub struct AccountSeed {
     /// Running TWAPs.
     #[serde(default)]
     pub twaps: Vec<crate::twap::TwapSeed>,
+    /// The `HyperEVM` side; without it no `evmRawTx` gets an answer.
+    #[serde(default)]
+    pub evm: Option<EvmSeed>,
+}
+
+/// What native's state says of the `HyperEVM` transaction pools.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvmSeed {
+    /// Base fee of the next small block, in wei.
+    pub base_fee: u64,
+    /// The second of the last small block.
+    pub last_second: u64,
+    /// `(address, nonce)` of every waiting transaction, both pools.
+    pub pending: Vec<(String, u64)>,
+    /// `(address, t)` of every account with a `t` above 0: at least its nonce.
+    pub counts: Vec<(String, u64)>,
+    /// Accounts whose transactions go to big blocks.
+    pub big: Vec<String>,
 }
 
 /// One side of a fill as native's fills file has it.
