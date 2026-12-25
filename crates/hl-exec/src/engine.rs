@@ -595,8 +595,6 @@ impl<H: AccountHook> Engine<H> {
                             self.clear_sz[ix(b)] = clear;
                         }
                     }
-                    unsupported = true;
-                    self.out.has_unsupported = true;
                 }
                 UserAction::SpendOids { legs, .. } => {
                     self.next_oid = self.next_oid.saturating_add(u64::from(legs));
@@ -978,6 +976,20 @@ impl<H: AccountHook> Engine<H> {
         self.accounts.position_mut(slot)?.szi = lots;
         self.accounts.release_position(slot);
         Some(())
+    }
+
+    /// The account's position on `asset` in lots, long above 0; `None` when
+    /// its positions are not known or the asset is not in the table.
+    #[must_use]
+    pub fn position(&self, user: User, asset: Asset) -> Option<i64> {
+        let book = AssetIx(u16::try_from(*self.by_asset.get(&asset)?).ok()?);
+        let uid = self.accounts.lookup(&user)?;
+        if !self.ro.knows(uid) {
+            return None;
+        }
+        let slot = self.accounts.position_slot(uid, book);
+        let held = slot.and_then(|s| self.accounts.position(s));
+        Some(held.map_or(0, |p| p.szi))
     }
 
     /// Says that every position of `user` is as set, all others being 0, so

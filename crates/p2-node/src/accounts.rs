@@ -9,6 +9,8 @@ use hl_exec::User;
 use serde::Deserialize;
 use std::collections::HashMap;
 
+use crate::system::SystemSeed;
+
 /// Account facts of one height, addresses as text.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AccountSeed {
@@ -26,6 +28,9 @@ pub struct AccountSeed {
     /// `(user, coin, lots)`, long above 0.
     #[serde(default)]
     pub positions: Vec<(String, String, i64)>,
+    /// What the answers to actions that are not orders need.
+    #[serde(default)]
+    pub system: SystemSeed,
 }
 
 /// One side of a fill as native's fills file has it.
