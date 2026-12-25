@@ -354,6 +354,7 @@ impl HlExecEngine {
         if !corrected {
             self.learn_approvals(b);
             self.learn_rights(b, false);
+            self.learn_triggers(b);
             self.checks
                 .settle_equal(&mut self.inner, &b.user_actions(), b.native_responses());
         }

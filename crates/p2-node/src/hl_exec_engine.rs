@@ -177,6 +177,8 @@ pub struct HlExecEngine {
     unheld: Unheld,
     /// Our oids of the last block's waiting triggers, by action and leg.
     waits: HashMap<(usize, usize), u64>,
+    /// Trigger orders fire: a seed said what those of the snapshot do.
+    triggers: bool,
     /// Resting orders no action explains (a trigger that fired): whether they
     /// are reduce-only, their cloid and their priority are unknown.
     unexplained: HashMap<u64, User>,
@@ -221,6 +223,7 @@ pub struct HlExecEngine {
 
 mod margin;
 mod moves;
+mod triggers;
 
 /// Waiting trigger orders. Native's answer to one gives no oid, so all oids of
 /// its block are in doubt for its owner.
@@ -264,9 +267,11 @@ impl Unheld {
 /// What native's block says of a waiting trigger. The order matters: one
 /// block may place and cancel the same one.
 enum WaitingNews {
-    /// Cancelled, replaced or fired.
+    /// Cancelled or replaced.
     Gone(User, Option<Asset>, OrderRef),
     New(Oid, User, Asset, Placed),
+    /// Fired, and rests.
+    Fired(User, Oid),
 }
 
 /// Legs of orders whose builder fee no known approval covers.
@@ -371,6 +376,7 @@ impl HlExecEngine {
             cloids_lossy: HashSet::new(),
             unheld: Unheld::default(),
             waits: HashMap::new(),
+            triggers: false,
             unexplained: HashMap::new(),
             prio_unknown: HashSet::new(),
             block_start_oid: 0,
@@ -483,14 +489,7 @@ impl HlExecEngine {
             let user = parse_user(user).ok_or("a volume's address does not parse")?;
             self.accounts.set_volume(user, *cents);
         }
-        for (user, coin, lots) in &seed.positions {
-            let user = parse_user(user).ok_or("a position's address does not parse")?;
-            let g = self.grid_by_coin(coin).filter(|g| g.is_perp());
-            let asset = g.ok_or_else(|| format!("no perp {coin}"))?.asset;
-            if !self.inner.set_position(user, asset, *lots) {
-                return Err(format!("no room for a position on {coin}"));
-            }
-        }
+        self.seed_positions(&seed.positions)?;
         for (sub, master) in &seed.masters {
             let pair = parse_user(sub).zip(parse_user(master));
             let (sub, master) = pair.ok_or("a sub-account's address does not parse")?;
@@ -519,7 +518,22 @@ impl HlExecEngine {
         if let Some(c) = &seed.checks {
             self.checks = crate::checks::Driver::seed(&mut self.inner, &self.grids, c)?;
         }
+        if let Some(t) = &seed.triggers {
+            self.seed_triggers(t)?;
+        }
         self.seed_twaps(&seed.twaps)
+    }
+
+    fn seed_positions(&mut self, positions: &[(String, String, i64)]) -> Result<(), String> {
+        for (user, coin, lots) in positions {
+            let user = parse_user(user).ok_or("a position's address does not parse")?;
+            let g = self.grid_by_coin(coin).filter(|g| g.is_perp());
+            let asset = g.ok_or_else(|| format!("no perp {coin}"))?.asset;
+            if !self.inner.set_position(user, asset, *lots) {
+                return Err(format!("no room for a position on {coin}"));
+            }
+        }
+        Ok(())
     }
 
     /// Adds running TWAPs.
@@ -745,8 +759,7 @@ impl HlExecEngine {
         for f in fills {
             // A trigger that fired and filled at once.
             if let Some((oid, user)) = f.oid.zip(parse_user(&f.user)) {
-                let target = OrderRef::Oid(Oid(oid));
-                self.inner.remove_waiting(user, None, target);
+                self.inner.remove_fired(user, Oid(oid));
             }
         }
         self.accounts
@@ -1748,7 +1761,6 @@ impl HlExecEngine {
                     if o.is_trigger {
                         rep.trigger += 1;
                         if let Some(u) = parse_user(&o.user) {
-                            let at = o.oid;
                             let c = o.cloid.as_deref().and_then(parse_cloid);
                             // A cloid that does not parse: as if not known.
                             if c.is_some() == o.cloid.is_some() {
@@ -1757,11 +1769,11 @@ impl HlExecEngine {
                                     prio: o.priority,
                                     reduce_only: o.reduce_only,
                                 };
-                                unheld.known.insert(at, of);
-                                waiting.push((Oid(at), u, g.asset, of));
+                                unheld.known.insert(o.oid, of);
+                                waiting.push((Oid(o.oid), u, g.asset, of));
                             } else {
                                 let l = unheld.oids.entry(u).or_default();
-                                l.push((at, at.saturating_add(1)));
+                                l.push((o.oid, o.oid.saturating_add(1)));
                             }
                         }
                     } else if let Some(r) = resting_of(g, o, listed) {
@@ -1792,6 +1804,7 @@ impl HlExecEngine {
             cloids_lossy: HashSet::new(),
             unheld: Unheld::default(),
             waits: HashMap::new(),
+            triggers: false,
             unexplained: HashMap::new(),
             prio_unknown: HashSet::new(),
             block_start_oid: 0,
@@ -2083,8 +2096,12 @@ impl Engine for HlExecEngine {
                     let (cloid, reduce_only) = (of.cloid, of.reduce_only);
                     self.inner.add_waiting(oid, user, asset, cloid, reduce_only);
                 }
+                WaitingNews::Fired(user, oid) => {
+                    self.inner.remove_fired(user, oid);
+                }
             }
         }
+        self.learn_triggers(b);
         // Outright, also downwards: an earlier estimate may have been high.
         self.inner.set_next_oid(Oid(next));
     }
@@ -2307,6 +2324,7 @@ impl HlExecEngine {
     /// next one native prints, in this block or a later one.
     fn note_waiting(&mut self, b: &ReplayBlock, out: &BlockOutcome) -> Vec<WaitingNews> {
         let mut news = Vec::new();
+        let mut took = HashMap::new();
         // After the cancels: one of the block may have run before the order.
         let mut doubtful = Vec::new();
         let pairs = Self::printed_pairs(b, out);
@@ -2384,6 +2402,7 @@ impl HlExecEngine {
                         reduce_only: leg["r"] == true,
                     };
                     self.unheld.known.insert(oid, of);
+                    took.insert((i, l), oid);
                     news.push(WaitingNews::New(Oid(oid), user, asset, of));
                 } else {
                     open = true;
@@ -2400,11 +2419,11 @@ impl HlExecEngine {
         for d in b.native_diffs() {
             if matches!(d.raw_book_diff, DiffKind::New { .. }) {
                 let fired = parse_user(&d.user);
-                let target = OrderRef::Oid(Oid(d.oid));
-                news.extend(fired.map(|u| WaitingNews::Gone(u, None, target)));
+                news.extend(fired.map(|u| WaitingNews::Fired(u, Oid(d.oid))));
             }
         }
         self.unheld.cloids.extend(doubtful);
+        self.waits = took;
         news
     }
 
