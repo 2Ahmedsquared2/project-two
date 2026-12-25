@@ -9,6 +9,7 @@
 
 use hl_block::decode_block;
 use hl_node_convert::snapshot::L4Snapshot;
+use hl_order::{connection_id_of, recover_l1, Json, Signature, Source};
 use p2_node::engine::{bundle_lens, ActionResult, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
 use p2_node::signer::KnownAddresses;
@@ -127,12 +128,48 @@ fn a_signer_in_natives_table_has_no_answer() {
 }
 
 #[test]
-fn a_resolved_user_wallet_or_vault_is_accepted() {
-    let mut e = engine(&[OTHER]);
-    // Signed by another address than the user: an API wallet.
+fn a_known_signer_is_accepted_for_its_user_or_vault() {
+    // An API wallet: signed by another address than the user.
+    let mut e = engine(&[OTHER, SIGNER]);
     assert_eq!(one(&mut e, noop(), Some(OTHER)), accepted());
     let vault = with("vaultAddress", json!(OTHER));
+    // The vault is signed too, so this signature is of another address.
+    assert_eq!(
+        one(&mut e, vault.clone(), Some(OTHER)),
+        ActionResult::Unsupported
+    );
+    let sig = Signature {
+        r: word(R),
+        s: word(S),
+        v: 28,
+    };
+    let action = Json::Obj(vec![("type".into(), Json::Str("noop".into()))]);
+    let id = connection_id_of(&action, NOW + 1, Some(&bytes(OTHER)), Some(NOW + 60_000)).unwrap();
+    let by = recover_l1(Source::Mainnet, &id, &sig).unwrap();
+    let mut e = engine(&[OTHER, &format!("0x{}", hex(&by))]);
     assert_eq!(one(&mut e, vault, Some(OTHER)), accepted());
+}
+
+/// The answer is ours: that native resolved a user does not make a signer we
+/// do not know a known one.
+#[test]
+fn natives_user_does_not_decide_the_answer() {
+    let mut e = engine(&[OTHER]);
+    assert_eq!(one(&mut e, noop(), Some(OTHER)), refused());
+    let mut e = bare(HEIGHT);
+    assert_eq!(one(&mut e, noop(), Some(OTHER)), accepted(), "no table");
+}
+
+fn word(a: &str) -> [u8; 32] {
+    let b: Vec<u8> = (2..66)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&a[i..i + 2], 16).unwrap())
+        .collect();
+    b.try_into().unwrap()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 #[test]

@@ -588,7 +588,7 @@ impl<H: AccountHook> Engine<H> {
                     for o in orders {
                         let s = self.place(who, o, block_time_ms);
                         self.push_status(s);
-                        if !matches!(s, OrderStatus::Placed { .. } | OrderStatus::Waiting { .. }) {
+                        if matches!(s, OrderStatus::Rejected(_)) {
                             break;
                         }
                     }

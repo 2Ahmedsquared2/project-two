@@ -70,7 +70,7 @@ use serde_json::{json, Value};
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 use crate::evm_pool::EvmPool;
 use crate::replay::ReplayBlock;
-use crate::signer::{unknown_signer, KnownAddresses};
+use crate::signer::{signer_of, KnownAddresses, Signer};
 use crate::system::{self, Holdings, Quotes, System};
 use crate::twap::{SliceCheck, Twap, TwapSeed, Twaps};
 
@@ -229,12 +229,12 @@ impl Unheld {
     }
 }
 
-/// What native's block says of waiting triggers.
-#[derive(Default)]
-struct WaitingNews {
+/// What native's block says of a waiting trigger. The order matters: one
+/// block may place and cancel the same one.
+enum WaitingNews {
     /// Cancelled, replaced or fired.
-    gone: Vec<(User, Option<Asset>, OrderRef)>,
-    new: Vec<(Oid, User, Asset, Placed)>,
+    Gone(User, Option<Asset>, OrderRef),
+    New(Oid, User, Asset, Placed),
 }
 
 /// Legs of orders whose builder fee no known approval covers.
@@ -1189,6 +1189,26 @@ impl HlExecEngine {
         }
     }
 
+    /// Decided by who signed, from our own table of addresses. Native's `user`
+    /// only withholds an answer: a known signer it resolved nobody for is a
+    /// case we have no rule for. Without the table the signer is not checked.
+    fn noop_json(&self, a: &UserAction<'_>, ms: u64) -> Option<Value> {
+        let resolved = a.user.is_some();
+        let signer = match &self.known {
+            Some(known) => signer_of(a, ms, known)?,
+            None => Signer::Known,
+        };
+        match signer {
+            Signer::Known => {
+                resolved.then(|| json!({"status": "ok", "response": {"type": "default"}}))
+            }
+            Signer::Unknown(s) => {
+                let text = format!("User or API Wallet {} does not exist.", fmt_user(User(s)));
+                Some(json!({"status": "err", "response": text}))
+            }
+        }
+    }
+
     /// What native says of an order with attached triggers (356 recorded): the
     /// order's own status, and for each trigger that it waits for the order to
     /// fill, or for its price once any of it has. A refused order stands alone.
@@ -1747,12 +1767,16 @@ impl Engine for HlExecEngine {
                 self.inner.set_reduce_only(Oid(oid));
             }
         }
-        for (user, asset, target) in waiting.gone {
-            self.inner.remove_waiting(user, asset, target);
-        }
-        for (oid, user, asset, of) in waiting.new {
-            let (cloid, reduce_only) = (of.cloid, of.reduce_only);
-            self.inner.add_waiting(oid, user, asset, cloid, reduce_only);
+        for news in waiting {
+            match news {
+                WaitingNews::Gone(user, asset, target) => {
+                    self.inner.remove_waiting(user, asset, target);
+                }
+                WaitingNews::New(oid, user, asset, of) => {
+                    let (cloid, reduce_only) = (of.cloid, of.reduce_only);
+                    self.inner.add_waiting(oid, user, asset, cloid, reduce_only);
+                }
+            }
         }
         // Outright, also downwards: an earlier estimate may have been high.
         self.inner.set_next_oid(Oid(next));
@@ -1882,15 +1906,7 @@ impl HlExecEngine {
                     None
                 }
                 Plan::Modify(_, legs, _) if self.flag_in_doubt(legs) => None,
-                Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
-                Plan::NoUser => self
-                    .known
-                    .as_ref()
-                    .and_then(|k| unknown_signer(&actions[i], ms, k))
-                    .map(|s| {
-                        let text = format!("User or API Wallet {} does not exist.", fmt_user(User(s)));
-                        json!({"status": "err", "response": text})
-                    }),
+                Plan::Noop | Plan::NoUser => self.noop_json(&actions[i], ms),
                 Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_) => self.system_answer(&actions[i], &Quotes::new(), ms),
@@ -1970,8 +1986,8 @@ impl HlExecEngine {
     /// prints no oid: if we gave the same answer the oids around ours say
     /// which it is, else it may be any up to the next one native prints, in
     /// this block or a later one.
-    fn note_waiting(&mut self, b: &ReplayBlock, out: &BlockOutcome) -> WaitingNews {
-        let mut news = WaitingNews::default();
+    fn note_waiting(&mut self, b: &ReplayBlock, out: &BlockOutcome) -> Vec<WaitingNews> {
+        let mut news = Vec::new();
         let pairs = Self::printed_pairs(b, out);
         let printed = b.native_responses().iter().flat_map(statuses);
         let first = printed.filter_map(placed_oid).min();
@@ -2008,7 +2024,7 @@ impl HlExecEngine {
                 for (c, s) in cancels.zip(statuses(native)) {
                     if s == "success" {
                         let c = cancel_of(c, action_type == "cancelByCloid");
-                        news.gone.extend(c.map(|c| (user, Some(c.asset), c.target)));
+                        news.extend(c.map(|c| WaitingNews::Gone(user, Some(c.asset), c.target)));
                     }
                 }
                 continue;
@@ -2033,7 +2049,7 @@ impl HlExecEngine {
                 let leg = legs.get(l);
                 let asset = leg.and_then(|o| u32::try_from(o["a"].as_u64()?).ok());
                 if let (Some(&t), true) = (targets.get(l), oid.is_some() || s.is_none()) {
-                    news.gone.push((user, asset, t));
+                    news.push(WaitingNews::Gone(user, asset, t));
                 }
                 let waits = leg.is_some_and(|o| o["t"].get("trigger").is_some());
                 if !(text || waits && (s.is_none() || oid.is_some())) {
@@ -2049,7 +2065,7 @@ impl HlExecEngine {
                         reduce_only: leg["r"] == true,
                     };
                     self.unheld.known.insert(oid, of);
-                    news.new.push((Oid(oid), user, asset, of));
+                    news.push(WaitingNews::New(Oid(oid), user, asset, of));
                 } else {
                     open = true;
                     let key = asset.zip(cloid).map(|(asset, c)| (user, asset, c));
@@ -2064,8 +2080,9 @@ impl HlExecEngine {
         }
         for d in b.native_diffs() {
             if matches!(d.raw_book_diff, DiffKind::New { .. }) {
-                let fired = parse_user(&d.user).map(|u| (u, None, OrderRef::Oid(Oid(d.oid))));
-                news.gone.extend(fired);
+                let fired = parse_user(&d.user);
+                let target = OrderRef::Oid(Oid(d.oid));
+                news.extend(fired.map(|u| WaitingNews::Gone(u, None, target)));
             }
         }
         news

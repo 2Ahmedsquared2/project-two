@@ -5,12 +5,13 @@
 //! actions and one form: a bare `noop` with `expiresAfter` and no
 //! `vaultAddress`. Only that form is answered here.
 //!
-//! That native resolved no user is not enough: the address must also be in no
-//! part of native's state ([`KnownAddresses`]) and named by no action since. In
-//! the recorded blocks this holds for all 2,092, and no refused address is in
-//! the state after them. The reverse is not proven: of the 296 addresses new in
-//! that state, 152 are named by no action we read (one the EVM pays, say). So
-//! an address we miss counts as unknown only where native resolved no user.
+//! Who signed is recovered from the signature, and whether the address is known
+//! is decided by our own table alone ([`KnownAddresses`]): native's state at
+//! the snapshot and every address an action named since. All 2,092 refused
+//! signers are in neither. The table is not complete: of the 296 addresses new
+//! in the state after those blocks, 152 are named by no action we read (one the
+//! EVM pays, say). A noop such an address signs is refused here and accepted by
+//! native, and counts as a wrong answer.
 
 use std::collections::HashSet;
 
@@ -82,23 +83,29 @@ impl KnownAddresses {
     }
 }
 
-/// Who signed `a`, when it has the recorded form and `known` does not hold the
-/// address. The caller has checked `expiresAfter` against `block_ms`.
-///
-/// A recovery, so only for an action native resolved no user for.
-pub(crate) fn unknown_signer(
+/// Who signed an action, as our own table has it.
+pub(crate) enum Signer {
+    Known,
+    /// In a form whose refusal is recorded.
+    Unknown(Address),
+}
+
+/// Who signed the bare noop `a`; `None` when that cannot be told, or when the
+/// signer is not known and no refusal of this form is recorded. The caller has
+/// checked `expiresAfter` against `block_ms`.
+pub(crate) fn signer_of(
     a: &UserAction<'_>,
     block_ms: u64,
     known: &KnownAddresses,
-) -> Option<Address> {
-    let bare = a.action_type == "noop" && a.action.as_object().is_some_and(|m| m.len() == 1);
-    // Hyperliquid's docs: within (T - 2 days, T + 1 day).
-    let timely =
-        a.nonce > block_ms.saturating_sub(2 * DAY_MS) && a.nonce < block_ms.saturating_add(DAY_MS);
-    if a.user.is_some() || a.vault_address.is_some() || !bare || !timely {
+) -> Option<Signer> {
+    if a.action_type != "noop" || a.action.as_object()?.len() != 1 {
         return None;
     }
-    let expires = Some(a.expires_after?);
+    let vault = match a.vault_address {
+        Some(v) if v.len() == 42 => Some(unhex(v)?),
+        Some(_) => return None,
+        None => None,
+    };
     let signature = a.signature?;
     let signature = Signature {
         r: unhex(&signature.r)?,
@@ -106,8 +113,15 @@ pub(crate) fn unknown_signer(
         v: signature.v,
     };
     let noop = Json::Obj(vec![("type".into(), Json::Str("noop".into()))]);
-    let id = connection_id_of(&noop, a.nonce, None, expires).ok()?;
-    recover_l1(Source::Mainnet, &id, &signature).filter(|s| !known.contains(s))
+    let id = connection_id_of(&noop, a.nonce, vault.as_ref(), a.expires_after).ok()?;
+    let signer = recover_l1(Source::Mainnet, &id, &signature)?;
+    if known.contains(&signer) {
+        return Some(Signer::Known);
+    }
+    // Hyperliquid's docs: within (T - 2 days, T + 1 day).
+    let timely =
+        a.nonce > block_ms.saturating_sub(2 * DAY_MS) && a.nonce < block_ms.saturating_add(DAY_MS);
+    (vault.is_none() && a.expires_after.is_some() && timely).then_some(Signer::Unknown(signer))
 }
 
 /// `0x` and one to `2 * N` digits, big-endian: blocks drop leading zeros.

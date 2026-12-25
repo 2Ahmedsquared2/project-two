@@ -138,8 +138,8 @@ pub enum UserAction<'a> {
         /// Legs.
         orders: &'a [OrderReq],
     },
-    /// An `order` and the triggers attached to it. When the first leg is not
-    /// placed, native answers with that alone and the others never exist.
+    /// An `order` and the triggers attached to it. When the first leg is
+    /// refused, native answers with that alone and the others never exist.
     Group {
         /// Signer.
         user: User,

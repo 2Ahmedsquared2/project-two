@@ -554,6 +554,15 @@ fn a_group_of_another_form_has_no_answer_and_spends_an_oid_per_leg() {
     assert_eq!(next_after(&mut seeded(&json!([]), 5), &act), 7);
 }
 
+/// Native accepts nearly all of the reduce-only orders we cannot decide, so
+/// the triggers attached to one take their oids.
+#[test]
+fn triggers_of_an_undecided_order_spend_their_oids() {
+    let mut act = attached("Gtc");
+    act["orders"][0]["r"] = true.into();
+    assert_eq!(next_after(&mut seeded(&json!([]), 5), &act), 8);
+}
+
 /// The app's market order: an IOC under another name.
 #[test]
 fn a_frontend_market_order_fills_and_never_rests() {
@@ -983,11 +992,43 @@ fn a_position_trigger_waits_and_the_oids_around_it_say_which_it_is() {
         );
         let out = run(e, &b);
         assert_eq!(out.results[0], ActionResult::Response(waits()));
+        let ours = statuses("order", &json!([{"resting":{"oid":7}}]));
+        assert_eq!(out.results[1], ActionResult::Response(ours));
         e.resync_block(&b, &out);
         assert_eq!(answer(e, 12, cancel(native - 1)).0, cancelled());
         assert_eq!(answer(e, 13, by_cloid(CLOID)).0, never_placed());
         assert_eq!(answer(e, 14, cancel(native - 2)).0, cancelled());
         assert_eq!(answer(e, 15, cancel(native - 3)).0, never_placed());
+    }
+}
+
+/// Native's block is read in the order of its actions: what it placed and then
+/// cancelled, replaced or fired waits no more.
+#[test]
+fn a_trigger_placed_and_gone_in_one_block_does_not_wait() {
+    let rests = |o: u64| statuses("order", &json!([{"resting":{"oid":o,"cloid":CLOID}}]));
+    let place = || (A, orders(&[trigger(CLOID)], &json!("na")), rests(5));
+    let batch = json!({"type":"batchModify","modifies":[{"oid":5,"order":trigger(CLOID)}]});
+    let gone = statuses("cancel", &json!(["success"]));
+    for (acts, diffs, left) in [
+        (vec![place(), (A, cancel(5), gone)], json!([]), None),
+        (vec![place(), (A, batch, rests(6))], json!([]), Some(6)),
+        (vec![place()], json!([new_diff(A, 5, "1.0")]), None),
+    ] {
+        let e = &mut seeded(&json!([]), 5);
+        let b = block(11, &acts, &diffs);
+        let out = run(e, &b);
+        e.resync_block(&b, &out);
+        if diffs == json!([]) {
+            assert_eq!(answer(e, 12, cancel(5)).0, never_placed(), "{acts:?}");
+        } else {
+            let (r, d) = answer(e, 12, cancel(5));
+            assert_eq!((r, d.len()), (cancelled(), 1), "it is on the book");
+            assert_eq!(answer(e, 13, cancel(5)).0, never_placed());
+        }
+        if let Some(o) = left {
+            assert_eq!(answer(e, 13, cancel(o)).0, cancelled());
+        }
     }
 }
 
