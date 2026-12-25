@@ -305,6 +305,35 @@ pub enum OrderStatus {
     Undecided(Undecided),
 }
 
+/// What a waiting trigger order does when the mark reaches its price. Set with
+/// [`crate::Engine::set_fire`].
+///
+/// From mainnet blocks 1232430001..=1232440000, all of which the rule was read
+/// from (157 orders fired, in 89 blocks): they fire directly after new prices,
+/// asset by asset upwards (41 of 41 pairs), and in no other place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fire {
+    /// The trigger price; reached is enough.
+    pub px: Px,
+    /// Fires at `px` or above, else at `px` or below.
+    pub up: bool,
+    /// The side it trades on.
+    pub side: Side,
+    /// Its limit price once fired.
+    pub limit: Px,
+    /// Its size; `None`: the whole position. Never more than the position.
+    pub sz: Option<Sz>,
+    /// Sent as reduce-only. Another one has an answer only where it does no
+    /// more than close a position.
+    pub reduce_only: bool,
+    /// What does not match rests, with the oid it has; else it is dropped.
+    pub rests: bool,
+    /// While this order rests it does not fire (820 of 820 that waited on).
+    pub parent: Option<Oid>,
+    /// The waiting order that goes when this one fires (27 of 27).
+    pub pair: Option<Oid>,
+}
+
 /// Native's minimum order value on one asset, in the asset's ticks times
 /// lots, so the engine needs no decimals. Set with
 /// [`crate::Engine::set_min_value`]; without it the engine checks no value.

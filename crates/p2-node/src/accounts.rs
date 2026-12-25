@@ -59,6 +59,46 @@ pub struct AccountSeed {
     /// balance. Without it none of them is given.
     #[serde(default)]
     pub checks: Option<crate::checks::ChecksSeed>,
+    /// What the waiting trigger orders of the snapshot do; without it none
+    /// fires, and the block in which native's do is a miss.
+    #[serde(default)]
+    pub triggers: Option<TriggersSeed>,
+}
+
+/// The waiting trigger orders of native's state, and all that their owners hold.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct TriggersSeed {
+    /// The orders. A trailing stop is left out: its price moves.
+    pub orders: Vec<TriggerSeed>,
+    /// Owners whose perp positions are all in `positions`.
+    pub users: Vec<String>,
+    /// `(user, coin, lots)`, long above 0.
+    pub positions: Vec<(String, String, i64)>,
+}
+
+/// One waiting trigger order; prices and sizes in the asset's integer units.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TriggerSeed {
+    /// Its order id.
+    pub oid: u64,
+    /// The trigger price.
+    pub px: u64,
+    /// `sl` or `tp`.
+    pub tpsl: String,
+    /// It buys.
+    pub buy: bool,
+    /// Its limit price once fired.
+    pub limit: u64,
+    /// Its size; none: the whole position.
+    pub sz: Option<u64>,
+    /// Sent as reduce-only.
+    pub reduce_only: bool,
+    /// What does not match rests.
+    pub rests: bool,
+    /// The resting order it is attached to.
+    pub parent: Option<u64>,
+    /// The other order of a pair.
+    pub pair: Option<u64>,
 }
 
 /// What native's state says of the margin of the accounts we follow. Prices

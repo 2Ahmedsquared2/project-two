@@ -49,9 +49,11 @@
 //! - spot balances, reduce-only orders, open-order limits and trigger orders
 //!   that wait, only once the driver loaded what they rest on
 //!   ([`crate::checks`]); else `Unsupported`.
+//! - trigger orders that fire at new prices, only those the driver described
+//!   ([`Engine::set_fire`]); see [`crate::Fire`].
 //! - NOT modelled (the block cannot count): non-trading actions, which the
 //!   driver answers, and what native does at block boundaries (expiry,
-//!   liquidation, triggers, funding).
+//!   liquidation, trailing stops, funding).
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -59,11 +61,11 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::account::{AccountCapacity, AccountRules, Accounts, AssetIx, StateCheck, UserId};
 use crate::book::{crosses, Book, BookError, NewOrder, OwnerTag, Restored, Taker};
 use crate::hook::{AccountHook, Rested, Rules, StateLeg};
-use crate::margin::{Change, Cover, MarkInput};
+use crate::margin::{Change, Cover, MarkInput, MARK_SCALE};
 use crate::reduce_only::ReduceOnly;
 use crate::types::{
     ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, Fill,
-    MinValue, ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, PairRule, Px, RejectReason,
+    Fire, MinValue, ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, PairRule, Px, RejectReason,
     RestingOrder, Side, Sz, Tif, Undecided, User, UserAction,
 };
 use crate::waiting::{Waiting, WaitingOrders};
@@ -203,6 +205,10 @@ pub struct Engine<H = Rules> {
     accounts: Accounts,
     ro: ReduceOnly,
     waiting: WaitingOrders,
+    /// Scratch: the waiting orders that new prices fire.
+    firing: Vec<(Asset, Oid)>,
+    /// Waiting orders that fired in this block and found no match.
+    unmatched: Vec<Oid>,
     /// The leg being placed is an order native sends itself (a TWAP slice).
     own_order: bool,
     families: Vec<Vec<User>>,
@@ -404,6 +410,8 @@ impl<H: AccountHook> Engine<H> {
             cands: Vec::new(),
             ro: ReduceOnly::default(),
             waiting: WaitingOrders::default(),
+            firing: Vec::new(),
+            unmatched: Vec::new(),
             own_order: false,
             families: Vec::new(),
             clear_sz: vec![None; books.len()],
@@ -642,6 +650,7 @@ impl<H: AccountHook> Engine<H> {
         self.hook.begin();
         self.ro.begin();
         self.waiting.begin();
+        self.unmatched.clear();
         self.block_start_oid = self.next_oid;
         self.out.clear(block_time_ms);
     }
@@ -727,7 +736,9 @@ impl<H: AccountHook> Engine<H> {
                     }
                 }
                 UserAction::Noop => {}
-                UserAction::ReferencePrices(list, marks) => self.reference_prices(list, marks),
+                UserAction::ReferencePrices(list, marks) => {
+                    unsupported = !self.reference_prices(list, marks, block_time_ms);
+                }
                 UserAction::Accounts { changes, answered } => {
                     self.hook.changed(changes);
                     unsupported = !answered;
@@ -807,7 +818,14 @@ impl<H: AccountHook> Engine<H> {
         Ok(b)
     }
 
-    fn reference_prices(&mut self, clear: &[(Asset, Option<Sz>)], marks: &[MarkInput]) {
+    /// New prices, then the trigger orders they fire. `false`: which ones
+    /// fire, or what one does, is not known.
+    fn reference_prices(
+        &mut self,
+        clear: &[(Asset, Option<Sz>)],
+        marks: &[MarkInput],
+        now: u64,
+    ) -> bool {
         for &(asset, clear) in clear {
             if let Some(&b) = self.by_asset.get(&asset) {
                 self.clear_sz[ix(b)] = clear;
@@ -819,6 +837,120 @@ impl<H: AccountHook> Engine<H> {
                 let (bid, ask) = (book.best(Side::Bid), book.best(Side::Ask));
                 self.hook.mark(m, bid, ask);
             }
+        }
+        let mut firing = std::mem::take(&mut self.firing);
+        firing.clear();
+        let known = self.find_firing(marks, &mut firing);
+        // Two in one market: which goes first is not known (24 pairs).
+        let single = firing.windows(2).all(|w| w[0].0 != w[1].0);
+        let mut answered = known && single;
+        if answered {
+            for &(_, oid) in &firing {
+                answered &= self.fire(oid, now);
+            }
+        }
+        self.firing = firing;
+        self.out.has_unsupported |= !answered;
+        answered
+    }
+
+    /// The waiting orders `marks` fire, by asset. `false`: for one of them it
+    /// is not known.
+    fn find_firing(&self, marks: &[MarkInput], firing: &mut Vec<(Asset, Oid)>) -> bool {
+        let mut known = true;
+        for m in marks {
+            let Some(&b) = self.by_asset.get(&m.asset) else {
+                continue;
+            };
+            // The mark is the middle of this price, the book's and the outside
+            // one. Of 71 orders 66 fired when this price reached theirs; where
+            // the two disagree there is no answer.
+            let sent = u64::try_from(m.cands[0] / MARK_SCALE).map(Px);
+            let sent = sent.ok().filter(|_| m.n > 0);
+            let Some(mark) = self.hook.mark_price(m.asset) else {
+                known &= sent.is_none_or(|p| self.waiting.reached(b, p).next().is_none());
+                continue;
+            };
+            let sent = sent.filter(|_| m.main).unwrap_or(mark);
+            let (low, high) = (mark.min(sent), mark.max(sent));
+            for oid in self.waiting.reached(b, high) {
+                known &= self.fires(oid, low, high, m.asset, firing);
+            }
+            for oid in self.waiting.reached(b, low) {
+                known &= self.fires(oid, low, high, m.asset, firing);
+            }
+        }
+        firing.sort_unstable();
+        firing.dedup();
+        known
+    }
+
+    /// Adds `oid` to `firing` if it fires at a mark that is `low` or `high`.
+    /// `false`: not known.
+    fn fires(
+        &self,
+        oid: Oid,
+        low: Px,
+        high: Px,
+        asset: Asset,
+        firing: &mut Vec<(Asset, Oid)>,
+    ) -> bool {
+        let Some((w, f)) = self.waiting.get(oid).and_then(|w| Some((w, w.fire?))) else {
+            return true;
+        };
+        let reached = |mark: Px| if f.up { mark >= f.px } else { mark <= f.px };
+        if !reached(low) && !reached(high) || f.parent.is_some_and(|p| self.oids.contains_key(&p)) {
+            return true;
+        }
+        let uid = self.accounts.lookup(&w.user);
+        match uid.and_then(|uid| self.room(uid, w.book, f.side)) {
+            Some(r) if !f.reduce_only && f.sz.is_none_or(|s| s.0 > r) => false,
+            // Nothing to close: it waits on (799 of 799).
+            Some(0) => true,
+            Some(_) if f.parent.is_none() && reached(low) && reached(high) => {
+                firing.push((asset, oid));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Fires a waiting order: it and its pair stop waiting, and it is placed
+    /// with the oid it has. `false`: no answer for it.
+    fn fire(&mut self, oid: Oid, now: u64) -> bool {
+        let Some((w, f)) = self.waiting.get(oid).and_then(|w| Some((w, w.fire?))) else {
+            return true;
+        };
+        self.waiting.remove(oid);
+        if let Some(pair) = f.pair {
+            self.waiting.remove(pair);
+        }
+        let who = self.signer(w.user);
+        let room = who.uid.and_then(|uid| self.room(uid, w.book, f.side));
+        let (Some(room), None) = (room, self.pairs[ix(w.book)]) else {
+            return false;
+        };
+        let o = OrderReq {
+            asset: self.books[ix(w.book)].asset(),
+            side: f.side,
+            px: f.limit,
+            sz: Sz(f.sz.map_or(room, |s| s.0.min(room))),
+            reduce_only: true,
+            tif: if f.rests { Tif::Gtc } else { Tif::Ioc },
+            cloid: w.cloid,
+            priority: 0,
+            pre_reject: None,
+            oid_hint: None,
+        };
+        self.touch(w.book);
+        match self.place_as(who, &o, now, w.book, oid) {
+            OrderStatus::Placed { .. } => true,
+            OrderStatus::Rejected(RejectReason::IocNoMatch) => {
+                self.unmatched.push(oid);
+                true
+            }
+            // Other refusals were not recorded.
+            _ => false,
         }
     }
 
@@ -891,12 +1023,16 @@ impl<H: AccountHook> Engine<H> {
             }
         };
         self.touch(b);
-        let pair = self.pairs[ix(b)];
-        if let Some((partner, _)) = pair {
+        if let Some((partner, _)) = self.pairs[ix(b)] {
             // Its orders may fill or leave: an undo must find it.
             self.touch(partner);
         }
         let oid = self.take_oid(o.oid_hint);
+        self.place_as(who, o, now, b, oid)
+    }
+
+    /// Place a leg that is past [`Engine::admit`] on book `b` as `oid`.
+    fn place_as(&mut self, who: Signer, o: &OrderReq, now: u64, b: u32, oid: Oid) -> OrderStatus {
         if self.oids.contains_key(&oid) {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
@@ -907,11 +1043,12 @@ impl<H: AccountHook> Engine<H> {
                 book: b,
                 cloid: o.cloid,
                 reduce_only: o.reduce_only,
+                fire: None,
             };
             self.waiting.add(oid, w);
             return OrderStatus::Waiting { oid };
         }
-        if let Some((partner, rule)) = pair {
+        if let Some((partner, rule)) = self.pairs[ix(b)] {
             return self.place_paired(who, (b, partner), rule, o, oid, now);
         }
         let room = match who.uid.and_then(|uid| self.room(uid, b, o.side)) {
@@ -1458,10 +1595,41 @@ impl<H: AccountHook> Engine<H> {
                     continue;
                 };
                 ok &= room >= f.sz.0 || !self.ro.contains(uid, b, side, oid);
+                let before = self.szi(uid, b);
                 ok &= self.add_position(uid, b, side, f.sz.0).is_some();
+                self.drop_closing(user, b, before, self.szi(uid, b));
             }
         }
         ok
+    }
+
+    /// The account's position on book `b`, long above 0.
+    fn szi(&self, uid: UserId, b: u32) -> i64 {
+        let slot = u16::try_from(b).ok().map(AssetIx);
+        let slot = slot.and_then(|asset| self.accounts.position_slot(uid, asset));
+        let held = slot.and_then(|s| self.accounts.position(s));
+        held.map_or(0, |p| p.szi)
+    }
+
+    /// Native drops the reduce-only trigger orders that would have closed a
+    /// position once it is closed or turned (395 of 395 in blocks
+    /// 1232430001..=1232440000), not those attached to an order that rests (2
+    /// of 2). It says so nowhere.
+    fn drop_closing(&mut self, user: User, b: u32, before: i64, after: i64) {
+        if before == 0 || before.signum() == after.signum() {
+            return;
+        }
+        let side = if before > 0 { Side::Ask } else { Side::Bid };
+        let of = self.waiting.closing(b, user, side);
+        let lone = of.filter(|&oid| {
+            let fire = self.waiting.get(oid).and_then(|w| w.fire);
+            let parent = fire.and_then(|f| f.parent);
+            !parent.is_some_and(|p| self.oids.contains_key(&p))
+        });
+        let lone: Vec<Oid> = lone.collect();
+        for oid in lone {
+            self.waiting.remove(oid);
+        }
     }
 
     /// The book the maker of `f` rested on, `b` being the taker's.
@@ -1540,11 +1708,14 @@ impl<H: AccountHook> Engine<H> {
     }
 
     fn try_set_position(&mut self, user: User, asset: Asset, lots: i64) -> Option<()> {
-        let book = AssetIx(u16::try_from(*self.by_asset.get(&asset)?).ok()?);
+        let b = *self.by_asset.get(&asset)?;
+        let book = AssetIx(u16::try_from(b).ok()?);
         let uid = self.accounts.user_id(user).ok()?;
+        let before = self.szi(uid, b);
         let slot = self.accounts.open_position(uid, book).ok()?;
         self.accounts.position_mut(slot)?.szi = lots;
         self.accounts.release_position(slot);
+        self.drop_closing(user, b, before, lots);
         Some(())
     }
 
@@ -1752,9 +1923,29 @@ impl<H: AccountHook> Engine<H> {
             book,
             cloid,
             reduce_only,
+            fire: None,
         };
         self.waiting.add(oid, w);
         true
+    }
+
+    /// Says when the waiting order `oid` fires and what it does then; without
+    /// this it never fires. `false`: no such order.
+    pub fn set_fire(&mut self, oid: Oid, fire: Fire) -> bool {
+        self.waiting.set_fire(oid, fire)
+    }
+
+    /// Native fired the waiting order `oid` of `user`: it and its pair wait no
+    /// more. `false`: there is none.
+    pub fn remove_fired(&mut self, user: User, oid: Oid) -> bool {
+        let found = self.waiting.find(user, None, OrderRef::Oid(oid));
+        if let Some((_, w)) = found {
+            self.waiting.remove(oid);
+            if let Some(pair) = w.fire.and_then(|f| f.pair) {
+                self.waiting.remove(pair);
+            }
+        }
+        found.is_some()
     }
 
     /// Drops the waiting trigger order `target` names: native cancelled,
@@ -1891,6 +2082,16 @@ impl<H: AccountHook> Engine<H> {
         let r = self.apply_native(native);
         if r.is_err() {
             self.undo_block();
+            return r;
+        }
+        // Native never filled or rested one of these in a later block (22 of 22).
+        for oid in std::mem::take(&mut self.unmatched) {
+            if let Some(w) = self.waiting.get(oid) {
+                self.waiting.remove(oid);
+                if let Some(pair) = w.fire.and_then(|f| f.pair) {
+                    self.waiting.remove(pair);
+                }
+            }
         }
         r
     }
