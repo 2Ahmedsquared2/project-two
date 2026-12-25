@@ -813,6 +813,36 @@ fn with_position(users: &Value) -> HlExecEngine {
     e
 }
 
+/// A sub-account trades on its master's approval, up to the fee approved.
+#[test]
+fn a_sub_accounts_builder_fee_is_approved_by_its_master() {
+    let m = "0xcccccccccccccccccccccccccccccccccccccccc";
+    for (masters, approver, fee, answered) in [
+        (json!([[A, m]]), m, 10, true),
+        (json!([[A, m]]), m, 11, false),
+        (json!([[A, m]]), A, 10, false),
+        (json!([]), m, 10, false),
+    ] {
+        let mut e = seeded(&json!([]), 5);
+        let seed = json!({"height":10,"approvals":[[approver, B, 10]],"masters":masters});
+        let seed: AccountSeed = serde_json::from_value(seed).unwrap();
+        e.seed_accounts(&seed).unwrap();
+        let mut act = orders(&[order(true, "Gtc", None)], &json!("na"));
+        act["builder"] = json!({"b":B,"f":fee});
+        let ua = UserAction {
+            action_type: "order",
+            action: &act,
+            nonce: 1,
+            user: Some(A),
+            vault_address: Some(A),
+            expires_after: None,
+            signature: None,
+        };
+        let out = e.execute_block(1_000_000_000, &[ua]);
+        assert_eq!(out.results[0] != ActionResult::Unsupported, answered);
+    }
+}
+
 fn reduce(px: &str, sz: &str, tif: &str) -> Value {
     let mut o = order(true, tif, None);
     o["p"] = px.into();

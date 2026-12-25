@@ -530,7 +530,7 @@ fn an_approval_action_makes_the_table_unknown_again() {
     );
 }
 
-/// Whose approval counts for a vault's order was never looked up.
+/// The master's approval counts, and here the master is not known.
 #[test]
 fn a_vault_order_with_a_builder_is_undecided() {
     let mut e = engine();

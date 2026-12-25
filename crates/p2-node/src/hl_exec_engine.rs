@@ -185,6 +185,8 @@ pub struct HlExecEngine {
     /// Highest approved fee by (user, builder), in the unit of an order's `f`.
     /// A pair that is missing is unknown, not refused.
     approvals: HashMap<(User, User), u64>,
+    /// Of the seeded sub-accounts.
+    masters: HashMap<User, User>,
     accounts: Accounts,
     twaps: Twaps,
     evm: EvmPool,
@@ -313,6 +315,7 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            masters: HashMap::new(),
             accounts: Accounts::default(),
             twaps: Twaps::default(),
             evm: EvmPool::default(),
@@ -397,6 +400,11 @@ impl HlExecEngine {
             if !self.inner.set_position(user, asset, *lots) {
                 return Err(format!("no room for a position on {coin}"));
             }
+        }
+        for (sub, master) in &seed.masters {
+            let pair = parse_user(sub).zip(parse_user(master));
+            let (sub, master) = pair.ok_or("a sub-account's address does not parse")?;
+            self.masters.insert(sub, master);
         }
         for user in &seed.users {
             let user = parse_user(user).ok_or("a user's address does not parse")?;
@@ -691,11 +699,16 @@ impl HlExecEngine {
 
     /// Whether `user` is known to have approved the order's builder fee. A fee
     /// of 0 needs no approval (7,977 of 7,977 legs with none were accepted in
-    /// blocks 1232430001..=1232440000). For a vault it is never known: 623 legs
-    /// with a fee were accepted though neither it nor the sender had one.
+    /// blocks 1232430001..=1232440000). For a sub-account its master's approval
+    /// counts: it covers the fee in all 612 recorded orders with one, by 15
+    /// pairs of sub-account and builder.
     fn builder_approved(&self, a: &UserAction<'_>, user: User, fee: &BuilderFee) -> bool {
-        let max = self.approvals.get(&(user, fee.builder));
-        fee.fee == 0 || a.vault_address.is_none() && max.is_some_and(|&m| fee.fee <= m)
+        let owner = match a.vault_address {
+            None => Some(&user),
+            Some(_) => self.masters.get(&user),
+        };
+        let max = owner.and_then(|&o| self.approvals.get(&(o, fee.builder)));
+        fee.fee == 0 || max.is_some_and(|&m| fee.fee <= m)
     }
 
     fn set_rules(&mut self) {
@@ -1391,6 +1404,7 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            masters: HashMap::new(),
             twaps: Twaps::default(),
             accounts: Accounts::default(),
             evm: EvmPool::default(),
