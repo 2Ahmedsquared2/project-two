@@ -1697,6 +1697,19 @@ expect "C1: under one mount it is a link, and nothing is copied" 0 $? "SAME-FILE
 out="$(states 'touch -t 202612010030 "$own/10000.rmp"; echo now > "$own/11000.rmp"; : > "$SESSION_DIR/capture-A.start"; link_state_before; ls "$SESSION_DIR/abci"')"
 expect "C1: the state from before capture A is the newest that is finished" 0 $? "^10000.rmp" "$out"
 refute "C1: and not the one still being written" "^11000.rmp" "$out"
+# N1: the state the window starts from may have been finished in the last minute before capture A.
+fresh='rm "$own"/*; mkdir -p "$SESSION_DIR"; printf 0123456789 > "$own/9000.rmp"; sleep 1; : > "$SESSION_DIR/capture-A.start"; link_state_before; '
+aged='settled() { return 0; }; '
+out="$(states "$fresh"'link_new_states; ls "$SESSION_DIR/abci"')"
+refute "N1: a state finished just before capture A is not taken before it has settled" "^9000.rmp" "$out"
+out="$(states "$fresh$aged"'link_new_states; cat "$SESSION_DIR/abci/9000.rmp"')"
+expect "N1: once it has settled a later look keeps it whole" 0 $? "0123456789$" "$out"
+out="$(states "$fresh"'rm "$own/9000.rmp"; link_new_states; echo WENT-ON')"
+expect "N1: one that native deleted before it settled stops nothing" 0 $? "WENT-ON" "$out"
+out="$(states 'touch -t 202612010030 "$own/10000.rmp"; echo now > "$own/11000.rmp"; sleep 1; : > "$SESSION_DIR/capture-A.start"; link_state_before; '"$aged"'link_new_states; ls "$SESSION_DIR/abci"')"
+expect "N1: with an older finished state there both are kept: the older" 0 $? "^10000.rmp" "$out"
+expect "N1: and the newer" 0 0 "^11000.rmp" "$out"
+refute "N1: but none from before the older one" "^9000.rmp" "$out"
 out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
 [ "$(grep -n 'CHECK: the state files in abci/' <<< "$out" | cut -d: -f1)" -lt "$(grep -n 'CHECK: the recording, item by item' <<< "$out" | cut -d: -f1)" ] 2> /dev/null && ok "C1: step 7 compares the states before it checks the recording" || bad "C1: step 7 compares the states before it checks the recording"
 
