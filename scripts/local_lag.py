@@ -27,7 +27,7 @@ import sys
 # The two timestamps and the block number sit at the front of every line; a
 # regex on the head avoids parsing the (large) events array.
 _HEAD = re.compile(
-    rb'^\{"local_time":"([^"]+)","block_time":"([^"]+)","block_number":(\d+)'
+    rb'^\{"local_time":"([^"]+)","block_time":"([^"]+)","block_number":(\d{1,18})(?!\d)'
 )
 _TS = re.compile(rb"^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?Z?$")
 BUCKET_NS = 600 * 1_000_000_000

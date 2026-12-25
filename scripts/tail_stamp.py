@@ -32,12 +32,13 @@ import os
 import re
 import shutil
 import signal
+import stat
 import sys
 import time
 
 READ_SIZE = 1 << 20
 WARN_S = 5  # between warnings while there is no file to follow
-_DIGITS = re.compile(r"(\d+)")
+_DIGITS = re.compile(r"([0-9]+)")
 
 
 def say(text):
@@ -48,10 +49,15 @@ def say(text):
         pass
 
 
+def numeric(name):
+    """All ASCII digits; str.isdigit alone also takes names int() cannot read."""
+    return name.isascii() and name.isdigit()
+
+
 def natural_key(path):
     """Sort key where 20261219/10 is newer than 20261219/9."""
     # (0, n) for a number and (1, s) for text, so a stray name never compares int to str
-    return [(0, int(p)) if p.isdigit() else (1, p) for p in _DIGITS.split(path) if p]
+    return [(0, int(p)) if numeric(p) else (1, p) for p in _DIGITS.split(path) if p]
 
 
 def ignored(name):
@@ -105,31 +111,42 @@ class LineStamper:
         return b"".join(out)
 
 
-def newest_file(root, skipped=None):
-    """Newest numeric-named file under root.
+def numeric_files(root, skipped=None):
+    """Paths of the numeric-named files under root, oldest first.
 
     Only a file whose name, and every directory between it and root, is all
     digits is a candidate (hourly/{date}/{hour}, mempool_txs/{date}). Any other
     name would sort above the real data, so it is left out and, when `skipped`
-    is a set, recorded there.
+    is a set, recorded there, like a directory that is a link (not entered) or
+    that cannot be listed.
     """
-    best = None
-    for base, dirs, files in os.walk(root):
-        if skipped is not None:
-            skipped.update(os.path.join(base, d) for d in dirs if not d.isdigit() and not ignored(d))
-        dirs[:] = [d for d in dirs if d.isdigit()]
+    skipped = set() if skipped is None else skipped
+
+    def unlisted(e):
+        if isinstance(e, PermissionError):
+            skipped.add(e.filename)
+
+    found = []
+    for base, dirs, files in os.walk(root, onerror=unlisted):
+        for name in dirs:
+            full = os.path.join(base, name)
+            if not ignored(name) and (not numeric(name) or os.path.islink(full)):
+                skipped.add(full)
+        dirs[:] = [d for d in dirs if numeric(d)]
         for name in files:
             if ignored(name):
                 continue
             full = os.path.join(base, name)
-            if not name.isdigit():
-                if skipped is not None:
-                    skipped.add(full)
-                continue
-            key = natural_key(os.path.relpath(full, root))
-            if best is None or key > best[0]:
-                best = (key, full)
-    return best[1] if best else None
+            if numeric(name):
+                found.append((natural_key(os.path.relpath(full, root)), full))
+            else:
+                skipped.add(full)
+    return [full for _key, full in sorted(found)]
+
+
+def newest_file(root, skipped=None):
+    files = numeric_files(root, skipped)
+    return files[-1] if files else None
 
 
 def check_out(file, dir, out):
@@ -184,7 +201,7 @@ def check_dir(dir):
         return None
     except OSError as e:
         return "cannot list --dir %s: %s" % (dir, e.strerror)
-    if names and not any(n.isdigit() for n in names):
+    if names and not any(numeric(n) for n in names):
         return "--dir must hold all-digit names (dates or hours), found only %s" % first_names(
             os.path.join(dir, n) for n in names)
     return None
@@ -195,6 +212,16 @@ def first_names(paths):
     return ", ".join(paths[:3]) + (" and %d more" % (len(paths) - 3) if len(paths) > 3 else "")
 
 
+def ends_inside_a_row(out):
+    """True if a killed run left --out without a final newline."""
+    try:
+        with open(out, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) != b"\n"
+    except OSError:  # missing or empty
+        return False
+
+
 def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_bytes, flush_ms, min_free_gb):
     stop = {"flag": False}
 
@@ -203,24 +230,31 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # ignored under nohup: leave it so
+        signal.signal(signal.SIGHUP, on_signal)
 
     stamper = LineStamper(max_line_bytes)
+    cut = os.path.isfile(out) and ends_inside_a_row(out)
     sink = open(out, "ab", buffering=1 << 16)
+    if cut:
+        say("%s ended in a partial row, starting a new one" % out)
+        sink.write(b"\n")
     deadline = time.monotonic() + duration_s if duration_s else None
     sleep_s = poll_us / 1e6
     rescan_s = rescan_ms / 1e3
     flush_s = flush_ms / 1e3
-    stats = {"files": 0, "bytes": 0, "truncations": 0, "low_disk": 0, "own_output": 0}
+    stats = {"files": 0, "bytes": 0, "truncations": 0, "replaced": 0, "low_disk": 0, "own_output": 0}
 
     fd = None
     pos = 0
     path = None
-    left = []  # (path, position) of each file at the switch away from it
+    left = []  # (path, stat, position) of each file at the switch away from it
+    unopened = set()  # numeric names that could not be opened as a regular file
     next_rescan = next_flush = next_warn = 0.0
-    # Only a file that already exists at start is read from its end; one that
-    # appears later is new, and its first line is wanted.
     skipped = set()  # names under --dir that are not all digits, never followed
-    skip_existing = not from_start and (newest_file(dir, skipped) if dir else file and os.path.exists(file))
+    # Of the files that exist at start only the newest is followed, by default
+    # from its end. One that appears later is new, and its first line is wanted.
+    at_start = numeric_files(dir, skipped) if dir else [file] if os.path.exists(file) else []
 
     def over():
         """Flush and look at the free disk when due; True once the run has to end."""
@@ -234,18 +268,28 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
                 stop["flag"] = True
         return stop["flag"] or (deadline is not None and now >= deadline)
 
-    def open_file(p, at_end):
+    def open_file(p, at_end=False):
+        """Follow p from now on; False if that is not possible."""
         nonlocal fd, pos, path
-        new = os.open(p, os.O_RDONLY)
+        try:
+            if not stat.S_ISREG(os.stat(p).st_mode):  # opening a FIFO would block
+                raise OSError(0, "not a regular file")
+            new = os.open(p, os.O_RDONLY)
+        except OSError as e:  # gone again, a dangling link, not readable
+            if p not in unopened:
+                unopened.add(p)
+                say("cannot follow %s: %s" % (p, e.strerror))
+            return False
+        unopened.discard(p)
         # check_out ran before --out existed and before later links were made
         if os.path.sameopenfile(new, sink.fileno()):
             os.close(new)
             say("stopping: %s is the --out file" % p)
             stats["own_output"] = 1
             stop["flag"] = True
-            return
+            return False
         if fd is not None:
-            left.append((path, pos))
+            left.append((path, os.fstat(fd), pos))
             os.close(fd)
         fd = new
         stamper.reset()
@@ -253,6 +297,46 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
         pos = os.lseek(fd, 0, os.SEEK_END) if at_end else 0
         stats["files"] += 1
         say("following %s" % p)
+        return True
+
+    def newer():
+        """The files after the current one, in order: none is passed over because
+        a still newer one is there. An older one was read already or not wanted."""
+        files = numeric_files(dir, skipped)
+        if path is None:
+            return files
+        at, n = natural_key(path), len(files)
+        while n and natural_key(files[n - 1]) > at:
+            n -= 1
+        return files[n:]
+
+    def open_next():
+        """Move to the next file that can be opened; True if there was one."""
+        if path is None:
+            for p in reversed(at_start):
+                if open_file(p, at_end=not from_start):
+                    return True
+                if stop["flag"]:
+                    return False
+        for p in newer():
+            if p in at_start and path is None:
+                continue
+            if fd is not None:
+                drain()  # nothing already written to the old file is lost
+                if over():
+                    return False
+            if open_file(p):
+                return True
+            if stop["flag"]:
+                return False
+        return False
+
+    def was_replaced():
+        """True if the path now names another file than the one we hold open."""
+        try:
+            return not os.path.samestat(os.stat(path), os.fstat(fd))
+        except OSError:  # removed: the open one can still be read
+            return False
 
     def drain():
         """Read until EOF or the end of the run, but at least one chunk; returns
@@ -277,19 +361,16 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
     try:
         while not over():
             now = time.monotonic()
-            if dir and now >= next_rescan:
+            if now >= next_rescan:
                 next_rescan = now + rescan_s
-                newest = newest_file(dir, skipped)
-                # only ever forward: an older file was read already or not wanted
-                if newest and (path is None or natural_key(newest) > natural_key(path)):
-                    if fd is not None:
-                        drain()  # nothing already written to the old file is lost
-                    open_file(newest, at_end=bool(skip_existing))
-                    skip_existing = False
-            elif file and fd is None:
-                if os.path.exists(file):
-                    open_file(file, at_end=bool(skip_existing))
-                    skip_existing = False
+                if fd is not None and was_replaced():
+                    drain()
+                    if not over():
+                        stats["replaced"] += open_file(path)
+                if dir and open_next():
+                    next_rescan = 0.0  # there may be one more
+            if file and fd is None and os.path.exists(file):
+                open_file(file, at_end=not from_start and bool(at_start))
             if fd is None and not stop["flag"] and now >= next_warn:
                 next_warn = now + WARN_S
                 say("waiting: no file to follow at %s%s" % (
@@ -310,7 +391,16 @@ def run(file, dir, out, from_start, duration_s, poll_us, rescan_ms, max_line_byt
         sink.flush()
         sink.close()
     stats["unread_bytes"] = max(0, os.fstat(fd).st_size - pos) if fd is not None else 0
-    stats["post_switch_bytes"] = sum(max(0, os.path.getsize(p) - at) for p, at in left if os.path.exists(p))
+    stats["post_switch_bytes"] = 0
+    for p, was, at in left:
+        try:
+            now_there = os.stat(p)
+        except OSError:
+            continue  # removed since
+        if os.path.samestat(now_there, was):
+            stats["post_switch_bytes"] += max(0, now_there.st_size - at)
+    stats["unread_files"] = len(set(newer()) - unopened) if dir else 0
+    stats["unopened_files"] = len(unopened)
     stats.update(skipped_names=len(skipped), lines=stamper.lines, oversized_lines=stamper.oversized, torn_lines=stamper.torn)
     return stats
 
@@ -326,7 +416,7 @@ def main(argv=None):
                     help="read the file that exists at start from byte 0 (default: from its end)")
     ap.add_argument("--duration-s", type=float, default=0, help="stop after this long (0: until a signal)")
     ap.add_argument("--poll-us", type=int, default=500, help="sleep between empty reads; 0 busy-polls")
-    ap.add_argument("--rescan-ms", type=int, default=100, help="how often --dir looks for a newer file")
+    ap.add_argument("--rescan-ms", type=int, default=100, help="how often to look for a newer or replaced file")
     ap.add_argument("--max-line-bytes", type=int, default=4 << 20, help="longer lines are dropped and counted")
     ap.add_argument("--flush-ms", type=int, default=200, help="how often the output buffer is flushed")
     ap.add_argument("--min-free-gb", type=float, default=10,

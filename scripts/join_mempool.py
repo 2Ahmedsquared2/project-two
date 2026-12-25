@@ -176,7 +176,7 @@ def stamped_rows(paths, counters):
         with open(path, "rb") as f:
             for raw in f:
                 parts = raw.rstrip(b"\n").split(b"\t", 2)
-                if len(parts) != 3 or not parts[0].isdigit():
+                if len(parts) != 3 or not parts[0].isdigit() or len(parts[0]) > 19:
                     counters["bad_rows"] += 1
                     continue
                 yield int(parts[0]), parts[2]

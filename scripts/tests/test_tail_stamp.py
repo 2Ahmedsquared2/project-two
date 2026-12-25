@@ -607,6 +607,29 @@ class OddFiles(unittest.TestCase):
             rows, stats, _ = self.tail(d, [write_and_stop])
             self.assertEqual((rows, stats["unread_files"]), ([], 1))
 
+    def test_a_backlog_cut_short_by_the_end_belongs_to_the_file_it_is_in(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in")
+            append(os.path.join(src, "9"), b"")
+
+            def backlog_and_stop():
+                append(os.path.join(src, "9"), b"1234567\n" * 10)
+                append(os.path.join(src, "10"), b"ten\n")
+
+            real = os.read
+
+            def read_then_stop(fd, n):
+                chunk = real(fd, n)
+                if chunk:
+                    signal.raise_signal(signal.SIGTERM)
+                return chunk
+
+            with mock.patch.object(tail_stamp, "READ_SIZE", 8), mock.patch("os.read", read_then_stop):
+                rows, stats, _ = self.tail(d, [backlog_and_stop])
+            self.assertEqual(set(rows), {b"1234567"})
+            self.assertEqual((stats["files"], stats["post_switch_bytes"], stats["unread_files"]), (1, 0, 1))
+            self.assertEqual(stats["bytes"] + stats["unread_bytes"], 80)
+
     def unopened(self, make):
         """An odd file 10 is passed over: 9 goes on, 11 is taken, 10 is named and counted."""
         with tempfile.TemporaryDirectory() as d:
