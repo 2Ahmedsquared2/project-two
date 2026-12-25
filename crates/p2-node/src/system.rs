@@ -316,12 +316,11 @@ impl System {
             // must be in the voting set, or a bridge signer, is ours: no other
             // was recorded, and native refuses votes of unknown validators.
             "l1ValidatorVoteBridgeDeposit" => {
-                let first = self.first_deposit_vote(user, v.get("action")?);
-                (first && self.streaming.contains(&user)).then(ok)
+                let of = v.get("action")?;
+                (self.streaming.contains(&user) && self.first_deposit_vote(user, of)).then(ok)
             }
             "VoteEthDepositAction" => {
-                let first = self.first_deposit_vote(user, v);
-                (first && self.bridge.contains(&user)).then(ok)
+                (self.bridge.contains(&user) && self.first_deposit_vote(user, v)).then(ok)
             }
             "validatorL1Status" => self.streaming.contains(&user).then(ok),
             "validatorL1UpdateReferenceOracle" => {
