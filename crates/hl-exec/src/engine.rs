@@ -16,7 +16,7 @@
 //!   the driver before that (tick size) takes none (sample: gap 0).
 //! - ALO: rejected if it would cross (best bid/ask reported), else rests,
 //!   in front of younger lower-priority ALOs when the action carries a
-//!   priority fee (`ACTION_ORDERING` 3.3; UNVERIFIED against node diffs).
+//!   priority fee (`ACTION_ORDERING` 3.3; [`Book::priority_anchor`]).
 //! - GTC / IOC: match best price first, FIFO, at the resting price
 //!   (`ACTION_ORDERING` 3.5 INFERENCE); GTC rests the remainder, IOC drops it
 //!   and is rejected when nothing filled (native "Order could not
@@ -549,6 +549,7 @@ impl<H: AccountHook> Engine<H> {
             self.touched_mark[i] = true;
             self.touched.push(b);
             self.books[i].begin();
+            self.books[i].set_time(self.out.block_time_ms, self.config.alo_priority_window_ms);
         }
     }
 
