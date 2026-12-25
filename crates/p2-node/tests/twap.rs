@@ -246,6 +246,7 @@ fn native_fill(user: &str, id: u64, sz: &str) -> p2_node::accounts::NativeFill {
         sz: sz.into(),
         start_position: "0.0".into(),
         twap_id: Some(id),
+        oid: None,
     }
 }
 
