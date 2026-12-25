@@ -235,6 +235,17 @@ pub enum RejectReason {
     InsufficientMargin,
     /// The book storage is full (preallocated capacity reached).
     CapacityExhausted,
+    /// The account is at its limit of open orders: native's "Too many open
+    /// orders". It has taken two oids.
+    TooManyOpenOrders,
+    /// Native's "Cannot increase position when open interest is at cap." It
+    /// has taken its oid.
+    OiCapIncrease,
+    /// Native's "Cannot flip position when open interest is at cap." It has
+    /// taken its oid.
+    OiCapFlip,
+    /// Native's "Insufficient spot balance". It has taken two oids.
+    InsufficientSpotBalance,
 }
 
 /// Outcome of one leg.
