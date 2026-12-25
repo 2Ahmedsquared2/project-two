@@ -146,7 +146,10 @@ fn a_known_signer_is_accepted_for_its_user_or_vault() {
     let action = Json::Obj(vec![("type".into(), Json::Str("noop".into()))]);
     let id = connection_id_of(&action, NOW + 1, Some(&bytes(OTHER)), Some(NOW + 60_000)).unwrap();
     let by = recover_l1(Source::Mainnet, &id, &sig).unwrap();
-    let mut e = engine(&[OTHER, &format!("0x{}", hex(&by))]);
+    let file = [&HEIGHT.to_be_bytes()[..], &by].concat();
+    let mut e = bare(HEIGHT);
+    e.seed_addresses(KnownAddresses::from_bytes(&file).unwrap())
+        .unwrap();
     assert_eq!(one(&mut e, vault, Some(OTHER)), accepted());
 }
 
@@ -166,10 +169,6 @@ fn word(a: &str) -> [u8; 32] {
         .map(|i| u8::from_str_radix(&a[i..i + 2], 16).unwrap())
         .collect();
     b.try_into().unwrap()
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 #[test]
