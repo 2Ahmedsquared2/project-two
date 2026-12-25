@@ -1298,6 +1298,34 @@ fn a_position_trigger_waits_and_the_oids_around_it_say_which_it_is() {
     }
 }
 
+/// Size 0 stands for the whole position in every kind of request: native took
+/// 229 of 229 in `na` orders and modifies, all of them reduce-only.
+#[test]
+fn a_trigger_for_the_whole_position_waits_however_it_is_sent() {
+    let whole = |reduce_only: bool| {
+        let mut o = trigger(CLOID);
+        o["s"] = "0".into();
+        o["r"] = reduce_only.into();
+        o
+    };
+    let rests = |o: u64| statuses("order", &json!([{"resting":{"oid":o,"cloid":CLOID}}]));
+    let default = json!({"status":"ok","response":{"type":"default"}});
+    let e = &mut seeded(&json!([]), 5);
+    let mut sent = orders(&[whole(true)], &json!("na"));
+    assert_eq!(
+        answer(e, 11, sent.clone()).0,
+        ActionResult::Response(rests(5))
+    );
+    let batch = json!({"type":"batchModify","modifies":[{"oid":5,"order":whole(true)}]});
+    assert_eq!(answer(e, 12, batch).0, ActionResult::Response(rests(6)));
+    let one = json!({"type":"modify","oid":6,"order":whole(true)});
+    assert_eq!(answer(e, 13, one).0, ActionResult::Response(default));
+    // Not recorded for one that may open a position.
+    sent["orders"] = json!([whole(false)]);
+    let b = block(14, &[(A, sent, rests(8))], &json!([]));
+    assert_eq!(run(e, &b).results[0], ActionResult::Unsupported);
+}
+
 /// Native's block is read in the order of its actions: what it placed and then
 /// cancelled, replaced or fired waits no more.
 #[test]

@@ -1392,8 +1392,9 @@ impl HlExecEngine {
     /// gaps with refused reduce-only legs, 358 of 362 with waiting triggers).
     /// `None` for a leg we cannot read for another reason, or one off the grid
     /// or of size 0: no recorded answer says what native does with those.
-    /// `whole`: size 0 stands for the whole position.
-    fn oid_only_leg(&self, o: &Value, whole: bool) -> Option<OrderReq> {
+    /// Size 0 of a trigger stands for the whole position when it is sent as
+    /// `position` (`positionTpsl`) or is reduce-only (229 of 229 accepted).
+    fn oid_only_leg(&self, o: &Value, position: bool) -> Option<OrderReq> {
         let mut plain = o.clone();
         let trigger = o.get("t")?.get("trigger").is_some();
         if !trigger && o.get("r")?.as_bool() != Some(true) {
@@ -1403,6 +1404,7 @@ impl HlExecEngine {
         if trigger {
             plain["t"] = json!({"limit": {"tif": "Gtc"}});
         }
+        let whole = trigger && (position || o.get("r")?.as_bool() == Some(true));
         let none = whole && fixed(o.get("s")?.as_str()?, 0).ok() == Some(0);
         if none {
             plain["s"] = "1".into();
