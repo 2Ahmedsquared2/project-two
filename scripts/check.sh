@@ -62,4 +62,17 @@ else
 fi
 echo "== commands of docs/bench/SESSION1.md against host/session1.sh"
 bash host/session1_page_test.sh
+echo "== tests of host/session1.sh (stand-ins only)"
+# They take about 8 minutes, so they run only when something they read differs from
+# main, committed or not. Without origin/main to compare with they always run.
+s1_reads=(host docs/bench/SESSION1.md .gitignore scripts/check.sh)
+for tool in p2-node hl-node-convert book-check hl-block; do s1_reads+=("crates/$tool/src/main.rs"); done
+s1_base="$(git merge-base origin/main HEAD 2> /dev/null || true)"
+if [ -n "$s1_base" ] && git diff --quiet "$s1_base" -- "${s1_reads[@]}" &&
+  [ -z "$(git ls-files --others --exclude-standard -- "${s1_reads[@]}")" ]; then
+  echo "(nothing they read differs from main: skipped)"
+else
+  bash host/session1_test.sh | { grep -v '^ok ' || true; } # pipefail keeps the exit of the tests
+  echo "(passed)"
+fi
 echo "all checks passed"
