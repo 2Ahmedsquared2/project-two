@@ -12,3 +12,17 @@ credentials
 credentials.json
 .aws/credentials
 __pycache__/
+
+# a recorded session names the host: it stays out of the repo
+/host/__pycache__/
+records.tgz
+session1-*.tar.*
+# and so does what comes out of its archives (formal/replay/ is ours and stays)
+session1/
+host-before/
+host-after/
+upload.conf
+upload-test.log
+/replay/
+**/replay/raw/
+**/replay/session/
