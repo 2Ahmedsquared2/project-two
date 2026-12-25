@@ -4,8 +4,8 @@
 use hl_exec::hook::Rules;
 use hl_exec::margin::{Margin, MarkInput, Mode, MARK_SCALE};
 use hl_exec::{
-    Capacity, DiffKind, Engine, EngineConfig, Fire, Oid, OrderRef, OrderReq, Px, Side, Sz, Tif,
-    User, UserAction,
+    CancelReq, Capacity, DiffKind, Engine, EngineConfig, Fire, Oid, OrderRef, OrderReq, Px, Side,
+    Sz, Tif, User, UserAction,
 };
 
 const HOLDER: User = User([1; 20]);
@@ -460,4 +460,35 @@ fn without_margin_it_is_refused_and_gone() {
     assert_eq!((fills(&e), e.waiting_count()), (vec![], 0));
     e.resync(&[]).unwrap();
     assert_eq!(e.waiting_count(), 0);
+}
+
+#[test]
+fn a_builder_dex_price_update_runs_after_the_cancels() {
+    for (main, px) in [(true, 99), (false, 98)] {
+        let mut e = engine();
+        wait(&mut e, HOLDER, STOP, stop());
+        let mut cands = [0; 8];
+        cands[..3].fill(95 * MARK_SCALE);
+        let marks = [MarkInput {
+            asset: PERP,
+            cands,
+            n: 3,
+            main,
+            spot: 0,
+        }];
+        let best = [CancelReq {
+            asset: PERP,
+            target: OrderRef::Oid(Oid(100)),
+        }];
+        let block = [
+            UserAction::ReferencePrices(&[], &marks),
+            UserAction::Cancel {
+                user: MAKER,
+                cancels: &best,
+            },
+        ];
+        let out = e.execute_block_bundled(2_000, &block, &[], &[2]);
+        assert!(!out.has_unsupported);
+        assert_eq!(fills(&e).first().map(|f| f.1), Some(px), "main dex: {main}");
+    }
 }

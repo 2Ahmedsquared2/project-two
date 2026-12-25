@@ -267,7 +267,7 @@ fn ix(b: u32) -> usize {
 }
 
 /// Native in-block class of an action: 0 sends no GTC/IOC leg, 1 cancel,
-/// 2 sends a GTC, IOC or other (trigger) leg, or money.
+/// 2 sends a GTC, IOC or other (trigger) leg, money, or a builder dex's prices.
 fn exec_class(a: &UserAction<'_>) -> u8 {
     let taker = |t: Tif| !matches!(t, Tif::Alo);
     match *a {
@@ -286,10 +286,11 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
             let sends = |c: &Change| matches!(c, Change::Send(..) | Change::Create(..));
             u8::from(changes.iter().any(sends)) * 2
         }
-        UserAction::ReferencePrices(..)
-        | UserAction::PriceVotes { .. }
-        | UserAction::Noop
-        | UserAction::Unsupported(_) => 0,
+        // A builder dex's prices, recorded: 149 of 149 orders they fired
+        // stand in native's diffs where this class puts them, 114 of them
+        // where no other class would.
+        UserAction::ReferencePrices(_, marks) => u8::from(marks.iter().any(|m| !m.main)) * 2,
+        UserAction::PriceVotes { .. } | UserAction::Noop | UserAction::Unsupported(_) => 0,
     }
 }
 
