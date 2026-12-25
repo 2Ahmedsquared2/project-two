@@ -36,7 +36,13 @@
 //!   the placing fails the old order stays removed. Native draws the same line
 //!   (532,496 refused modify legs in mainnet blocks
 //!   1256340000..=1256359999): see `Engine::modify`.
-//! - NOT modelled, answered `Unsupported` (the block cannot count): margin,
+//! - perp margin, only once margin facts are loaded ([`crate::margin`], a fit
+//!   to recorded blocks): a leg over the account's margin is refused after
+//!   it took its oid and spends one more; the post-only crossing, an IOC
+//!   with nothing to match, a reduce-only order with nothing to reduce and
+//!   the minimum value are answered first. Where the rule cannot tell, the
+//!   leg is `Unsupported`.
+//! - NOT modelled, answered `Unsupported` (the block cannot count): spot
 //!   balances, reduce-only, trigger / TP-SL orders, open-order limits,
 //!   scheduleCancel, TWAP, EVM, every non-trading action, and anything native
 //!   does at block boundaries (expiry, liquidation, triggers, funding).
@@ -194,6 +200,9 @@ pub struct Engine<H = Rules> {
     /// A TWAP slice is being placed: the margin rule was fitted to and
     /// tested on the legs of signed actions only, so it does not see slices.
     in_slice: bool,
+    /// The leg being placed is refused for another reason further on, which
+    /// native gives before the margin refusal.
+    refused_later: bool,
     out: BlockOutcome,
     touched: Vec<u32>,
     touched_mark: Vec<bool>,
@@ -365,6 +374,7 @@ impl<H: AccountHook> Engine<H> {
             config,
             hook,
             in_slice: false,
+            refused_later: false,
             out,
         }
     }
@@ -733,7 +743,7 @@ impl<H: AccountHook> Engine<H> {
             best_ask: b.best(Side::Ask),
         };
         for c in self.config.rules.check_order {
-            if self.in_slice && c == StateCheck::PerpMargin {
+            if (self.in_slice || self.refused_later) && c == StateCheck::PerpMargin {
                 continue;
             }
             self.hook.check(c, &leg, &self.accounts)?;
@@ -790,6 +800,12 @@ impl<H: AccountHook> Engine<H> {
             None => return OrderStatus::Unsupported,
             room => room,
         };
+        let whole = room.is_some_and(|r| o.sz.0 >= r);
+        let cut = OrderReq {
+            sz: Sz(room.map_or(o.sz.0, |r| r.min(o.sz.0))),
+            ..*o
+        };
+        self.refused_later = self.refused_before_margin(b, &cut, whole);
         let tag = match self.admit_state(who, b, o) {
             Ok(t) => t,
             Err(s) => {
@@ -799,11 +815,6 @@ impl<H: AccountHook> Engine<H> {
                 }
                 return s;
             }
-        };
-        let whole = room.is_some_and(|r| o.sz.0 >= r);
-        let cut = OrderReq {
-            sz: Sz(room.map_or(o.sz.0, |r| r.min(o.sz.0))),
-            ..*o
         };
         let o = &cut;
         let new = NewOrder {
@@ -824,6 +835,24 @@ impl<H: AccountHook> Engine<H> {
             return s;
         }
         self.place_taker(b, new, tag, o, whole)
+    }
+
+    /// Whether the leg (cut to what a reduce-only order may take) gets one
+    /// of the refusals native gives where the margin rule would refuse too:
+    /// an IOC with nothing to match, a reduce-only order with nothing to
+    /// reduce, an order that would rest below the minimum value (142, 7 and
+    /// 13 such legs in mainnet blocks 1232430001..=1232432000, and no leg
+    /// the other way round). The post-only crossing is the hook's.
+    fn refused_before_margin(&self, b: u32, o: &OrderReq, whole: bool) -> bool {
+        let crosses = self.books[ix(b)].crossing(o.side, o.px).is_some();
+        let nothing = o.reduce_only && o.sz.0 == 0;
+        let small = !crosses && !whole && self.too_small_to_rest(b, o).is_some();
+        match o.tif {
+            Tif::Ioc => !crosses || nothing,
+            Tif::Alo => !crosses && (nothing || small),
+            Tif::Gtc => nothing || small,
+            Tif::Trigger | Tif::Other => false,
+        }
     }
 
     /// A GTC or IOC order. `whole`: it is reduce-only and takes all there is

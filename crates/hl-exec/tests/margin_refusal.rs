@@ -213,3 +213,28 @@ fn new_mark_prices_apply_at_their_place_in_the_block() {
     assert!(matches!(out.statuses[0], OrderStatus::Placed { .. }));
     assert_eq!(e.hook().margin().map(|m| m.mark(PERP)), Some(50));
 }
+
+#[test]
+fn an_ioc_with_nothing_to_match_is_refused_for_that_first() {
+    let mut e = engine();
+    // No ask rests: 300 lots would be over the margin, but native says this.
+    let st = run(&mut e, POOR, &[req(Side::Bid, 100, 300, Tif::Ioc)]);
+    assert_eq!(st[0], OrderStatus::Rejected(RejectReason::IocNoMatch));
+    assert_eq!(e.next_oid(), Oid(101));
+}
+
+#[test]
+fn an_order_under_the_minimum_value_is_refused_for_that_first() {
+    use hl_exec::MinValue;
+    let mut e = engine();
+    let rule = MinValue {
+        limit: 100_000,
+        limit_no_ref: 100_000,
+        undecided_buy: None,
+        undecided_sell: None,
+    };
+    e.set_min_value(PERP, Some(rule));
+    // Worth 30,000: under the minimum, and over the margin of 1,000.
+    let st = run(&mut e, POOR, &[req(Side::Bid, 100, 300, Tif::Gtc)]);
+    assert_eq!(st[0], OrderStatus::Rejected(RejectReason::MinValue));
+}

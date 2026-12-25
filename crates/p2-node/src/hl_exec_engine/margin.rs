@@ -229,15 +229,17 @@ impl HlExecEngine {
         }
         let tracked: HashMap<u64, i64> = seed.tracked.iter().copied().collect();
         for book in self.inner.books() {
-            if dex_of(book.asset()).is_none() {
-                continue;
-            }
+            let perp = dex_of(book.asset()).is_some();
             for side in [Side::Bid, Side::Ask] {
                 for px in book.levels(side) {
                     for n in book.queue(side, px) {
                         let Some(uid) = self.inner.accounts().lookup(&n.user) else {
                             continue;
                         };
+                        if !perp {
+                            m.seed_spot_order(uid.0, book.asset(), n.oid.0);
+                            continue;
+                        }
                         let rests = i64::try_from(n.sz.0).unwrap_or(i64::MAX);
                         let lots = tracked.get(&n.oid.0).copied().unwrap_or(rests);
                         m.seed_order(uid.0, book.asset(), n.oid.0, side, px.0, i128::from(lots));
@@ -368,11 +370,7 @@ impl HlExecEngine {
                     fee,
                 } => m.fill(uid, asset, buy, px, sz, fee),
                 Op::Lose(uid) => m.unfollow(uid),
-                Op::LoseShared(uid) => {
-                    if m.mode(uid) != Some(Mode::Standard) {
-                        m.unfollow(uid);
-                    }
-                }
+                Op::LoseShared(uid) => m.spot_moved(uid),
                 Op::Leverage(uid, asset, lev, cross) => m.leverage(uid, asset, lev, cross),
                 Op::Isolated(uid, asset, ntli) => m.isolated_margin(uid, asset, ntli),
                 Op::Pay(uid, purse, micro) => m.pay(uid, purse, micro),
@@ -383,11 +381,46 @@ impl HlExecEngine {
                         kids.iter().any(|&k| sign(k, a) > 0) && kids.iter().any(|&k| sign(k, a) < 0)
                     });
                     if opposite {
-                        kids.iter().for_each(|&k| m.unfollow(k));
+                        for &k in &kids {
+                            m.unfollow(k);
+                        }
                     }
                 }
             }
         }
+    }
+
+    /// The margin state of every followed account in `users`, one line of
+    /// JSON each, and a first line with every asset's mark: for comparing
+    /// with native's state at the same height.
+    #[must_use]
+    pub fn margin_dump(&self, users: &[String]) -> Vec<String> {
+        let Some(m) = self.inner.hook().margin() else {
+            return Vec::new();
+        };
+        let coin = |a: Asset| self.grid(a).map_or("", |g| g.coin.as_str());
+        let perps = self.grids.iter().filter(|g| g.is_perp());
+        let marks: Vec<_> = perps.map(|g| (g.coin.as_str(), m.mark(g.asset))).collect();
+        let mut out = vec![serde_json::json!({ "marks": marks }).to_string()];
+        for user in users {
+            let Some(v) = self.uid(user).and_then(|u| m.view(u)) else {
+                continue;
+            };
+            let text = |n: i128| n.to_string();
+            let cash: Vec<String> = v.cash.iter().map(|c| text(*c)).collect();
+            let pos = v.positions.iter();
+            let pos: Vec<_> = pos
+                .map(|(a, p)| (coin(*a), p.s, p.lev, p.iso, text(p.iu)))
+                .collect();
+            let orders = v.orders.iter();
+            let orders: Vec<_> = orders
+                .map(|(a, (n, s, r))| (coin(*a), n.map(text), s.map(text), text(*r)))
+                .collect();
+            let line =
+                serde_json::json!({"user": user, "cash": cash, "positions": pos, "orders": orders});
+            out.push(line.to_string());
+        }
+        out
     }
 
     /// One side of one of native's fills. The fee is native's own.
@@ -396,10 +429,12 @@ impl HlExecEngine {
             ops.extend(self.uid(&f.user).map(Op::Lose));
             return;
         };
+        let uid = self.uid(&f.user);
         if !g.is_perp() {
+            // A spot trade moves the balance a unified account margins with.
+            ops.extend(uid.map(Op::LoseShared));
             return;
         }
-        let uid = self.uid(&f.user);
         let read = parse_fixed(&f.px, g.px_decimals)
             .zip(lots_of(&f.sz, g))
             .zip(f.fee.as_deref().and_then(|t| scaled(t, MICRO)));
@@ -549,14 +584,18 @@ impl HlExecEngine {
                 let lev = lev.and_then(|l| u32::try_from(l).ok());
                 let cross = x.get("isCross").and_then(Value::as_bool);
                 match (me, perp(), lev, cross) {
-                    (Some(u), Some(a), Some(l), Some(c)) => ops.push(Op::Leverage(u, a, l, c)),
+                    (Some(uid), Some(asset), Some(lev), Some(cross)) => {
+                        ops.push(Op::Leverage(uid, asset, lev, cross));
+                    }
                     _ => ops.extend(me.map(Op::Lose)),
                 }
             }
             "updateIsolatedMargin" => {
                 let ntli = x.get("ntli").and_then(Value::as_i64);
                 match (me, perp(), ntli) {
-                    (Some(u), Some(a), Some(n)) => ops.push(Op::Isolated(u, a, i128::from(n))),
+                    (Some(uid), Some(asset), Some(n)) => {
+                        ops.push(Op::Isolated(uid, asset, i128::from(n)));
+                    }
                     _ => ops.extend(me.map(Op::Lose)),
                 }
             }

@@ -188,6 +188,20 @@ struct AssetM {
     known: bool,
 }
 
+/// Bid and ask notional, bid and ask lots, and what they reserve.
+pub type OrderTotals = ([i128; 2], [i128; 2], i128);
+
+/// See [`Margin::view`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountView {
+    /// Balance by dex.
+    pub cash: Vec<i128>,
+    /// Positions and leverage settings.
+    pub positions: Vec<(Asset, Pos)>,
+    /// Open-order totals.
+    pub orders: Vec<(Asset, OrderTotals)>,
+}
+
 /// One price given for an asset's mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MarkInput {
@@ -232,6 +246,17 @@ pub struct Margin {
     blind: bool,
 }
 
+/// The mean of two scaled prices on the grid, half to even.
+fn mean_half_even(low: u128, high: u128) -> u64 {
+    let sum = low.saturating_add(high);
+    // Half of a sum: keep the odd half step for the rounding.
+    let (half, odd) = (sum / 2, sum % 2);
+    let (whole, part) = (half / MARK_SCALE, half % MARK_SCALE);
+    let twice = part * 2 + odd;
+    let up = twice > MARK_SCALE || (twice == MARK_SCALE && whole % 2 == 1);
+    u64::try_from(whole + u128::from(up)).unwrap_or(u64::MAX)
+}
+
 fn half_even(v: u128) -> u64 {
     let (q, r) = (v / MARK_SCALE, v % MARK_SCALE);
     let up = r * 2 > MARK_SCALE || (r * 2 == MARK_SCALE && q % 2 == 1);
@@ -245,6 +270,16 @@ impl Acct {
 
     fn entry(&self, a: Asset) -> Option<&Entry> {
         self.trk.iter().find(|(x, _)| *x == a).map(|(_, e)| e)
+    }
+
+    /// The asset's entry for writing, made empty if there is none.
+    fn entry_mut(&mut self, asset: Asset) -> &mut Entry {
+        let at = self.trk.iter().position(|x| x.0 == asset);
+        let at = at.unwrap_or_else(|| {
+            self.trk.push((asset, Entry::default()));
+            self.trk.len() - 1
+        });
+        &mut self.trk[at].1
     }
 
     fn cash_mut(&mut self, dex: u32) -> &mut i128 {
@@ -387,25 +422,15 @@ impl Margin {
         px: u64,
         tracked: i128,
     ) {
-        let Some(a) = self.user_mut(uid) else {
+        let Some(acct) = self.user_mut(uid) else {
             return;
         };
-        let r = Resting {
+        acct.entry_mut(asset).orders.push(Resting {
             oid,
             buy: side == Side::Bid,
             px,
             tracked,
-        };
-        match a.trk.iter_mut().find(|x| x.0 == asset) {
-            Some((_, e)) => e.orders.push(r),
-            None => {
-                let e = Entry {
-                    orders: vec![r],
-                    ..Entry::default()
-                };
-                a.trk.push((asset, e));
-            }
-        }
+        });
         self.set_order(oid, Some((uid, asset)));
     }
 
@@ -449,15 +474,13 @@ impl Margin {
     /// The position for writing, made with the asset's defaults if new.
     fn pos_mut(&mut self, uid: u32, asset: Asset) -> Option<&mut Pos> {
         let fresh = self.default_pos(asset);
-        let a = self.user_mut(uid)?;
-        let i = match a.pos.iter().position(|x| x.0 == asset) {
-            Some(i) => i,
-            None => {
-                a.pos.push((asset, fresh));
-                a.pos.len() - 1
-            }
-        };
-        a.pos.get_mut(i).map(|x| &mut x.1)
+        let acct = self.user_mut(uid)?;
+        let at = acct.pos.iter().position(|x| x.0 == asset);
+        let at = at.unwrap_or_else(|| {
+            acct.pos.push((asset, fresh));
+            acct.pos.len() - 1
+        });
+        acct.pos.get_mut(at).map(|x| &mut x.1)
     }
 
     /// Recompute what the asset's open orders reserve, at the mark of now.
@@ -488,32 +511,48 @@ impl Margin {
         );
     }
 
+    /// The account's spot balance changed in a way that is not booked: no
+    /// answer for it any more if that balance is part of its margin.
+    pub fn spot_moved(&mut self, uid: u32) {
+        if self.mode(uid).is_some_and(|m| m != Mode::Standard) {
+            self.unfollow(uid);
+        }
+    }
+
+    /// Load: a resting order on something that is not a perp, of an account
+    /// whose spot balance is part of its margin; when it goes, what it held
+    /// is free again, which is not booked.
+    pub fn seed_spot_order(&mut self, uid: u32, asset: Asset, oid: u64) {
+        let shared = self.mode(uid).is_some_and(|m| m != Mode::Standard);
+        if shared && !self.assets.contains_key(&asset) {
+            self.set_order(oid, Some((uid, asset)));
+        }
+    }
+
     /// An order came to rest with `sz` lots.
     pub fn rested(&mut self, uid: u32, asset: Asset, oid: u64, side: Side, px: u64, sz: u64) {
-        if !self.assets.contains_key(&asset) || self.orders.contains_key(&oid) {
+        if !self.assets.contains_key(&asset) {
+            // A spot order holds part of the balance.
+            self.spot_moved(uid);
             return;
         }
-        let Some(a) = self.user_mut(uid) else {
+        if self.orders.contains_key(&oid) {
+            return;
+        }
+        let Some(acct) = self.user_mut(uid) else {
             return;
         };
-        let k = usize::from(side != Side::Bid);
-        let r = Resting {
+        let ask = usize::from(side != Side::Bid);
+        let lots = i128::from(sz);
+        let entry = acct.entry_mut(asset);
+        entry.ntl[ask] = entry.ntl[ask].saturating_add(mul(i128::from(px), lots));
+        entry.sz[ask] = entry.sz[ask].saturating_add(lots);
+        entry.orders.push(Resting {
             oid,
             buy: side == Side::Bid,
             px,
-            tracked: i128::from(sz),
-        };
-        let i = match a.trk.iter().position(|x| x.0 == asset) {
-            Some(i) => i,
-            None => {
-                a.trk.push((asset, Entry::default()));
-                a.trk.len() - 1
-            }
-        };
-        let e = &mut a.trk[i].1;
-        e.ntl[k] = e.ntl[k].saturating_add(mul(i128::from(px), i128::from(sz)));
-        e.sz[k] = e.sz[k].saturating_add(i128::from(sz));
-        e.orders.push(r);
+            tracked: lots,
+        });
         self.set_order(oid, Some((uid, asset)));
         self.reneed(uid, asset);
     }
@@ -525,6 +564,10 @@ impl Margin {
             return;
         };
         self.set_order(oid, None);
+        if !self.assets.contains_key(&asset) {
+            self.spot_moved(uid);
+            return;
+        }
         let Some(a) = self.user_mut(uid) else {
             return;
         };
@@ -555,6 +598,8 @@ impl Margin {
     pub fn fill(&mut self, uid: u32, asset: Asset, buy: bool, px: u64, sz: u64, fee: i128) {
         let m = self.asset(asset);
         if !self.assets.contains_key(&asset) {
+            // A spot trade.
+            self.spot_moved(uid);
             return;
         }
         let (px, sz) = (i128::from(px), i128::from(sz));
@@ -685,6 +730,20 @@ impl Margin {
         a.pos(asset).copied()
     }
 
+    /// What is kept of a followed account, to compare with native's state:
+    /// the balance of each dex, `(asset, position)` and `(asset, bid and
+    /// ask notional, bid and ask lots, reserved)` of its open orders.
+    #[must_use]
+    pub fn view(&self, uid: u32) -> Option<AccountView> {
+        let a = self.users.get(&uid).filter(|a| a.followed)?;
+        let orders = |e: &Entry| (e.ntl, e.sz, e.reserved);
+        Some(AccountView {
+            cash: a.cash.clone(),
+            positions: a.pos.clone(),
+            orders: a.trk.iter().map(|(x, e)| (*x, orders(e))).collect(),
+        })
+    }
+
     /// The collateral token of a dex.
     #[must_use]
     pub fn collateral(&self, dex: u32) -> Option<u32> {
@@ -717,52 +776,50 @@ impl Margin {
     /// New prices for an asset's mark, with the book's best bid and ask of
     /// that moment. The book's own price (the middle of bid, ask and last
     /// trade; the last trade when a side is empty) is one more candidate.
-    pub fn mark_from(&mut self, m: &MarkInput, bid: Option<u64>, ask: Option<u64>) {
-        let Some(a) = self.assets.get_mut(&m.asset) else {
+    pub fn mark_from(&mut self, given: &MarkInput, bid: Option<u64>, ask: Option<u64>) {
+        let Some(asset) = self.assets.get_mut(&given.asset) else {
             return;
         };
-        let n = usize::from(m.n).min(m.cands.len());
-        if n == 0 && m.main {
+        let count = usize::from(given.n).min(given.cands.len());
+        if count == 0 && given.main {
             return;
         }
-        let last = if a.last != 0 { a.last } else { a.mark };
+        let last = if asset.last != 0 {
+            asset.last
+        } else {
+            asset.mark
+        };
         let local = match (bid, ask) {
-            (Some(b), Some(s)) if last != 0 => {
-                let mut v = [b, s, last];
-                v.sort_unstable();
-                Some(v[1])
+            (Some(bid), Some(ask)) if last != 0 => {
+                let mut three = [bid, ask, last];
+                three.sort_unstable();
+                Some(three[1])
             }
             // Never priced and never traded: the tested code took the mid.
             (Some(_), Some(_)) => None,
             _ => Some(last).filter(|&l| l != 0),
         };
-        let mut c: Vec<u128> = m.cands[..n].to_vec();
-        if m.main {
-            c.truncate(1);
-            if let (Some(l), true) = (local, n >= 2) {
-                c.push(u128::from(l) * MARK_SCALE);
-                c.push(m.cands[1]);
+        let local = local.map(|l| u128::from(l) * MARK_SCALE);
+        let mut prices: Vec<u128> = given.cands[..count].to_vec();
+        if given.main {
+            prices.truncate(1);
+            if let (Some(l), true) = (local, count >= 2) {
+                prices.push(l);
+                prices.push(given.cands[1]);
             }
-        } else if let Some(l) = local {
-            c.push(u128::from(l) * MARK_SCALE);
+        } else {
+            prices.extend(local);
         }
-        c.sort_unstable();
-        let k = c.len();
-        if k == 0 {
+        prices.sort_unstable();
+        let len = prices.len();
+        if len == 0 {
             return;
         }
-        let mid = if k % 2 == 1 {
-            half_even(c[k / 2])
+        asset.mark = if len % 2 == 1 {
+            half_even(prices[len / 2])
         } else {
-            let sum = c[k / 2 - 1].saturating_add(c[k / 2]);
-            // Half of a sum: keep the odd half step for the rounding.
-            let (q, r) = (sum / 2, sum % 2);
-            let (w, f) = (q / MARK_SCALE, q % MARK_SCALE);
-            let twice = f * 2 + r;
-            let up = twice > MARK_SCALE || (twice == MARK_SCALE && w % 2 == 1);
-            u64::try_from(w + u128::from(up)).unwrap_or(u64::MAX)
+            mean_half_even(prices[len / 2 - 1], prices[len / 2])
         };
-        a.mark = mid;
     }
 
     /// The numbers the check decides from; `None` where there is no answer.
@@ -779,66 +836,35 @@ impl Margin {
         one_lot: bool,
     ) -> Option<Figures> {
         let am = self.assets.get(&asset).filter(|a| a.known && !self.blind)?;
-        let a = self.users.get(&uid).filter(|a| a.followed)?;
-        if a.mode == Mode::Portfolio || (self.funding && a.pos.iter().any(|x| x.1.s != 0)) {
+        let acct = self.users.get(&uid).filter(|a| a.followed)?;
+        let open = acct.pos.iter().any(|x| x.1.s != 0);
+        if acct.mode == Mode::Portfolio || (self.funding && open) {
             return None;
         }
         let buy = side == Side::Bid;
-        let k = usize::from(!buy);
-        let m = i128::from(am.mark);
+        let ask = usize::from(!buy);
+        let mark = i128::from(am.mark);
         let px = i128::from(px);
-        let z = if one_lot { 1 } else { i128::from(sz) };
-        let q = a.pos(asset).copied().unwrap_or(self.default_pos(asset));
-        let (s, lev) = (i128::from(q.s), i128::from(q.lev.max(1)));
+        let measured = if one_lot { 1 } else { i128::from(sz) };
+        let own = acct.pos(asset).copied();
+        let own = own.unwrap_or(self.default_pos(asset));
+        let (pos, lev) = (i128::from(own.s), i128::from(own.lev.max(1)));
         let none = Entry::default();
-        let e = a.entry(asset).unwrap_or(&none);
-        let before = if e.sz == [0, 0] {
+        let entry = acct.entry(asset).unwrap_or(&none);
+        let before = if entry.sz == [0, 0] {
             0
         } else {
-            fdiv(need(e.ntl, e.sz, s, m), lev)
+            fdiv(need(entry.ntl, entry.sz, pos, mark), lev)
         };
-        let (mut ntl, mut lots) = (e.ntl, e.sz);
-        ntl[k] = ntl[k].saturating_add(mul(px.min(m), z));
-        lots[k] = lots[k].saturating_add(z);
-        let after = fdiv(need(ntl, lots, s, m), lev);
-
-        let coll = self.collateral(am.dex)?;
-        let unified = a.mode == Mode::Unified;
-        let shares = |dex: u32| dex == am.dex || (unified && self.collateral(dex) == Some(coll));
-        let mut free = e.reserved;
-        let mut gross = 0i128;
-        let dexes = u32::try_from(self.coll.len().max(a.cash.len())).unwrap_or(u32::MAX);
-        for d in (0..dexes).filter(|&d| shares(d)) {
-            free = free.saturating_add(a.cash(d));
-        }
-        for (pa, p) in a.pos.iter().filter(|x| x.1.s != 0) {
-            let pm = self.asset(*pa);
-            if !shares(pm.dex) {
-                continue;
-            }
-            let (ps, mark) = (i128::from(p.s), i128::from(pm.mark));
-            let value = mul(ps.abs(), mark);
-            gross = gross.saturating_add(value);
-            if !p.iso {
-                free = free
-                    .saturating_add(mul(ps, mark))
-                    .saturating_sub(fdiv(value, i128::from(p.lev.max(1))));
-            }
-        }
-        for (ta, t) in &a.trk {
-            if shares(self.asset(*ta).dex) {
-                free = free.saturating_sub(t.reserved);
-            }
-        }
-        if unified {
-            if let Some(sp) = a.spot.iter().find(|x| x.0 == coll) {
-                free = free.saturating_add(fdiv(sp.1.saturating_sub(sp.2), 100));
-            }
-        }
-        let own_loss = loss(buy, px, m, z);
-        let resting = e.orders.iter().filter(|r| r.buy == buy);
+        let (mut ntl, mut lots) = (entry.ntl, entry.sz);
+        ntl[ask] = ntl[ask].saturating_add(mul(px.min(mark), measured));
+        lots[ask] = lots[ask].saturating_add(measured);
+        let after = fdiv(need(ntl, lots, pos, mark), lev);
+        let (free, gross) = self.free_and_gross(acct, am.dex, entry.reserved)?;
+        let own_loss = loss(buy, px, mark, measured);
+        let resting = entry.orders.iter().filter(|r| r.buy == buy);
         let losses = resting.fold(own_loss, |sum, r| {
-            sum.saturating_add(loss(buy, i128::from(r.px), m, r.tracked))
+            sum.saturating_add(loss(buy, i128::from(r.px), mark, r.tracked))
         });
         Some(Figures {
             gate: after > before,
@@ -846,6 +872,47 @@ impl Margin {
             own_loss,
             gross,
         })
+    }
+
+    /// Free margin of the dexes that share `dex`'s balance, with `back` (the
+    /// leg's asset's own reservation) given back, and the sum of the
+    /// position values there. Isolated positions count in the second only.
+    fn free_and_gross(&self, acct: &Acct, dex: u32, back: i128) -> Option<(i128, i128)> {
+        let coll = self.collateral(dex)?;
+        let unified = acct.mode == Mode::Unified;
+        let shares = |d: u32| d == dex || (unified && self.collateral(d) == Some(coll));
+        let mut free = back;
+        let mut gross = 0i128;
+        let dexes = self.coll.len().max(acct.cash.len());
+        let dexes = u32::try_from(dexes).unwrap_or(u32::MAX);
+        for d in (0..dexes).filter(|&d| shares(d)) {
+            free = free.saturating_add(acct.cash(d));
+        }
+        for (asset, p) in acct.pos.iter().filter(|x| x.1.s != 0) {
+            let am = self.asset(*asset);
+            if !shares(am.dex) {
+                continue;
+            }
+            let (lots, mark) = (i128::from(p.s), i128::from(am.mark));
+            let value = mul(lots.abs(), mark);
+            gross = gross.saturating_add(value);
+            if !p.iso {
+                free = free
+                    .saturating_add(mul(lots, mark))
+                    .saturating_sub(fdiv(value, i128::from(p.lev.max(1))));
+            }
+        }
+        for (asset, entry) in &acct.trk {
+            if shares(self.asset(*asset).dex) {
+                free = free.saturating_sub(entry.reserved);
+            }
+        }
+        if unified {
+            if let Some(spot) = acct.spot.iter().find(|x| x.0 == coll) {
+                free = free.saturating_add(fdiv(spot.1.saturating_sub(spot.2), 100));
+            }
+        }
+        Some((free, gross))
     }
 
     /// The margin check of one leg that is not a trigger order and not a
@@ -1036,6 +1103,25 @@ mod tests {
         assert_eq!(m.check(9, 5, Side::Bid, 100, 1, false), Verdict::Abstain);
         // A spot pair: not this rule's.
         assert_eq!(m.check(9, 10_107, Side::Bid, 100, 1, false), Verdict::Pass);
+    }
+
+    #[test]
+    fn spot_activity_ends_the_answers_of_a_unified_account_only() {
+        const SPOT: Asset = 10_107;
+        let mut m = state(Mode::Unified, 1_000);
+        m.add_user(8, Mode::Standard);
+        m.add_user(9, Mode::Unified);
+        m.seed_spot_order(9, SPOT, 77);
+        m.rested(8, SPOT, 1, Side::Bid, 5, 5);
+        m.fill(8, SPOT, true, 5, 5, 0);
+        assert!(m.follows(8) && m.follows(U) && m.follows(9));
+        m.rested(U, SPOT, 2, Side::Bid, 5, 5);
+        assert!(!m.follows(U));
+        m.gone(77);
+        assert!(!m.follows(9));
+        let mut m = state(Mode::Unified, 1_000);
+        m.fill(U, SPOT, false, 5, 5, 0);
+        assert!(!m.follows(U));
     }
 
     #[test]

@@ -807,10 +807,14 @@ impl HlExecEngine {
         }
         // Whether native accepts it is not known yet: the prices are taken
         // as set, which the recorded blocks do not contradict.
-        if a.action_type == "perpDeploy" {
-            if let Some(marks) = self.oracle_marks(a.action) {
-                return Plan::References(Vec::new(), marks);
-            }
+        // The largest builder dex sends them through a multi-sig.
+        let deploy = match a.action_type {
+            "perpDeploy" => Some(a.action),
+            "multiSig" => a.action.pointer("/payload/action"),
+            _ => None,
+        };
+        if let Some(marks) = deploy.and_then(|d| self.oracle_marks(d)) {
+            return Plan::References(Vec::new(), marks);
         }
         // Its sender is in the transaction, not native's `user`.
         if a.action_type == "evmRawTx" {
