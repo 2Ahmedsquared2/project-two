@@ -23,6 +23,10 @@ class ParseTime(unittest.TestCase):
         )
         self.assertIsNone(local_lag.parse_iso_ns(b"yesterday"))
 
+    def test_an_impossible_date_is_none(self):
+        for text in (b"2026-13-19T12:00:00", b"2026-02-31T12:00:00", b"2026-11-19T25:00:00", b"0000-01-01T00:00:00"):
+            self.assertIsNone(local_lag.parse_iso_ns(text), text)
+
 
 class Percentile(unittest.TestCase):
     def test_nearest_rank(self):
@@ -49,6 +53,16 @@ class Report(unittest.TestCase):
                          (4, 29_000_000, 100_000_000))
         self.assertEqual((b["2026-11-19T12:10"]["n"], b["2026-11-19T12:10"]["p50_ns"], b["2026-11-19T12:10"]["max_ns"]),
                          (2, 10_000_000, 50_000_000))
+
+    def test_a_line_with_an_impossible_date_is_bad_and_the_rest_is_kept(self):
+        line = b'{"local_time":"2026-%s-19T12:00:00.129","block_time":"2026-11-19T12:00:00.100","block_number":%d}\n'
+        r = local_lag.summarize([line % (b"13", 1), line % (b"11", 2)])
+        self.assertEqual((r["bad_lines"], r["blocks"], r["p50_ns"]), (1, 1, 29_000_000))
+
+    def test_a_block_number_that_is_too_long_is_a_bad_line(self):
+        line = b'{"local_time":"2026-11-19T12:00:00.129","block_time":"2026-11-19T12:00:00.100","block_number":%s}\n'
+        r = local_lag.summarize([line % (b"9" * 5000), line % (b"9" * 25), line % b"1"])
+        self.assertEqual((r["bad_lines"], r["blocks"]), (2, 1))
 
     def test_empty_input(self):
         import io

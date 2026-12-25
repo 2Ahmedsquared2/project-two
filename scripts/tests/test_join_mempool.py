@@ -33,10 +33,13 @@ class Join(unittest.TestCase):
         self.assertEqual(r["never_landed_share"], 0.2857)
         self.assertEqual(r["committed_first"], 1)
         self.assertEqual(r["committed_first_share"], 0.1667)
-        self.assertEqual([r[k] for k in ("p10_ms", "p50_ms", "p90_ms", "p99_ms")], [-10, 250, 500, 500])
-        # of the 6 committed ids with a cloid (c1 c2 c5 c6 c8 c9), 4 were in the mempool first
+        self.assertEqual([r[k] for k in ("p10_ms", "p25_ms", "p50_ms", "p75_ms", "p90_ms", "p99_ms")],
+                         [-10, 50, 250, 500, 500, 500])
+        # of the 6 committed ids with a cloid (c1 c2 c5 c6 c8 c9), 4 were in the mempool first,
+        # c8 later and c9 never
         self.assertEqual(r["coverage_n"], 6)
         self.assertEqual(r["coverage_share"], 0.6667)
+        self.assertEqual(r["committed_only"], 1)
 
     def test_grace_leaves_late_unmatched_unresolved(self):
         # last committed stamp is 1.99 s; with 0.5 s grace c10 (1.9 s) is too new to call lost
@@ -123,10 +126,10 @@ class CancelByCloid(unittest.TestCase):
         self.assertEqual(r["committed_first"], 0)
 
 
-def join_rows(mempool_rows, committed_rows, skip_first_s=0, grace_s=0):
+def join_rows(mempool_rows, committed_rows, skip_first_s=0, grace_s=0, **kw):
     with tempfile.TemporaryDirectory() as tmp:
         return join_mempool.join_files([stamped(tmp, "m", mempool_rows)], [stamped(tmp, "c", committed_rows)],
-                                       skip_first_s=skip_first_s, grace_s=grace_s)
+                                       skip_first_s=skip_first_s, grace_s=grace_s, **kw)
 
 
 class Placement(unittest.TestCase):
@@ -176,6 +179,168 @@ class Placement(unittest.TestCase):
                       [(0.5, IDLE), (1.25, committed("somethingNew", "0xA", None))])
         self.assertEqual(r["committed_unknown_status"], {"somethingNew": 1})
         self.assertEqual((r["matched"], r["never_landed"], r["seen_not_timed"], r["coverage_n"]), (0, 0, 1, 0))
+
+
+class Reuse(unittest.TestCase):
+    """A cloid that two orders used must not pair one order with the other."""
+
+    # both files run from 0.5 s to 120 s
+    M = [(0.5, order("0xB", "0xb")), (120.0, order("0xC", "0xc"))]
+    C = [(0.5, IDLE), (120.0, IDLE)]
+
+    def test_a_cloid_in_two_transactions_is_excluded(self):
+        r = join_rows([(1.0, order("0xA", "0xp")), (2.0, order("0xA", "0xq"))],
+                      [(0.5, IDLE), (1.25, committed("open", "0xA", "0xp"))])
+        self.assertEqual((r["reused_ids"], r["matched"], r["coverage_n"]), (1, 0, 0))
+
+    def test_a_cloid_with_two_oids_is_excluded(self):
+        r = join_rows([(1.0, order("0xA", "0xp"))],
+                      [(0.5, IDLE), (1.25, committed("open", "0xA", None, oid=1)),
+                       (2.0, committed("open", "0xA", None, oid=2))])
+        self.assertEqual((r["reused_ids"], r["matched"], r["coverage_n"]), (1, 0, 0))
+
+    def test_the_earliest_stamp_of_a_repeated_record_wins(self):
+        r = join_rows([(1.2, order("0xA", "0xp")), (1.0, order("0xA", "0xp")), (1.1, order("0xA", "0xp"))],
+                      [(0.5, IDLE), (1.25, committed("open", "0xA", "0xp"))])
+        self.assertEqual((r["matched"], r["p50_ms"], r["reused_ids"]), (1, 250, 0))
+
+    def test_the_earliest_committed_stamp_wins_whatever_the_order_of_the_rows(self):
+        # hour files given as 10 9 11, and a status repeated on a later line
+        for keys in (("0xA", None), (None, "0xp")):
+            with self.subTest(keys=keys):
+                r = join_rows([(1.0, order(keys[0], "0xp"))],
+                              [(0.5, IDLE), *((t, committed("open", *keys)) for t in (1.5, 1.25, 1.75))])
+                self.assertEqual((r["matched"], r["p50_ms"]), (1, 250))
+
+    def test_an_order_is_not_joined_to_a_much_older_one(self):
+        r = join_rows(self.M + [(100.0, order("0xA", "0xq"))],
+                      self.C + [(2.0, committed("open", "0xA", "0xp", oid=1))], skip_first_s=5, grace_s=10)
+        self.assertEqual((r["matched"], r["min_ms"], r["committed_first"]), (0, None, 0))
+        self.assertEqual((r["stale_match"], r["never_landed"]), (1, 0))
+
+    def test_the_limit_on_older_matches_can_be_set(self):
+        rows = [(3.0, order("0xA", "0xp"))], [(0.5, IDLE), (1.0, committed("open", "0xA", None))]
+        r = join_rows(*rows)
+        self.assertEqual((r["matched"], r["p50_ms"], r["stale_match"]), (1, -2000, 0))
+        r = join_rows(*rows, max_behind_s=2)
+        self.assertEqual((r["matched"], r["stale_match"]), (1, 0))
+        r = join_rows(*rows, max_behind_s=1.9)
+        self.assertEqual((r["matched"], r["stale_match"]), (0, 1))
+
+    def test_a_match_by_hash_is_the_same_transaction_however_old(self):
+        r = join_rows([(9.0, cancel_by_cloid("0xA", "0xq"))],
+                      [(0.5, IDLE), (1.0, committed("canceled", "0xA", "0xq"))])
+        self.assertEqual((r["matched_by_hash"], r["p50_ms"], r["stale_match"]), (1, -8000, 0))
+
+    def test_a_stale_cloid_falls_back_to_its_own_hash(self):
+        r = join_rows([(100.0, order("0xA", "0xq"))],
+                      [(0.5, IDLE), (2.0, committed("open", "0xA", "0xp")),
+                       (100.25, committed("canceled", "0xA", "0xq"))])
+        self.assertEqual((r["matched_by_hash"], r["p50_ms"], r["stale_match"]), (1, 250, 0))
+
+    def test_the_oid_of_an_unknown_status_shows_the_reuse(self):
+        r = join_rows(self.M + [(100.0, order("0xA", "0xq"))],
+                      self.C + [(2.0, committed("open", "0xA", "0xp", oid=1)),
+                                (100.25, committed("somethingNew", "0xA", "0xq", oid=2))],
+                      skip_first_s=5, grace_s=10)
+        self.assertEqual((r["reused_ids"], r["matched"], r["stale_match"]), (1, 0, 0))
+
+
+class CommittedOnly(unittest.TestCase):
+    def test_never_in_the_mempool_is_told_apart_from_later_in_the_mempool(self):
+        r = join_rows([(0.5, order("0xFIRST", "0x1")), (3.0, order("0xLATER", "0x2")), (9.0, order("0xZ", "0x3"))],
+                      [(0.5, IDLE), (1.0, committed("open", "0xFIRST", None, oid=1)),
+                       (2.0, committed("open", "0xLATER", None, oid=2)),
+                       (3.0, committed("open", "0xNEVER1", None, oid=3)),
+                       (4.0, committed("open", "0xNEVER2", None, oid=4))])
+        self.assertEqual((r["coverage_n"], r["coverage_share"], r["committed_only"]), (4, 0.25, 2))
+
+    def test_a_much_later_record_with_the_same_cloid_is_another_order(self):
+        r = join_rows([(0.5, order("0xB", "0x1")), (100.0, order("0xA", "0x2"))],
+                      [(0.5, IDLE), (2.0, committed("open", "0xA", None))])
+        self.assertEqual((r["coverage_n"], r["committed_only"]), (1, 1))
+
+    def test_an_order_outside_the_window_is_not_counted(self):
+        r = join_rows([(1.0, order("0xB", "0x1")), (2.0, order("0xC", "0x2"))],
+                      [(0.5, committed("open", "0xEARLY", None, oid=1)), (5.0, committed("open", "0xLATE", None, oid=2))])
+        self.assertEqual((r["coverage_n"], r["committed_only"]), (0, 0))
+
+
+class Malformed(unittest.TestCase):
+    """One odd record is counted; the rest is still joined."""
+
+    GOOD = (1.0, order("0xA", "0xp")), (1.25, committed("open", "0xA", "0xp"))
+
+    def check(self, mempool=(), events=(), bad=1):
+        r = join_rows([self.GOOD[0], *((1.1, m) for m in mempool)],
+                      [(0.5, IDLE), self.GOOD[1], *((1.3, {"events": [e, IDLE_EVENT]}) for e in events)])
+        self.assertEqual((r["matched"], r["p50_ms"], r["bad_rows"]), (1, 250, bad))
+        return r
+
+    def test_a_mempool_hash_or_cloid_that_is_not_text(self):
+        for v in ({"a": 1}, ["x"], 7):
+            with self.subTest(v=v):
+                self.check(mempool=[{"hash": v, "action": {"type": "cancel"}}])
+                self.check(mempool=[order(v, "0xz")])
+
+    def test_a_committed_event_with_a_key_that_is_not_text(self):
+        for v in ({"a": 1}, ["x"]):
+            with self.subTest(v=v):
+                self.check(events=[committed("open", v, None)["events"][0]])
+                self.check(events=[committed("open", "0xB", v)["events"][0]])
+                self.check(events=[committed("open", "0xB", None, oid=v)["events"][0]])
+        self.check(events=["not an object"])
+
+    def test_the_other_events_of_the_line_are_kept(self):
+        r = self.check(events=[committed("open", ["x"], None)["events"][0]])
+        self.assertEqual(r["committed_unknown_status"], {"kept": 1})
+
+    def test_an_impossible_event_time_is_not_a_placement(self):
+        for t in ("2026-13-19T12:00:00.100", "2026-02-31T12:00:00.100", "\ud800"):
+            with self.subTest(t=t):
+                self.check(events=[committed("filled", "0xB", None, time=t)["events"][0]], bad=0)
+
+    def test_a_stamp_that_is_no_stamp(self):
+        for stamp in (b"9" * 5000, b"-1", b"1.5", b""):
+            with self.subTest(stamp=stamp[:5]), tempfile.TemporaryDirectory() as tmp:
+                m = stamped(tmp, "m", [self.GOOD[0]])
+                with open(m, "ab") as f:
+                    f.write(stamp + b"\t0\t{}\n")
+                r = join_mempool.join_files([m], [stamped(tmp, "c", [(0.5, IDLE), self.GOOD[1]])], 0, 0)
+                self.assertEqual((r["matched"], r["bad_rows"]), (1, 1))
+
+    def test_very_deep_nesting(self):
+        deep = b"[" * 200_000
+        self.assertIsNone(join_mempool.mempool_keys(deep))
+        self.assertIsNone(join_mempool.committed_events(deep))
+
+
+IDLE_EVENT = {"status": "kept", "order": {}}
+
+
+class Report(unittest.TestCase):
+    def cli(self, committed_rows, *args):
+        with tempfile.TemporaryDirectory() as tmp:
+            return subprocess.run(
+                [sys.executable, os.path.join(os.path.dirname(HERE), "join_mempool.py"),
+                 "--mempool", stamped(tmp, "m", [(1.0, order("0xA", "0xp"))]),
+                 "--committed", stamped(tmp, "c", committed_rows), "--skip-first-s", "0", *args],
+                check=True, capture_output=True, text=True)
+
+    def test_an_unknown_status_is_announced(self):
+        rows = [(1.25, committed("somethingNew", "0xA", None)), (1.3, committed("somethingNew", "0xB", None, oid=8)),
+                (1.4, committed("other", "0xC", None, oid=9))]
+        for args in ((), ("--json",)):
+            r = self.cli(rows, *args)
+            self.assertIn("3 committed events", r.stderr)
+            self.assertIn("somethingNew", r.stderr)
+            self.assertIn("somethingNew", r.stdout)
+
+    def test_known_statuses_are_quiet_and_every_number_is_printed(self):
+        r = self.cli([(1.25, committed("open", "0xA", None))])
+        self.assertEqual(r.stderr, "")
+        printed = {ln.split()[0] for ln in r.stdout.splitlines()[1:]}
+        self.assertEqual(printed, set(run()))
 
 
 class NotLost(unittest.TestCase):

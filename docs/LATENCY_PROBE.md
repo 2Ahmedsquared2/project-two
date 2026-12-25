@@ -363,70 +363,159 @@ the 1 h run on the host.
 ## Feed lead: mempool against committed, and node age (stdlib Python)
 
 Three read-only scripts in `scripts/`, python3 standard library only. They
-never sign or send anything. `hl-capture` already covers the node-file and
-websocket arms above; these cover what it does not: files it has no parser
-for, and the mempool join.
+never sign or send anything. `hl-capture` has the node-file arm above; these
+cover what it does not: files it has no parser for, and the mempool join.
 
-- `tail_stamp.py --dir <dir>|--file <f> --out <stamped>`: follows the newest
-  file under a directory (numeric order, hour 10 after hour 9; the old file is
-  drained before the switch) and writes `<mono_ns>`, `<wall_ns>` and the line,
-  tab separated, per line. The stamp is taken right after `read` returns, a
-  split line takes the stamp of the read with its newline, no JSON is parsed,
-  nothing is fsynced. Use it on `mempool_txs/{date}`, on `node_order_statuses`
-  and on the consensus log.
-- `join_mempool.py --mempool <stamped> --committed <stamped>`: joins by client
-  order id, then by hash for records with no cloid. Prints the
-  lead (committed minus mempool, so positive means the mempool was first) as
-  p10/p50/p90/p99, the share of orders with a cloid that never landed, the
-  share where the committed line came first, and the coverage (committed cloids
-  seen in the mempool first, over orders placed inside the window). Reused ids
-  are excluded and counted; the first 5 s after both files have started are
-  skipped; items younger than `--grace-s` at the end are "unresolved", not lost. Monotonic stamps from one host, so no clock sync is
-  involved.
-- `local_lag.py <node file>...`: offline, the distribution of
-  `local_time - block_time` per block with a bucket per 10 minutes. This one
-  does include the offset between the node's clock and the chain's.
+**The websocket arm is not checked anywhere yet.** The plan wants the
+`hl-capture` arm checked against today's public `trades` channels before a run.
+That cannot be done now: `hl-capture` has the frame filter (`WsFilter`), tested
+on synthetic and captured frames, but no socket client, so nothing subscribes
+to a live channel. The check belongs to the change that adds the client. Until
+then there is no node-against-public number.
 
-Things to know before a run:
+### tail_stamp.py: stamp every line of a growing file
 
-- `tail_stamp.py` refuses to start when `--out` is the `--file`, lies under
-  `--dir`, or is the same file as an input by link; otherwise it would read its
-  own output. It also refuses an `--out` whose parent directory is the same
-  directory as `--dir` under another spelling (case-insensitive filesystem,
-  bind mount). When it picks the newest file it skips dotfiles and `*.tmp`,
-  and follows only files whose path below `--dir` is all digits; any other
-  file or directory name (`README`, `old/`) is not followed and is counted as
-  `skipped_names` in the final stats, so a wrong `--dir` shows up there.
-- With `--dir`, a new file is found at the next rescan (`--rescan-ms`, default
-  100), so its first lines can be stamped up to that much late. On
-  `node_order_statuses/hourly` that adds to the committed stamp at each hour
-  boundary. A partial last line is dropped (counted as `torn_lines`) when the
-  tail switches file or sees a truncation, never glued to the next line.
-- `join_mempool.py` keeps every mempool item in memory (millions for a
-  20-minute run). Run it offline, on a copy, after the node has stopped, not on
-  the node host during a measurement.
-- The stamped copy holds the whole line plus two stamps, like the mempool
-  itself: about 5 to 6 GB for 20 minutes at 4 to 5 MB/s. Budget the
-  disk, and delete the copy when the numbers are written down.
-- The check of the hl-capture websocket arm against the current `trades`
-  channels is not part of these scripts.
+    tail_stamp.py --dir ~/hl/data/mempool_txs --out mempool.stamped
+    tail_stamp.py --dir ~/hl/data/node_order_statuses/hourly --out committed.stamped
+    tail_stamp.py --dir ~/hl/data/node_logs/consensus/hourly --out consensus.stamped
 
-Not verified: the layout of a `mempool_txs` line. The node README gives the
-path and nothing else. `join_mempool.mempool_keys` reads cloids only from the
-orders an action places (`action.orders[*].c`, and the order inside `modify`
-and `batchModify`) and a top-level `hash`, `tx_hash` or `signature`; the
-committed side reads `order.cloid`, `order.oid` and an optional event `hash`
-inside an `events` list. Committed lines without that list are reported as
-`committed_unrecognised`.
+Writes `<mono_ns>`, `<wall_ns>` and the line, tab separated. The stamp is taken
+right after `read` returns; a line split over two reads takes the stamp of the
+read with its newline. No JSON is parsed and nothing is fsynced.
 
-Also not confirmed on a real node file: which event places an order. The join
-takes `open`, and `filled` or `rejected` when `order.timestamp` (ms) equals the
-event `time`; `canceled` and `triggered` are later events. Any other status is
-listed with its count in `committed_unknown_status` and gives no lead by
-cloid. An order seen only in such events, or only in later ones, is
-`seen_not_timed`, not lost. A record with neither cloid nor hash is `unkeyed_records`, one whose hash finds
-no event is `hash_unmatched`; neither counts as never landed. Check all of this
-against the first real sample and adjust the extractor.
+`--dir` must be the directory that holds the all-digit names (dates or hours),
+so give the full path down to `hourly`. With `--batch-by-block` the node writes
+`node_order_statuses_by_block/hourly`; the names under `--stream-with-block-info`
+and of the consensus log are from the node README and not confirmed on our node.
+Look before a run.
 
-Tests: `python3 -m unittest discover -s scripts/tests` (run by `check.sh`),
-on fixtures with hand-computed leads.
+| Option | Default | Meaning |
+|---|---|---|
+| `--file F` or `--dir D` | one is required | follow one file, or the numeric files under a directory |
+| `--out F` | required | rows are appended; a partial last row of a killed run is ended first |
+| `--from-start` | off | read the file that exists at start from byte 0, not from its end |
+| `--duration-s` | 0 | stop after this long; 0 runs until a signal |
+| `--poll-us` | 500 | sleep between empty reads; 0 busy-polls |
+| `--rescan-ms` | 100 | how often to look for a newer or replaced file |
+| `--max-line-bytes` | 4 MiB | longer lines are dropped and counted |
+| `--flush-ms` | 200 | how often the output is flushed and the free disk looked at |
+| `--min-free-gb` | 10 | stop when the disk of `--out` has less free than this |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | at least one file was followed until `--duration-s` or SIGTERM, SIGINT or SIGHUP (ignored under `nohup`) |
+| 1 | no file was ever followed, or the disk got too full; also any uncaught error, with a traceback |
+| 2 | refused: bad options, a `--dir` without numeric names, or an `--out` that is also an input (at the start, or found later) |
+
+Exit 0 does not mean nothing was missed. Read the counters, printed on stderr
+at the end; every one from `low_disk` down should be 0:
+
+| Counter | Meaning |
+|---|---|
+| `files`, `bytes`, `lines` | files opened, bytes read, rows written |
+| `truncations`, `replaced` | the followed file was cut in place, or its name now points at another file; both are read again from byte 0 |
+| `skipped_names` | names under `--dir` that were not entered: not all digits, a linked directory, or not listable |
+| `low_disk`, `own_output` | 1 if that ended the run |
+| `unread_bytes` | bytes left in the current file at the end |
+| `unread_files` | newer files not reached before the end |
+| `post_switch_bytes` | bytes the node added to an older file after the tail had moved on |
+| `unopened_files` | numeric names that are dangling links, unreadable or not regular files |
+| `oversized_lines` | lines over `--max-line-bytes` |
+| `torn_lines` | partial last lines dropped at a switch or truncation, never glued to the next line |
+
+How it follows a directory:
+
+- Of the files there at the start it takes only the newest (hour 10 after
+  hour 9). Every file that appears later is read from byte 0, in order, and the
+  old file is read to its end before each switch. It never goes back.
+- While there is no file it warns at once and every 5 s, and names what it does
+  not follow. `mempool_txs` may appear late, so a missing or empty `--dir` is
+  waited for.
+- A new file is found at the next look, so its first lines can be stamped up to
+  `--rescan-ms` late. On `node_order_statuses/hourly` that adds to the committed
+  stamp at each hour boundary. Each look walks the tree and reads nothing
+  meanwhile, so keep the tree under `--dir` small.
+- A file truncated and written past the old position between two looks cannot be
+  told from one that grew.
+- Do not append to an `--out` from before a reboot: the monotonic clock starts
+  again and the two parts cannot be compared.
+
+The stamped copy holds the whole line plus two stamps: about 5 to 6 GB for 20
+minutes of mempool at 4 to 5 MB/s (sellers' figures). Set `--duration-s`, budget
+the disk, and delete the copy when the numbers are written down.
+
+The delay the script itself adds is not measured for this version. A review
+measured the one before it (dca48ce) on a laptop, 5 s per load, with a new file
+every second: p50 0.46 to 0.72 ms and p99 71 to 98 ms at 0.05 to 25 MB/s, the
+p99 being the 100 ms look at each switch.
+
+### join_mempool.py: how much earlier the mempool had it
+
+    join_mempool.py --mempool mempool.stamped --committed committed.stamped
+
+Joins by client order id, then by hash for records with no cloid. The lead is
+committed minus mempool, so positive means the mempool was first. Both stamps
+are monotonic and from one host, so no clock sync is involved. It keeps every
+mempool item in memory (millions for 20 minutes): run it offline, on a copy,
+after the node has stopped.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--mempool F...`, `--committed F...` | required | stamped files, in any order |
+| `--skip-first-s` | 5 | skipped after both files have started |
+| `--grace-s` | 10 | an unmatched item this close to the end is unresolved, not lost |
+| `--max-behind-s` | 5 | a committed line this much older than the mempool record is another order |
+| `--json` | off | one JSON object instead of the table |
+
+**`--max-behind-s 5` is a guess, not a measured value.** It only has to be
+longer than a real order can reach our node's output before our mempool file,
+and shorter than the time after which a cloid is reused; we have measured
+neither. On the first real sample, look at `min_ms` and `stale_match`, run the
+join again with 1 and 30, and keep the default only if the numbers hold.
+
+| Counter | Meaning |
+|---|---|
+| `p10_ms` to `p99_ms`, `min_ms`, `max_ms` | the lead (nearest rank) |
+| `items`, `matched`, `matched_by_cloid`, `matched_by_hash` | items judged, and how they were joined |
+| `committed_first`, `committed_first_share` | matches where the committed line came first |
+| `never_landed`, `never_landed_share` | orders with a cloid and no committed event; None if no committed line has an `events` list |
+| `coverage_n`, `coverage_share` | orders placed inside the window, and the share the mempool showed first |
+| `committed_only` | orders of `coverage_n` the mempool never showed; the other misses were in the mempool later |
+| `reused_ids` | cloids used by two transactions or two oids, excluded |
+| `stale_match` | pairs dropped by `--max-behind-s` |
+| `skipped_start`, `unresolved_at_end` | items outside the window |
+| `seen_not_timed` | orders seen only in a later or unknown event |
+| `hash_unmatched`, `unkeyed_records` | records whose hash finds no event, or with neither cloid nor hash; neither counts as never landed |
+| `committed_unknown_status` | events by status outside the known list, also announced on stderr |
+| `committed_unrecognised`, `bad_rows` | lines without an `events` list; rows or events that cannot be read |
+
+Exit code 0 when the report was printed, also when nothing matched; 1 with a
+traceback if a file cannot be read; 2 for bad options.
+
+**Not confirmed, needs a real sample:**
+
+- The layout of a `mempool_txs` line. The node README gives the path and nothing
+  else. `mempool_keys` reads cloids only from the orders an action places
+  (`action.orders[*].c`, and the order inside `modify` and `batchModify`) and a
+  top-level `hash`, `tx_hash` or `signature`. The committed side reads
+  `order.cloid`, `order.oid` and an optional event `hash` inside `events`.
+- The list of statuses. An order is timed by `open`, and by `filled` or
+  `rejected` when `order.timestamp` (ms) equals the event `time`; `canceled` and
+  `triggered` are later events. We hold no recorded `node_order_statuses` file,
+  and the list is known to be incomplete: a specific refusal such as
+  `badAloPxRejected` is unknown to it and gives no lead by cloid. Settle it from
+  `committed_unknown_status` of the first real sample, then fix `is_placement`
+  and add the sample to the tests.
+
+### local_lag.py: how old a block is when the node writes it
+
+    local_lag.py <node file> [<node file>...] [--json]
+
+Offline. Prints the distribution of `local_time - block_time` per block (the
+first line of a block counts) with a bucket per 10 minutes. This one does
+include the offset between the node's clock and the chain's. Lines it cannot
+read are counted as bad lines, repeated blocks as duplicates. Exit codes as for
+the join.
+
+Tests: `python3 -m unittest discover -s scripts/tests` (run by `check.sh`), on
+fixtures with hand-computed leads.
