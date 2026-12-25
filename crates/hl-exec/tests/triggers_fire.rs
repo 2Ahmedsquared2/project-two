@@ -4,8 +4,8 @@
 use hl_exec::hook::Rules;
 use hl_exec::margin::{Margin, MarkInput, Mode, MARK_SCALE};
 use hl_exec::{
-    Capacity, DiffKind, Engine, EngineConfig, Fire, Oid, OrderRef, OrderReq, Px, Side, Sz, Tif,
-    User, UserAction,
+    CancelReq, Capacity, DiffKind, Engine, EngineConfig, Fire, Oid, OrderRef, OrderReq, Px, Side,
+    Sz, Tif, User, UserAction,
 };
 
 const HOLDER: User = User([1; 20]);
@@ -275,11 +275,11 @@ fn no_answer_where_the_records_do_not_decide() {
     wait(&mut e, HOLDER, Oid(11), stop());
     assert!(!price(&mut e, 95, None));
     assert_eq!(fills(&e), []);
-    // Not reduce-only and larger than the position: it would open one.
+    // Not reduce-only and for the whole position, whatever that means.
     let mut e = engine();
     let f = Fire {
         reduce_only: false,
-        sz: Some(Sz(6)),
+        sz: None,
         ..stop()
     };
     wait(&mut e, HOLDER, STOP, f);
@@ -423,4 +423,72 @@ fn a_correction_does_not_bring_back_what_found_no_match() {
     assert!(price(&mut e, 95, None));
     e.resync(&[]).unwrap();
     assert_eq!(e.waiting_count(), 1);
+}
+
+#[test]
+fn one_that_is_not_reduce_only_opens_a_position() {
+    let opens = |sz| Fire {
+        reduce_only: false,
+        sz: Some(Sz(sz)),
+        ..stop()
+    };
+    // HOLDER is long 5 and goes short; STRANGER has nothing.
+    for (user, sz, left) in [(HOLDER, 6, -1), (STRANGER, 4, -4)] {
+        let mut e = engine();
+        e.set_positions_known(STRANGER, true);
+        wait(&mut e, user, STOP, opens(sz));
+        assert!(price(&mut e, 95, None));
+        let sold: u64 = fills(&e).iter().map(|f| f.2).sum();
+        assert_eq!(sold, sz);
+        assert_eq!(e.position(user, PERP), Some(left));
+    }
+}
+
+#[test]
+fn without_margin_it_is_refused_and_gone() {
+    let mut e = engine();
+    let uid = e.accounts_mut().user_id(STRANGER).unwrap().0;
+    e.hook_mut().margin_mut().unwrap().set_cash(uid, 0, 0);
+    let f = Fire {
+        reduce_only: false,
+        sz: Some(Sz(4)),
+        ..stop()
+    };
+    e.set_positions_known(STRANGER, true);
+    wait(&mut e, STRANGER, STOP, f);
+    assert!(price(&mut e, 95, None));
+    assert_eq!((fills(&e), e.waiting_count()), (vec![], 0));
+    e.resync(&[]).unwrap();
+    assert_eq!(e.waiting_count(), 0);
+}
+
+#[test]
+fn a_builder_dex_price_update_runs_after_the_cancels() {
+    for (main, px) in [(true, 99), (false, 98)] {
+        let mut e = engine();
+        wait(&mut e, HOLDER, STOP, stop());
+        let mut cands = [0; 8];
+        cands[..3].fill(95 * MARK_SCALE);
+        let marks = [MarkInput {
+            asset: PERP,
+            cands,
+            n: 3,
+            main,
+            spot: 0,
+        }];
+        let best = [CancelReq {
+            asset: PERP,
+            target: OrderRef::Oid(Oid(100)),
+        }];
+        let block = [
+            UserAction::ReferencePrices(&[], &marks),
+            UserAction::Cancel {
+                user: MAKER,
+                cancels: &best,
+            },
+        ];
+        let out = e.execute_block_bundled(2_000, &block, &[], &[2]);
+        assert!(!out.has_unsupported);
+        assert_eq!(fills(&e).first().map(|f| f.1), Some(px), "main dex: {main}");
+    }
 }

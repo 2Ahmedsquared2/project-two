@@ -208,8 +208,8 @@ pub struct Engine<H = Rules> {
     waiting: WaitingOrders,
     /// Scratch: the waiting orders that new prices fire.
     firing: Vec<(Asset, Oid)>,
-    /// Waiting orders that fired in this block and found no match.
-    unmatched: Vec<Oid>,
+    /// Waiting orders that fired in this block and were refused.
+    refused: Vec<Oid>,
     /// The leg being placed is an order native sends itself (a TWAP slice).
     own_order: bool,
     families: Vec<Vec<User>>,
@@ -267,7 +267,7 @@ fn ix(b: u32) -> usize {
 }
 
 /// Native in-block class of an action: 0 sends no GTC/IOC leg, 1 cancel,
-/// 2 sends a GTC, IOC or other (trigger) leg, or money.
+/// 2 sends a GTC, IOC or other (trigger) leg, money, or a builder dex's prices.
 fn exec_class(a: &UserAction<'_>) -> u8 {
     let taker = |t: Tif| !matches!(t, Tif::Alo);
     match *a {
@@ -286,10 +286,11 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
             let sends = |c: &Change| matches!(c, Change::Send(..) | Change::Create(..));
             u8::from(changes.iter().any(sends)) * 2
         }
-        UserAction::ReferencePrices(..)
-        | UserAction::PriceVotes { .. }
-        | UserAction::Noop
-        | UserAction::Unsupported(_) => 0,
+        // A builder dex's prices, recorded: 149 of 149 orders they fired
+        // stand in native's diffs where this class puts them, 114 of them
+        // where no other class would.
+        UserAction::ReferencePrices(_, marks) => u8::from(marks.iter().any(|m| !m.main)) * 2,
+        UserAction::PriceVotes { .. } | UserAction::Noop | UserAction::Unsupported(_) => 0,
     }
 }
 
@@ -415,7 +416,7 @@ impl<H: AccountHook> Engine<H> {
             ro: ReduceOnly::default(),
             waiting: WaitingOrders::default(),
             firing: Vec::new(),
-            unmatched: Vec::new(),
+            refused: Vec::new(),
             own_order: false,
             families: Vec::new(),
             clear_sz: vec![None; books.len()],
@@ -654,7 +655,7 @@ impl<H: AccountHook> Engine<H> {
         self.hook.begin();
         self.ro.begin();
         self.waiting.begin();
-        self.unmatched.clear();
+        self.refused.clear();
         self.block_start_oid = self.next_oid;
         self.out.clear(block_time_ms);
     }
@@ -915,6 +916,8 @@ impl<H: AccountHook> Engine<H> {
     }
 
     /// Adds `oid` to `firing` if it fires at a mark that is `low` or `high`.
+    /// One that is not reduce-only fires whatever the position is (151 of 152
+    /// that we could place, native placed in the same block).
     /// `false`: not known.
     fn fires(
         &self,
@@ -932,11 +935,17 @@ impl<H: AccountHook> Engine<H> {
             return true;
         }
         let uid = self.accounts.lookup(&w.user);
-        match uid.and_then(|uid| self.room(uid, w.book, f.side)) {
-            Some(r) if !f.reduce_only && f.sz.is_none_or(|s| s.0 > r) => false,
+        let room = uid.and_then(|uid| self.room(uid, w.book, f.side));
+        match room {
+            // Which position it stands for is not recorded.
+            _ if !f.reduce_only && f.sz.is_none() => false,
             // Nothing to close: it waits on (799 of 799).
-            Some(0) => true,
-            Some(_) if f.parent.is_none() && reached(low) && reached(high) => {
+            Some(0) if f.reduce_only => true,
+            _ if (room.is_some() || !f.reduce_only)
+                && f.parent.is_none()
+                && reached(low)
+                && reached(high) =>
+            {
                 firing.push((asset, oid));
                 true
             }
@@ -956,15 +965,19 @@ impl<H: AccountHook> Engine<H> {
         }
         let who = self.signer(w.user);
         let room = who.uid.and_then(|uid| self.room(uid, w.book, f.side));
-        let (Some(room), None) = (room, self.pairs[ix(w.book)]) else {
+        let sz = match f.sz {
+            Some(sz) if !f.reduce_only => Some(sz),
+            sz => room.map(|r| Sz(sz.map_or(r, |s| s.0.min(r)))),
+        };
+        let (Some(sz), None) = (sz, self.pairs[ix(w.book)]) else {
             return false;
         };
         let o = OrderReq {
             asset: self.books[ix(w.book)].asset(),
             side: f.side,
             px: f.limit,
-            sz: Sz(f.sz.map_or(room, |s| s.0.min(room))),
-            reduce_only: true,
+            sz,
+            reduce_only: f.reduce_only,
             tif: if f.rests { Tif::Gtc } else { Tif::Ioc },
             cloid: w.cloid,
             priority: 0,
@@ -974,8 +987,9 @@ impl<H: AccountHook> Engine<H> {
         self.touch(w.book);
         match self.place_as(who, &o, now, w.book, oid) {
             OrderStatus::Placed { .. } => true,
-            OrderStatus::Rejected(RejectReason::IocNoMatch) => {
-                self.unmatched.push(oid);
+            // The margin refusal was recorded once: that order was gone too.
+            OrderStatus::Rejected(RejectReason::IocNoMatch | RejectReason::InsufficientMargin) => {
+                self.refused.push(oid);
                 true
             }
             // Other refusals were not recorded.
@@ -2114,7 +2128,7 @@ impl<H: AccountHook> Engine<H> {
             return r;
         }
         // Native never filled or rested one of these in a later block (22 of 22).
-        for oid in std::mem::take(&mut self.unmatched) {
+        for oid in std::mem::take(&mut self.refused) {
             if let Some(w) = self.waiting.get(oid) {
                 self.waiting.remove(oid);
                 if let Some(pair) = w.fire.and_then(|f| f.pair) {
