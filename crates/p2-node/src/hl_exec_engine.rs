@@ -7,7 +7,7 @@
 //! or `{"p": N}`, with or without a builder fee), `modify`, `batchModify`, `cancel`,
 //! `cancelByCloid`, `noop` (also of a signer native does not know, see
 //! [`crate::signer`]), trigger orders while they wait, and from a seed
-//! `evmRawTx` (`evm_pool`). Everything else, and any action with a leg
+//! `evmRawTx` (`evm_pool`) and the actions of [`crate::system`]. Everything else, and any action with a leg
 //! the engine rejected for a reason whose native text is not recorded, is
 //! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
 //! block never counts as reproduced. Texts and shapes come from recorded
@@ -71,6 +71,7 @@ use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 use crate::evm_pool::EvmPool;
 use crate::replay::ReplayBlock;
 use crate::signer::{unknown_signer, KnownAddresses};
+use crate::system::{self, Holdings, Quotes, System};
 use crate::twap::{SliceCheck, Twap, TwapSeed, Twaps};
 
 /// Static price and size grid of one asset (from the public `meta`).
@@ -190,6 +191,8 @@ pub struct HlExecEngine {
     accounts: Accounts,
     twaps: Twaps,
     evm: EvmPool,
+    /// Actions that are not orders.
+    system: System,
     /// Height of the snapshot, for [`Self::seed_accounts`].
     seed_height: Option<u64>,
     /// The approvals this block's approval actions made unknown; `None` when
@@ -247,7 +250,7 @@ enum Plan {
     Cancel(User, Vec<CancelReq>, &'static str),
     /// `modify` (`false`) or `batchModify` (`true`).
     Modify(User, Vec<ModifyReq>, bool),
-    /// `SetGlobalAction`: only its reference prices are used.
+    /// `SetGlobalAction`: the book uses its reference prices.
     References(Vec<(Asset, Option<Sz>)>),
     /// An `order` with no answer for the reason named: its legs only spend
     /// their oids.
@@ -260,6 +263,8 @@ enum Plan {
     Timer(User, Option<u64>),
     /// `evmRawTx`: [`EvmPool`] answers it.
     Evm,
+    /// Answered by [`System`], with the quotes a `setOracle` needs.
+    System(Quotes),
     Noop,
     /// A `noop` native resolved no user for.
     NoUser,
@@ -291,7 +296,9 @@ impl Plan {
                 modifies: m,
             },
             Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
-            Plan::Noop | Plan::NoUser | Plan::Evm | Plan::Timer(..) => hl_exec::UserAction::Noop,
+            Plan::Noop | Plan::NoUser | Plan::Evm | Plan::Timer(..) | Plan::System(_) => {
+                hl_exec::UserAction::Noop
+            }
             Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
         }
     }
@@ -319,6 +326,7 @@ impl HlExecEngine {
             accounts: Accounts::default(),
             twaps: Twaps::default(),
             evm: EvmPool::default(),
+            system: System::default(),
             seed_height: None,
             forgotten: None,
             known: None,
@@ -413,6 +421,11 @@ impl HlExecEngine {
         if let Some(evm) = &seed.evm {
             self.evm.seed(evm, address)?;
         }
+        let perps = self.grids.iter().filter(|g| g.is_perp());
+        let perps: HashMap<&str, Asset> = perps.map(|g| (g.coin.as_str(), g.asset)).collect();
+        self.system = System::seed(&seed.system, &seed.users, seed.height, |coin| {
+            perps.get(coin).copied()
+        })?;
         self.seed_twaps(&seed.twaps)
     }
 
@@ -758,6 +771,67 @@ impl HlExecEngine {
         Plan::References(perps.map(|g| (g.asset, clear(g))).collect())
     }
 
+    /// Best prices of the dex whose prices a `setOracle` sends.
+    fn quotes(&self, action: &Value) -> Quotes {
+        let set = system::set_oracle(action);
+        let Some(dex) = set.and_then(|s| s.get("dex")?.as_str()) else {
+            return Quotes::new();
+        };
+        let of_dex = |g: &&AssetGrid| {
+            let rest = g.coin.strip_prefix(dex);
+            rest.is_some_and(|r| r.starts_with(':'))
+        };
+        let quote = |g: &AssetGrid| {
+            let unit = 10u128.checked_pow(system::SCALE.checked_sub(g.px_decimals)?)?;
+            let book = self.inner.book(g.asset)?;
+            let best = |side| book.best(side).map(|p| u128::from(p.0) * unit);
+            Some((g.coin.clone(), (best(Side::Bid), best(Side::Ask))))
+        };
+        self.grids.iter().filter(of_dex).filter_map(quote).collect()
+    }
+
+    /// The position at an action's place: unknown when the account trades the
+    /// asset in the block.
+    fn position_all_block(&self, user: User, asset: Asset) -> Option<i64> {
+        let mine = |f: &hl_exec::Fill| f.taker_user == user || f.maker_user == user;
+        let mut fills = self.inner.outcome().fills.iter();
+        let traded = fills.any(|f| f.asset == asset && mine(f));
+        self.inner.position(user, asset).filter(|_| !traded)
+    }
+
+    /// Whether the account has, or had in the block, an order on the book.
+    fn has_order(&self, user: User, asset: Asset) -> bool {
+        let mut diffs = self.inner.outcome().diffs.iter();
+        diffs.any(|d| d.asset == asset && d.user == user)
+            || self.inner.book(asset).is_some_and(|b| {
+                [Side::Bid, Side::Ask].into_iter().any(|side| {
+                    let mut queues = b.levels(side).map(|px| b.queue(side, px));
+                    queues.any(|mut q| q.any(|n| n.user == user))
+                })
+            })
+    }
+
+    fn system_answer(&mut self, a: &UserAction<'_>, quotes: &Quotes, ms: u64) -> Option<Value> {
+        let user = Self::owner(a)?;
+        // Taken out so that it can ask the engine.
+        let mut system = std::mem::take(&mut self.system);
+        let held = Holdings {
+            position: &|asset| self.position_all_block(user, asset),
+            resting: &|asset| self.has_order(user, asset),
+        };
+        let answer = system.answer(a, user, ms, quotes, &held);
+        self.system = system;
+        if a.action_type == "NetChildVaultPositionsAction" {
+            // Its effect on the children is not known.
+            let children = a.action["childVaultAddresses"].as_array();
+            let children = children.into_iter().flatten();
+            for child in children.filter_map(|c| parse_user(c.as_str()?)) {
+                self.inner.set_positions_known(child, false);
+            }
+        }
+        answer
+    }
+
     fn plan_order(&self, a: &UserAction<'_>, user: User) -> Plan {
         let v = a.action;
         let fee = match v.get("builder") {
@@ -824,6 +898,9 @@ impl HlExecEngine {
         // Its sender is in the transaction, not native's `user`.
         if a.action_type == "evmRawTx" {
             return Plan::Evm;
+        }
+        if system::handles(a.action_type) {
+            return Plan::System(self.quotes(a.action));
         }
         let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
@@ -1408,6 +1485,7 @@ impl HlExecEngine {
             twaps: Twaps::default(),
             accounts: Accounts::default(),
             evm: EvmPool::default(),
+            system: System::default(),
             seed_height: Some(snap.height),
             forgotten: None,
             known: None,
@@ -1660,6 +1738,9 @@ impl Engine for HlExecEngine {
         let waiting = self.note_waiting(b, out);
         self.learn_approvals(b);
         self.note_twaps(b);
+        let both = b.user_actions().into_iter().zip(b.native_responses());
+        let of = both.filter_map(|(a, native)| Some((Self::owner(&a)?, a.action, native)));
+        self.system.learn(of);
         self.resync_diffs(b.native_diffs(), &placed);
         if self.last_resync_error.is_none() {
             for (&oid, _) in placed.iter().filter(|(_, p)| p.reduce_only) {
@@ -1689,6 +1770,7 @@ impl HlExecEngine {
         if self.accounts.begin() {
             self.inner.forget_positions();
         }
+        self.system.begin();
         self.forgotten = Some(Vec::new());
         for a in actions {
             self.forget_approvals(a);
@@ -1811,7 +1893,9 @@ impl HlExecEngine {
                     }),
                 Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
-                Plan::References(_) | Plan::OidsOnly { .. } | Plan::Unsupported => None,
+                Plan::References(_) => self.system_answer(&actions[i], &Quotes::new(), ms),
+                Plan::System(quotes) => self.system_answer(&actions[i], quotes, ms),
+                Plan::OidsOnly { .. } | Plan::Unsupported => None,
                 Plan::Group(_, legs) => self.group_json(legs, st),
                 Plan::Order(_, legs, ctx) => legs
                     .iter()
@@ -2479,7 +2563,7 @@ fn address(s: &str) -> Option<[u8; 20]> {
     parse_user(s).map(|u| u.0)
 }
 
-fn parse_user(s: &str) -> Option<User> {
+pub(crate) fn parse_user(s: &str) -> Option<User> {
     let h = s.strip_prefix("0x")?;
     let mut b = [0u8; 20];
     if h.len() != 40 {
