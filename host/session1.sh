@@ -654,26 +654,28 @@ stop_native() {
 
 stop_native_or_halt() { if ! stop_native; then halt "native does not stop"; fi; }
 
-link_new_states() { # keep every periodic_abci_states file written since capture A started, none of the catch-up (hard link: no copy, no loss)
+link_new_states() { # keep every periodic_abci_states file written since capture A started, and those link_state_before passed over; none of the catch-up (hard link: no copy, no loss)
   local f
   mkdir -p "$SESSION_DIR/abci"
   while IFS= read -r f; do
-    if [ -n "$f" ] && [ ! -e "$SESSION_DIR/abci/$(basename "$f")" ]; then
+    if [ -f "$f" ] && [ ! -e "$SESSION_DIR/abci/$(basename "$f")" ]; then
       if settled "$f"; then keep_state "$f"; fi # one that native is stopped in the middle of is never settled
     fi
-  done < <(files_since "$HL_HOME/data/periodic_abci_states" "$SESSION_DIR/capture-A.start")
+  done < <(files_since "$HL_HOME/data/periodic_abci_states" "$SESSION_DIR/capture-A.start"; cat "$SESSION_DIR/states-wait.txt" 2> /dev/null || true)
 }
 
-link_state_before() { # the newest state from before capture A: the window starts from it
+link_state_before() { # the newest state from before capture A: the window starts from it. A newer one that has not settled goes to states-wait.txt
   local f
   while IFS= read -r f; do
-    if [ -n "$f" ] && settled "$f"; then
+    if [ -z "$f" ]; then continue; fi
+    if settled "$f"; then
       mkdir -p "$SESSION_DIR/abci"
       keep_state "$f"
       return 0
     fi
+    echo "$f" >> "$SESSION_DIR/states-wait.txt"
   done < <({ find "$HL_HOME/data/periodic_abci_states" -type f ! -newer "$SESSION_DIR/capture-A.start" 2> /dev/null || true; } | sort -rV)
-  say "    no state file from before capture A"
+  say "    no finished state file from before capture A yet"
 }
 
 # ================= preflight =================
@@ -1435,7 +1437,7 @@ step7() {
   say ""
   if ((PACK_FAILED == 1)); then
     local next="The machine is on and billed."
-    if [ -s "$SESSION_DIR/upload.conf" ]; then next="The machine powers off in 2 min and the sudo grant is gone (post.txt): --only 7 needs a new start, the volume mounted and the grant."; fi
+    if [ -s "$SESSION_DIR/upload.conf" ]; then next="The machine powers off in 2 min and the sudo grant is gone (post.txt): --only 7 needs a new start, then $OLD_UNIT turned off first, the volume mounted and the grant."; fi
     say "PACK FAILED: see the lines above. The raw files are still on this disk ($HL_HOME/data, $SESSION_DIR). Never delete the disk; run --only 7 again after the cause is fixed. $next"
     exit 4
   fi
