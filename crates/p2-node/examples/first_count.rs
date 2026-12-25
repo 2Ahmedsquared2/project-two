@@ -55,7 +55,10 @@ fn class(v: &Value) -> String {
 }
 
 /// Native's matches in one line of its fills file: the two events of a match
-/// share a `tid`. `None` for a match without exactly one taker and one maker.
+/// share a `tid`. On an outcome market a match with a maker on the partner
+/// coin has two tids, the maker's event and the taker's next to each other
+/// (794 of 794 recorded): it is told in the taker's coin at the taker's
+/// price. `None` for a match without exactly one taker and one maker.
 fn native_fills(line: &Value) -> Vec<Option<FillText>> {
     let mut at: HashMap<u64, usize> = HashMap::new();
     let mut sides: Vec<[Vec<&Value>; 2]> = Vec::new();
@@ -68,19 +71,45 @@ fn native_fills(line: &Value) -> Vec<Option<FillText>> {
         sides[i][usize::from(e[1]["crossed"] != true)].push(&e[1]);
     }
     let text = |v: &Value| v.as_str().map(str::to_owned);
-    sides
-        .iter()
-        .map(|s| match (s[0].as_slice(), s[1].as_slice()) {
-            ([t], [m]) => Some(FillText {
-                coin: text(&t["coin"])?,
-                px: text(&t["px"])?,
-                sz: text(&t["sz"])?,
-                taker: t["oid"].as_u64()?,
-                maker: m["oid"].as_u64()?,
-            }),
-            _ => None,
+    let told = |t: &Value, m: &Value| {
+        Some(FillText {
+            coin: text(&t["coin"])?,
+            px: text(&t["px"])?,
+            sz: text(&t["sz"])?,
+            taker: t["oid"].as_u64()?,
+            maker: m["oid"].as_u64()?,
         })
-        .collect()
+    };
+    let outcome = |v: &Value| v["coin"].as_str().is_some_and(|c| c.starts_with('#'));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(s) = sides.get(i) {
+        i += 1;
+        let next = sides.get(i).map(|n| (n[0].as_slice(), n[1].as_slice()));
+        let pair = match (s[0].as_slice(), s[1].as_slice(), next) {
+            ([t], [m], _) => {
+                out.push(told(t, m));
+                continue;
+            }
+            ([t], [], Some(([], [m]))) | ([], [m], Some(([t], []))) => Some((t, m)),
+            _ => None,
+        };
+        let across = |(t, m): &(&&Value, &&Value)| {
+            outcome(t)
+                && outcome(m)
+                && t["coin"] != m["coin"]
+                && t["sz"] == m["sz"]
+                && t["hash"] == m["hash"]
+        };
+        match pair.filter(across) {
+            Some((t, m)) => {
+                out.push(told(t, m));
+                i += 1;
+            }
+            None => out.push(None),
+        }
+    }
+    out
 }
 
 /// The first status that differs, as "native X, ours Y".
@@ -326,6 +355,75 @@ impl MarginCount {
     }
 }
 
+/// Order legs on the coins of outcomes (asset 100,000,000 and up), by how
+/// our answer compares with native's. The answer only: fills and diffs are
+/// compared by block.
+#[derive(Default)]
+struct OutcomeLegs {
+    right: u64,
+    /// Wrong only in the order id.
+    oid_only: u64,
+    wrong: u64,
+    unanswered: u64,
+    kinds: BTreeMap<String, u64>,
+    /// This block's wrong legs.
+    notes: Vec<String>,
+}
+
+impl OutcomeLegs {
+    fn add(&mut self, x: &UserAction<'_>, native: &Value, ours: &ActionResult) {
+        if !matches!(x.action_type, "order" | "modify" | "batchModify") {
+            return;
+        }
+        let on_outcome = |l: &&Value| l["a"].as_u64().is_some_and(|a| a >= 100_000_000);
+        // A leg's own status, or the action's answer when it lists none.
+        let said = |v: &Value, i: usize| listed(v).get(i).unwrap_or(&v["response"]).clone();
+        let kind = |s: &Value| match s {
+            Value::Object(o) if o.contains_key("type") => "default".to_owned(),
+            Value::String(e) => class(&serde_json::json!({ "response": e })),
+            s => class(&serde_json::json!({"response":{"data":{"statuses":[s]}}})),
+        };
+        let no_oid = |mut s: Value| {
+            for k in ["resting", "filled"] {
+                if let Some(o) = s.get_mut(k).and_then(Value::as_object_mut) {
+                    o.remove("oid");
+                }
+            }
+            s
+        };
+        for (i, _) in legs(x.action)
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| on_outcome(l))
+        {
+            let ActionResult::Response(ours) = ours else {
+                self.unanswered += 1;
+                continue;
+            };
+            let (n, o) = (said(native, i), said(ours, i));
+            if n == o {
+                self.right += 1;
+                continue;
+            }
+            let texts = format!("native {}, ours {}", kind(&n), kind(&o));
+            if no_oid(n) == no_oid(o) {
+                self.oid_only += 1;
+            } else {
+                self.wrong += 1;
+                *self.kinds.entry(texts.clone()).or_default() += 1;
+                self.notes.push(texts);
+            }
+        }
+    }
+
+    fn flush(&mut self, h: u64, tsv: &mut impl Write) -> Result<(), Err> {
+        for note in self.notes.drain(..) {
+            writeln!(tsv, "{h}\toutcome leg\t{note}")?;
+        }
+        Ok(())
+    }
+}
+
 fn listed(response: &Value) -> &[Value] {
     let list = response["response"]["data"]["statuses"].as_array();
     list.map_or(&[], Vec::as_slice)
@@ -506,6 +604,7 @@ struct Totals {
     busy_equal: u64,
     slices: SliceCheck,
     margin: MarginCount,
+    outcome: OutcomeLegs,
     first_wrong: BTreeMap<String, u64>,
     unsupported_blocks: BTreeMap<String, u64>,
     first_difference: BTreeMap<String, u64>,
@@ -774,6 +873,16 @@ impl Totals {
             m.refused + m.missed, m.refused, m.missed, m.placed + m.wrong, m.wrong, m.other,
             m.unanswered_refused, m.unanswered_placed
         );
+        let oc = &self.outcome;
+        println!(
+            "outcome legs (answer only): right {}, wrong {}, wrong in the order id only {}, unanswered {}",
+            oc.right, oc.wrong, oc.oid_only, oc.unanswered
+        );
+        top(
+            "outcome legs answered otherwise than native, by legs",
+            &oc.kinds,
+            20,
+        );
         let name = if ceiling {
             println!("CEILING, NOT A RESULT: native's account refusals were taken as given");
             "equal with native's refusals given"
@@ -955,8 +1064,10 @@ impl<W: Write> Pass<W> {
         }
         for ((x, n), o) in acts.iter().zip(natives).zip(&out.results) {
             self.totals.margin.add(x, n, o);
+            self.totals.outcome.add(x, n, o);
         }
         self.totals.margin.flush(h, &mut self.tsv)?;
+        self.totals.outcome.flush(h, &mut self.tsv)?;
         let run = Run {
             height: h,
             acts: &acts,
