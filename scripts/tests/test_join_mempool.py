@@ -292,6 +292,15 @@ class Malformed(unittest.TestCase):
             with self.subTest(t=t):
                 self.check(events=[committed("filled", "0xB", None, time=t)["events"][0]], bad=0)
 
+    def test_a_stamp_that_is_no_stamp(self):
+        for stamp in (b"9" * 5000, b"-1", b"1.5", b""):
+            with self.subTest(stamp=stamp[:5]), tempfile.TemporaryDirectory() as tmp:
+                m = stamped(tmp, "m", [self.GOOD[0]])
+                with open(m, "ab") as f:
+                    f.write(stamp + b"\t0\t{}\n")
+                r = join_mempool.join_files([m], [stamped(tmp, "c", [(0.5, IDLE), self.GOOD[1]])], 0, 0)
+                self.assertEqual((r["matched"], r["bad_rows"]), (1, 1))
+
     def test_very_deep_nesting(self):
         deep = b"[" * 200_000
         self.assertIsNone(join_mempool.mempool_keys(deep))

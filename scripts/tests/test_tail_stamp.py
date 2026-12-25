@@ -52,7 +52,7 @@ def drive(args, steps=(), free=1 << 60):
             signal.raise_signal(signal.SIGTERM)
 
     err = io.StringIO()
-    old = [(s, signal.getsignal(s)) for s in (signal.SIGTERM, signal.SIGINT)]
+    old = [(s, signal.getsignal(s)) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)]
 
     def disk(where):
         os.fstat(where) if isinstance(where, int) else os.stat(where)  # raises as the real one does
@@ -560,6 +560,173 @@ class Switch(unittest.TestCase):
             self.assertEqual(stats["skipped_names"], 1)
 
 
+class OddFiles(unittest.TestCase):
+    """What can turn up under --dir, or happen to a file while it is followed."""
+
+    def tail(self, d, steps, *args):
+        out = os.path.join(d, "o")
+        code, stats, err = drive(["--dir", os.path.join(d, "in"), "--out", out, *args], steps)
+        self.assertEqual(code, 0, err)
+        return [r[2] for r in parse(read(out))], stats, err
+
+    def test_two_files_that_appear_between_two_looks_are_both_read_in_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in")
+            append(os.path.join(src, "9"), b"old\n")
+
+            def three():
+                for n in (12, 10, 11):
+                    append(os.path.join(src, str(n)), b"%d\n" % n)
+
+            rows, stats, _ = self.tail(d, [three])
+            self.assertEqual(rows, [b"10", b"11", b"12"])
+            self.assertEqual((stats["files"], stats["unread_files"]), (4, 0))
+
+    def test_files_that_appear_together_in_an_empty_dir_are_all_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in")
+            rows, _, _ = self.tail(d, [lambda: [append(os.path.join(src, n), n.encode() + b"\n") for n in ("9", "10")]])
+            self.assertEqual(rows, [b"9", b"10"])
+
+    def test_only_the_newest_file_is_read_from_the_start(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("9", "10"):
+                append(os.path.join(d, "in", n), n.encode() + b"\n")
+            rows, _, _ = self.tail(d, [], "--from-start")
+            self.assertEqual(rows, [b"10"])
+
+    def test_a_newer_file_not_reached_before_the_end_is_counted(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in")
+            append(os.path.join(src, "9"), b"old\n")
+
+            def write_and_stop():
+                append(os.path.join(src, "10"), b"ten\n")
+                signal.raise_signal(signal.SIGTERM)
+
+            rows, stats, _ = self.tail(d, [write_and_stop])
+            self.assertEqual((rows, stats["unread_files"]), ([], 1))
+
+    def unopened(self, make):
+        """An odd file 10 is passed over: 9 goes on, 11 is taken, 10 is named and counted."""
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in")
+            append(os.path.join(src, "9"), b"old\n")
+            rows, stats, err = self.tail(d, [lambda: make(os.path.join(src, "10")),
+                                             lambda: append(os.path.join(src, "9"), b"nine\n"),
+                                             lambda: append(os.path.join(src, "11"), b"eleven\n")])
+            self.assertEqual(rows, [b"nine", b"eleven"])
+            self.assertEqual((stats["files"], stats["unopened_files"], stats["unread_files"]), (2, 1, 0))
+            self.assertEqual(err.count("cannot follow " + os.path.join(src, "10")), 1)
+
+    def test_a_dangling_link_does_not_end_the_recording(self):
+        self.unopened(lambda p: os.symlink(p + "-nowhere", p))
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read everything")
+    def test_an_unreadable_file_does_not_end_the_recording(self):
+        def make(p):
+            append(p, b"secret\n")
+            os.chmod(p, 0)
+
+        self.unopened(make)
+
+    def test_something_that_is_not_a_regular_file_is_not_followed(self):
+        # a FIFO would block the read for ever; /dev/null shows the same check without that
+        self.unopened(lambda p: os.symlink(os.devnull, p))
+
+    def test_an_odd_newest_file_at_the_start_does_not_hide_the_one_before(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in")
+            append(os.path.join(src, "9"), b"old\n")
+            os.symlink("nowhere", os.path.join(src, "10"))
+            rows, _, _ = self.tail(d, [lambda: append(os.path.join(src, "9"), b"nine\n")])
+            self.assertEqual(rows, [b"nine"])
+
+    def test_a_file_that_becomes_readable_is_read_and_no_longer_counted(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in")
+            append(os.path.join(src, "9"), b"old\n")
+            os.makedirs(src, exist_ok=True)
+            rows, stats, _ = self.tail(d, [lambda: os.symlink(os.path.join(d, "later"), os.path.join(src, "10")),
+                                           lambda: append(os.path.join(d, "later"), b"ten\n")])
+            self.assertEqual((rows, stats["unopened_files"]), ([b"ten"], 0))
+
+    def test_a_date_that_is_a_link_to_a_directory_is_named(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in")
+            append(os.path.join(d, "real", "10"), b"x\n")
+            os.makedirs(src)
+            os.symlink(os.path.join(d, "real"), os.path.join(src, "20261219"))
+            code, stats, err = drive(["--dir", src, "--out", os.path.join(d, "o")])
+            self.assertEqual((code, stats["skipped_names"]), (1, 1))
+            self.assertIn("not followed: " + os.path.join(src, "20261219"), err)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can list everything")
+    def test_a_directory_that_cannot_be_listed_is_counted(self):
+        with tempfile.TemporaryDirectory() as d:
+            closed = os.path.join(d, "in", "20261220")
+            append(os.path.join(d, "in", "20261219", "9"), b"x\n")
+            os.makedirs(closed)
+            os.chmod(closed, 0)
+            try:
+                _, stats, _ = self.tail(d, [])
+            finally:
+                os.chmod(closed, 0o755)
+            self.assertEqual(stats["skipped_names"], 1)
+
+    def test_a_digit_that_is_not_ascii_is_a_stray_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("9", "\u00b2", "\u0663"):
+                append(os.path.join(d, "in", n), b"x\n")
+            rows, stats, _ = self.tail(d, [], "--from-start")
+            self.assertEqual((rows, stats["skipped_names"]), ([b"x"], 2))
+
+    def test_a_file_replaced_under_the_same_name_is_read_from_byte_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "in", "9"), os.path.join(d, "o")
+            for args in (["--dir", os.path.dirname(src)], ["--file", src]):
+                with self.subTest(args=args):
+                    append(src, b"old, and longer than the new one\n")
+
+                    def replace():
+                        append(src, b"last\n")
+                        os.rename(src, os.path.join(d, "moved"))
+                        append(src, b"new\n")
+
+                    code, stats, err = drive([*args, "--out", out], [replace])
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual([r[2] for r in parse(read(out))], [b"last", b"new"])
+                    self.assertEqual((stats["files"], stats["replaced"], stats["post_switch_bytes"]), (2, 1, 0))
+                    os.remove(out)
+
+    def test_a_removed_file_is_read_to_its_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "in", "9")
+            append(src, b"")
+
+            def write_and_remove():
+                append(src, b"last\n")
+                os.remove(src)
+
+            rows, stats, _ = self.tail(d, [write_and_remove])
+            self.assertEqual((rows, stats["replaced"]), ([b"last"], 0))
+
+    def test_a_partial_row_left_in_the_output_is_not_glued_to_the_first_new_one(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "f"), os.path.join(d, "o")
+            append(src, b"new\n")
+            for before, want in ((b"1\t2\t{cut", b"1\t2\t{cut\n"), (b"1\t2\twhole\n", b"1\t2\twhole\n"), (b"", b"")):
+                with self.subTest(before=before):
+                    with open(out, "wb") as f:
+                        f.write(before)
+                    code, _, err = drive(["--file", src, "--out", out, "--from-start"])
+                    self.assertEqual(code, 0, err)
+                    got = read(out)
+                    self.assertTrue(got.startswith(want))
+                    self.assertEqual([r[2] for r in parse(got[len(want):])], [b"new"])
+                    self.assertEqual("partial row" in err, before.endswith(b"cut"))
+
+
 class Follow(unittest.TestCase):
     """The script as its own process, with a real writer and a real SIGTERM."""
 
@@ -570,18 +737,18 @@ class Follow(unittest.TestCase):
             self.assertLess(time.monotonic(), limit, "the tail did not get there")
             time.sleep(0.005)
 
-    def run_tail(self, args, writer, want):
+    def run_tail(self, args, writer, want, stop=signal.SIGTERM, **popen):
         """Start the tail, write once it says it is ready, stop it at `want` lines."""
         with tempfile.TemporaryDirectory() as d:
             out, log = os.path.join(d, "out.tsv"), os.path.join(d, "log")
             with open(log, "wb") as err:
                 p = subprocess.Popen([sys.executable, SCRIPT, *args(d), "--out", out, "--min-free-gb", "0"],
-                                     stderr=err)
+                                     stderr=err, **popen)
             try:
                 self.wait_for(p, lambda: read(log).endswith(b"\n"))
                 writer(d)
                 self.wait_for(p, lambda: read(out).count(b"\n") >= want)
-                p.terminate()
+                p.send_signal(stop)
                 code = p.wait(timeout=60)
             finally:
                 if p.poll() is None:
@@ -605,6 +772,39 @@ class Follow(unittest.TestCase):
         self.assertEqual(monos, sorted(monos))
         self.assertTrue(all(r[1] > 1_500_000_000_000_000_000 for r in rows))
         self.assertIn(b"following ", log)
+
+    def test_a_lost_terminal_is_a_clean_stop(self):
+        def args(d):
+            append(os.path.join(d, "f"), b"")
+            return ["--file", os.path.join(d, "f")]
+
+        rows, log = self.run_tail(args, lambda d: append(os.path.join(d, "f"), b"x\n"), want=1, stop=signal.SIGHUP)
+        self.assertEqual([r[2] for r in rows], [b"x"])
+        self.assertIn(b"'lines': 1", log)
+
+    def test_nohup_still_works(self):
+        def args(d):
+            append(os.path.join(d, "f"), b"")
+            return ["--file", os.path.join(d, "f")]
+
+        def writer(d):
+            hangup()
+            time.sleep(0.1)
+            append(os.path.join(d, "f"), b"x\n")
+
+        real, started = subprocess.Popen, []
+
+        def popen(*a, **kw):
+            started.append(real(*a, **kw))
+            return started[-1]
+
+        def hangup():
+            started[-1].send_signal(signal.SIGHUP)
+
+        with mock.patch("subprocess.Popen", popen):
+            rows, _ = self.run_tail(args, writer, want=1,
+                                    preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.assertEqual([r[2] for r in rows], [b"x"])
 
     def test_from_start_reads_existing_content(self):
         def args(d):

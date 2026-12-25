@@ -59,6 +59,11 @@ class Report(unittest.TestCase):
         r = local_lag.summarize([line % (b"13", 1), line % (b"11", 2)])
         self.assertEqual((r["bad_lines"], r["blocks"], r["p50_ns"]), (1, 1, 29_000_000))
 
+    def test_a_block_number_that_is_too_long_is_a_bad_line(self):
+        line = b'{"local_time":"2026-11-19T12:00:00.129","block_time":"2026-11-19T12:00:00.100","block_number":%s}\n'
+        r = local_lag.summarize([line % (b"9" * 5000), line % (b"9" * 25), line % b"1"])
+        self.assertEqual((r["bad_lines"], r["blocks"]), (2, 1))
+
     def test_empty_input(self):
         import io
         r = local_lag.summarize(io.BytesIO(b""))
