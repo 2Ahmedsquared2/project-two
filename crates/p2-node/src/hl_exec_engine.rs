@@ -59,8 +59,8 @@ use crate::accounts::{AccountSeed, Accounts, NativeFill, TimerAnswer};
 use hl_exec::margin::MarkInput;
 use hl_exec::{
     Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, MinValue, ModifyReq, Oid,
-    OrderRef, OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, Undecided,
-    User,
+    OrderRef, OrderReq, OrderStatus, PairRule, Px, RejectReason, RestingOrder, Side, Sz, Tif,
+    Undecided, User,
 };
 use hl_node_convert::node::{BookDiff, DiffKind, NodeSide};
 use hl_node_convert::snapshot::{L4Snapshot, SnapshotOrder};
@@ -144,9 +144,10 @@ impl AssetGrid {
 /// One match between a taker and a resting maker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FillText {
-    /// Coin as native prints it.
+    /// Coin as native prints it; the taker's.
     pub coin: String,
-    /// Price, the maker's.
+    /// Price, the maker's; the taker's when the maker rested on the partner
+    /// coin of an outcome.
     pub px: String,
     /// Size.
     pub sz: String,
@@ -770,6 +771,25 @@ impl HlExecEngine {
             let rule = (g.asset < 100_000_000).then(|| g.min_value());
             self.inner.set_min_value(g.asset, rule);
         }
+        // The two coins of an outcome match each other: asset 100,000,000 +
+        // 10 * outcome + side, side 0 or 1 (Hyperliquid's docs, asset ids;
+        // all 602 coins of the seed book of 1232430000 are 301 such pairs,
+        // and 960 of 960 recorded fills across books are inside one).
+        let outcome = |g: &&AssetGrid| g.asset >= 100_000_000 && g.asset.is_multiple_of(2);
+        for g in self.grids.iter().filter(outcome) {
+            let same =
+                |h: &AssetGrid| h.px_decimals == g.px_decimals && h.sz_decimals == g.sz_decimals;
+            let one = 10u64.checked_pow(g.px_decimals);
+            if let (Some(h), Some(one)) = (self.grid(g.asset + 1).filter(|h| same(h)), one) {
+                let rule = PairRule {
+                    one: Px(one),
+                    // No leg under 1.00 was recorded on an outcome coin
+                    // but one IOC sell of 0.80.
+                    min_value: g.dollars(1),
+                };
+                self.inner.set_pair(g.asset, h.asset, rule);
+            }
+        }
     }
 
     fn grid(&self, a: Asset) -> Option<&AssetGrid> {
@@ -839,7 +859,7 @@ impl HlExecEngine {
     fn position_all_block(&self, user: User, asset: Asset) -> Option<i64> {
         let mine = |f: &hl_exec::Fill| f.taker_user == user || f.maker_user == user;
         let mut fills = self.inner.outcome().fills.iter();
-        let traded = fills.any(|f| f.asset == asset && mine(f));
+        let traded = fills.any(|f| (f.asset == asset || f.maker_asset == asset) && mine(f));
         self.inner.position(user, asset).filter(|_| !traded)
     }
 
@@ -1213,6 +1233,10 @@ impl HlExecEngine {
                     json!({"error": format!("Post only order would have immediately matched, bbo was {t}. asset={asset}")}),
                 )
             }
+            // 64 + 51 legs on outcome coins, blocks 1232430001..=1232440000.
+            (Ctx::Order, OrderStatus::Rejected(RejectReason::AloWouldCrossPartner)) => Some(
+                json!({"error": format!("Post only order would have immediately matched. asset={asset}")}),
+            ),
             (Ctx::Order, OrderStatus::Rejected(RejectReason::IocNoMatch)) => Some(json!({"error":
                 format!("Order could not immediately match against any resting orders. asset={asset}")})),
             (Ctx::Order, OrderStatus::Rejected(RejectReason::MinValue)) => {
@@ -2530,6 +2554,10 @@ fn modify_refusal(g: &AssetGrid, r: RejectReason) -> Option<String> {
             "Error placing new order during modify: Post only order would have immediately matched, bbo was {}.",
             bbo_text(g, bid, ask)?
         )),
+        RejectReason::AloWouldCrossPartner => Some(
+            "Error placing new order during modify: Post only order would have immediately matched."
+                .into(),
+        ),
         // 50 legs of mainnet blocks 1232430001..=1232432000.
         RejectReason::InsufficientMargin => Some(
             "Error placing new order during modify: Insufficient margin to place order.".into(),

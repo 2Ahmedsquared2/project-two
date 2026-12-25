@@ -195,11 +195,17 @@ impl Checks {
             return;
         }
         let book = self.books.get(&f.asset).copied();
-        for uid in [taker, maker].into_iter().flatten() {
-            self.open
-                .traded(uid, book, u128::from(f.px.0) * u128::from(f.sz.0));
+        // On an outcome market the maker may rest on the partner book, at
+        // its own price.
+        let maker_book = self.books.get(&f.maker_asset).copied();
+        let sides = [(taker, book, f.px), (maker, maker_book, f.maker_px)];
+        for (uid, book, px) in sides {
+            if let Some(uid) = uid {
+                self.open
+                    .traded(uid, book, u128::from(px.0) * u128::from(f.sz.0));
+            }
         }
-        self.spot.own_fill(book, f, taker, maker);
+        self.spot.own_fill((book, maker_book), f, taker, maker);
     }
 
     /// Native's book replaced ours: its fills are owed.
