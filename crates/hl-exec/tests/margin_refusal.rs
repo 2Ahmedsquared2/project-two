@@ -123,8 +123,8 @@ fn a_leg_that_matches_at_once_is_measured_as_one_lot() {
 fn what_an_action_does_to_an_account_counts_from_its_place_in_the_block() {
     for (change, fits) in [
         (Change::Leverage(0, PERP, 10, true), false),
-        (Change::Pay(0, Purse::Dex(0), -1), false),
-        (Change::Pay(0, Purse::Dex(0), 1), true),
+        (Change::Send(Some((0, Purse::Dex(0))), None, 1), false),
+        (Change::Send(None, Some((0, Purse::Dex(0))), 1), true),
     ] {
         let mut e = engine();
         assert_eq!(e.accounts().lookup(&POOR).unwrap().0, 0);
@@ -145,6 +145,27 @@ fn what_an_action_does_to_an_account_counts_from_its_place_in_the_block() {
         let placed = matches!(out.statuses[0], OrderStatus::Placed { .. });
         assert!(placed, "{change:?}");
     }
+}
+
+/// A transfer has what the orders of its bundle left, wherever it stands.
+#[test]
+fn a_transfer_runs_with_the_orders_that_take() {
+    let mut e = engine();
+    run(&mut e, RICH, &[req(Side::Ask, 100, 500, Tif::Alo)]);
+    // 100 lots take 500 of the 1,000; 600 can not leave after them.
+    let send = [Change::Send(Some((0, Purse::Dex(0))), None, 600)];
+    let buy = [req(Side::Bid, 100, 100, Tif::Ioc)];
+    let rest = [req(Side::Bid, 50, 100, Tif::Alo)];
+    let order = |orders| UserAction::Order { user: POOR, orders };
+    let moved = UserAction::Accounts {
+        changes: &send,
+        answered: true,
+    };
+    let acts = [order(&buy), moved, order(&rest)];
+    // The resting order goes first and reserves 250 more.
+    e.execute_block_bundled(2, &acts, &[None; 3], &[3]);
+    let margin = e.hook_mut().margin_mut().unwrap();
+    assert_eq!(margin.sent(0, Purse::Dex(0), 600), Some(250));
 }
 
 #[test]

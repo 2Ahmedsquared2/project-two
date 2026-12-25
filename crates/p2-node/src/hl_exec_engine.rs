@@ -189,6 +189,9 @@ pub struct HlExecEngine {
     /// Highest approved fee by (user, builder), in the unit of an order's `f`.
     /// A pair that is missing is unknown, not refused.
     approvals: HashMap<(User, User), u64>,
+    /// The value of builders' perp accounts at the seed, in millionths.
+    builders: HashMap<User, u64>,
+    agents: crate::agents::Agents,
     /// Of the seeded sub-accounts.
     masters: HashMap<User, User>,
     accounts: Accounts,
@@ -198,6 +201,8 @@ pub struct HlExecEngine {
     evm: EvmPool,
     /// Actions that are not orders.
     system: System,
+    /// What the senders of the block's transfers had, by action.
+    funds: HashMap<usize, moves::Funds>,
     /// Height of the snapshot, for [`Self::seed_accounts`].
     seed_height: Option<u64>,
     /// The approvals this block's approval actions made unknown; `None` when
@@ -212,6 +217,7 @@ pub struct HlExecEngine {
 }
 
 mod margin;
+mod moves;
 
 /// Waiting trigger orders. Native's answer to one gives no oid, so all oids of
 /// its block are in doubt for its owner.
@@ -298,6 +304,8 @@ enum Plan {
     System(Quotes, Vec<Change>),
     /// No answer, but what it does to the margin of accounts.
     Moves(Vec<Change>),
+    /// [`moves::handles`]: moves money or grants a right, with an answer.
+    Money(Vec<Change>),
     Noop,
     /// `twapOrder`: its slices are orders of later blocks.
     Twap,
@@ -331,7 +339,7 @@ impl Plan {
                 modifies: m,
             },
             Plan::References(l, m, _) => hl_exec::UserAction::ReferencePrices(l, m),
-            Plan::System(_, changes) => hl_exec::UserAction::Accounts {
+            Plan::System(_, changes) | Plan::Money(changes) => hl_exec::UserAction::Accounts {
                 changes,
                 answered: true,
             },
@@ -365,6 +373,9 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            builders: HashMap::new(),
+            funds: HashMap::new(),
+            agents: crate::agents::Agents::default(),
             masters: HashMap::new(),
             accounts: Accounts::default(),
             twaps: Twaps::default(),
@@ -454,6 +465,15 @@ impl HlExecEngine {
             if !self.approve_builder(user, builder, *max) {
                 return Err("an approval's address does not parse".into());
             }
+        }
+        for (builder, micro) in &seed.builders {
+            let builder = parse_user(builder).ok_or("a builder's address does not parse")?;
+            // A debt is less than any builder may have.
+            self.builders
+                .insert(builder, u64::try_from(*micro).unwrap_or(0));
+        }
+        if let Some(agents) = &seed.agents {
+            self.agents = crate::agents::Agents::seed(agents, parse_user)?;
         }
         for (user, cents) in &seed.volume_cents {
             let user = parse_user(user).ok_or("a volume's address does not parse")?;
@@ -1172,6 +1192,7 @@ impl HlExecEngine {
                 }
                 Plan::Cancel(user, out, "cancel")
             }
+            ty if moves::handles(ty) => Plan::Money(self.margin_changes(a)),
             _ => match oids_taken(a.action) {
                 0 => Plan::Moves(self.margin_changes(a)),
                 legs => Plan::OidsOnly {
@@ -1770,6 +1791,9 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            builders: HashMap::new(),
+            funds: HashMap::new(),
+            agents: crate::agents::Agents::default(),
             masters: HashMap::new(),
             twaps: Twaps::default(),
             halted: HashSet::new(),
@@ -2071,6 +2095,8 @@ impl HlExecEngine {
         }
         self.system.begin(block_time_ns);
         self.forgotten = Some(Vec::new());
+        // First: noting them puts every balance they name in doubt.
+        self.funds = self.read_funds(actions);
         self.checks.note(&mut self.inner, actions);
         for a in actions {
             self.forget_approvals(a);
@@ -2191,6 +2217,7 @@ impl HlExecEngine {
                 Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_, _, quotes) | Plan::System(quotes, _) => self.system_answer(&actions[i], quotes, ms),
+                Plan::Money(_) => self.money_answer(&actions[i], i, ms),
                 Plan::Twap => self.twap_answer(&actions[i], &mut new_twaps),
                 Plan::OidsOnly { .. } | Plan::Moves(_) | Plan::Unsupported => None,
                 Plan::Group(_, legs) => self.group_json(legs, st),

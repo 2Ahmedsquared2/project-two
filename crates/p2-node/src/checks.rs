@@ -68,6 +68,11 @@ pub struct SpotSeed {
     pub modes: Vec<(String, String)>,
     /// Users with a perp position or perp cash.
     pub perp_exposed: Vec<String>,
+    /// `(user, token, wei)`: what portfolio-margin accounts have in the
+    /// lending pool, below zero when they borrowed it. They pay from there:
+    /// their spot balance of it is zero.
+    #[serde(default)]
+    pub supplied: Vec<(String, u16, i64)>,
 }
 
 /// The parts of one side of a fill in native's fills file that move balances.
@@ -444,6 +449,18 @@ impl Driver {
                 }
             }
         }
+        for (u, token, wei) in seed.spot.iter().flat_map(|s| &s.supplied) {
+            let id = uid(engine, u)?;
+            let checks = engine.accounts_mut().checks_mut();
+            let before = checks.spot.cell(id, *token);
+            checks.spot.moved_by(id, *token, i128::from(*wei));
+            // A debt has collateral behind it that we do not know: counting the
+            // debt alone left 43 blocks without the answer they had.
+            if let (Some(m), true) = (engine.hook_mut().margin_mut(), *wei > 0) {
+                let total = before.total.saturating_add(i128::from(*wei));
+                m.set_spot(id.0, u32::from(*token), total, before.hold);
+            }
+        }
         engine.accounts_mut().checks_mut().open.mark_over();
         Ok(driver)
     }
@@ -602,6 +619,11 @@ impl Driver {
         Some(out)
     }
 
+    /// Index and decimals of the token `name`.
+    pub(crate) fn token(&self, name: &str) -> Option<(u16, u32)> {
+        self.tokens.get(name).copied()
+    }
+
     /// Applies the block's credits (`true`) or its debits.
     fn apply(&self, engine: &mut Exec, credits: bool) {
         for e in &self.effects {
@@ -623,6 +645,21 @@ impl Driver {
                 _ => {}
             }
         }
+    }
+
+    /// After a block equal to native's, whose fills are the engine's own: what
+    /// its actions moved. A block that was not equal gets
+    /// [`Driver::settle`] and [`Driver::learn`].
+    pub(crate) fn settle_equal(
+        &mut self,
+        engine: &mut Exec,
+        actions: &[UserAction<'_>],
+        native: &[Value],
+    ) {
+        self.settle(engine, actions, native);
+        self.apply(engine, true);
+        self.apply(engine, false);
+        self.effects.clear();
     }
 
     /// [`Driver::mark`] without counting trigger orders.
