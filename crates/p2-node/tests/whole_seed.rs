@@ -514,13 +514,65 @@ fn next_after(e: &mut HlExecEngine, act: &Value) -> Value {
     r["response"]["data"]["statuses"][0]["resting"]["oid"].clone()
 }
 
-/// Recorded triggers all come in one of these groups, and native spends an
-/// oid on each of their legs.
+fn attached(tif: &str) -> Value {
+    let legs = [order(true, tif, None), trigger(CLOID), trigger(CLOID)];
+    orders(&legs, &json!("normalTpsl"))
+}
+
+/// The order rests, fills or is refused; its triggers wait for the fill, wait
+/// for their price, or never exist. Each leg that exists has an oid.
 #[test]
-fn a_grouped_order_spends_an_oid_per_leg() {
-    let plain = order(true, "Gtc", None);
-    let act = orders(&[plain, trigger(CLOID)], &json!("normalTpsl"));
+fn an_order_with_attached_triggers_is_answered_by_how_it_went() {
+    let filled = json!([{"filled":{"totalSz":"1.0","avgPx":"100.0","oid":6}},
+        "waitingForTrigger", "waitingForTrigger"]);
+    let rests = json!([{"resting":{"oid":5}}, "waitingForFill", "waitingForFill"]);
+    let none =
+        json!([{"error":"Order could not immediately match against any resting orders. asset=0"}]);
+    let sell = orders(&[order(false, "Gtc", None)], &json!("na"));
+    let next = orders(&[order(true, "Alo", None)], &json!("na"));
+    for (first, tif, want, after) in [
+        (None, "Gtc", rests, 8),
+        (Some(sell), "Ioc", filled.clone(), 9),
+        (None, "Ioc", none, 6),
+    ] {
+        let e = &mut seeded(&json!([]), 5);
+        let mut acts: Vec<_> = first.into_iter().map(|s| (B, s, refused())).collect();
+        acts.push((A, attached(tif), refused()));
+        let out = run(e, &block(11, &acts, &json!([])));
+        let want = ActionResult::Response(statuses("order", &want));
+        assert_eq!(out.results.last(), Some(&want), "{tif}");
+        let out = run(e, &block(12, &[(B, next.clone(), refused())], &json!([])));
+        let id = statuses("order", &json!([{"resting":{"oid":after}}]));
+        assert_eq!(out.results, [ActionResult::Response(id)], "{tif}");
+    }
+}
+
+/// Never recorded: a group whose first leg waits itself.
+#[test]
+fn a_group_of_another_form_has_no_answer_and_spends_an_oid_per_leg() {
+    let act = orders(&[trigger(CLOID), trigger(CLOID)], &json!("normalTpsl"));
     assert_eq!(next_after(&mut seeded(&json!([]), 5), &act), 7);
+}
+
+/// The app's market order: an IOC under another name.
+#[test]
+fn a_frontend_market_order_fills_and_never_rests() {
+    let sell = orders(&[order(false, "Gtc", None)], &json!("na"));
+    let mut buy = order(true, "FrontendMarket", None);
+    buy["s"] = "2".into();
+    let e = &mut seeded(&json!([]), 5);
+    let acts = [
+        (B, sell, refused()),
+        (A, orders(&[buy], &json!("na")), refused()),
+    ];
+    let out = run(e, &block(11, &acts, &json!([])));
+    let want = json!([{"filled":{"totalSz":"1.0","avgPx":"100.0","oid":6}}]);
+    assert_eq!(
+        out.results[1],
+        ActionResult::Response(statuses("order", &want))
+    );
+    let news = |d: &BookDiff| matches!(d.raw_book_diff, DiffKind::New { .. });
+    assert_eq!(out.book_diffs.iter().filter(|d| news(d)).count(), 1);
 }
 
 /// The waiting trigger has the last oid of its block, and native prints none

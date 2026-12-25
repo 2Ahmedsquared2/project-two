@@ -180,7 +180,7 @@ pub struct HlExecEngine {
     /// The oid counter when the last block began.
     block_start_oid: u64,
     /// Legs left undecided, by [`Undecided::name`], [`BUILDER_UNKNOWN`] or
-    /// [`GROUPED`].
+    /// [`UNMATCHED_GROUP`].
     undecided: BTreeMap<&'static str, u64>,
     /// Highest approved fee by (user, builder), in the unit of an order's `f`.
     /// A pair that is missing is unknown, not refused.
@@ -234,12 +234,14 @@ struct WaitingNews {
 
 /// Legs of orders whose builder fee no known approval covers.
 const BUILDER_UNKNOWN: &str = "builder-approval-unknown";
-/// Legs of orders in a take-profit and stop-loss group.
-const GROUPED: &str = "grouped-order";
+/// Legs of a take-profit and stop-loss group of a form not recorded.
+const UNMATCHED_GROUP: &str = "grouped-order";
 
 enum Plan {
     /// [`Ctx::Order`], or [`Ctx::Position`] for a `positionTpsl`.
     Order(User, Vec<OrderReq>, Ctx),
+    /// `normalTpsl`: an order and its triggers.
+    Group(User, Vec<OrderReq>),
     Cancel(User, Vec<CancelReq>, &'static str),
     /// `modify` (`false`) or `batchModify` (`true`).
     Modify(User, Vec<ModifyReq>, bool),
@@ -269,6 +271,10 @@ impl Plan {
             Plan::OidsOnly { legs, taker, .. } => hl_exec::UserAction::SpendOids {
                 legs: *legs,
                 taker: *taker,
+            },
+            Plan::Group(u, l) => hl_exec::UserAction::Group {
+                user: *u,
+                orders: l,
             },
             Plan::Order(u, l, _) => hl_exec::UserAction::Order {
                 user: *u,
@@ -761,6 +767,11 @@ impl HlExecEngine {
         };
         let waits = |o: &Value| o["t"].get("trigger").is_some();
         let position = group == Some("positionTpsl") && legs.iter().all(waits);
+        // An order that does not wait, then its triggers: 356 recorded.
+        let attached = group == Some("normalTpsl")
+            && legs
+                .split_first()
+                .is_some_and(|(o, l)| !waits(o) && !l.is_empty() && l.iter().all(waits));
         let mut out = Vec::with_capacity(legs.len());
         for o in legs {
             let read = self.leg(o, priority, Ctx::Order);
@@ -769,13 +780,16 @@ impl HlExecEngine {
                 None => return Plan::Unsupported,
             }
         }
-        let why = if grouped && !position {
-            GROUPED
+        let why = if grouped && !position && !attached {
+            UNMATCHED_GROUP
         } else if fee.is_some_and(|f| !self.builder_approved(a, user, &f)) {
             BUILDER_UNKNOWN
         } else {
-            let ctx = if position { Ctx::Position } else { Ctx::Order };
-            return Plan::Order(user, out, ctx);
+            return match (attached, position) {
+                (true, _) => Plan::Group(user, out),
+                (_, true) => Plan::Order(user, out, Ctx::Position),
+                _ => Plan::Order(user, out, Ctx::Order),
+            };
         };
         // A leg off the grid takes none.
         let spent = out.iter().filter(|l| l.pre_reject.is_none());
@@ -917,6 +931,9 @@ impl HlExecEngine {
             "Gtc" => Tif::Gtc,
             "Alo" => Tif::Alo,
             "Ioc" => Tif::Ioc,
+            // All 1,103 recorded: 1,009 filled and none rested, the rest
+            // refused with the texts of an IOC order.
+            "FrontendMarket" if matches!(ctx, Ctx::Order) => Tif::Ioc,
             _ => return None,
         };
         let on_grid = |s: &str, dec| match fixed(s, dec) {
@@ -1080,6 +1097,28 @@ impl HlExecEngine {
             }
             _ => None,
         }
+    }
+
+    /// What native says of an order with attached triggers (356 recorded): the
+    /// order's own status, and for each trigger that it waits for the order to
+    /// fill, or for its price once any of it has. A refused order stands alone.
+    fn group_json(&self, legs: &[OrderReq], st: &[OrderStatus]) -> Option<Value> {
+        let (leg, s) = legs.first().zip(st.first())?;
+        let mut all = vec![self.leg_json(Some(leg), leg.asset, *s, Ctx::Order)?];
+        if let OrderStatus::Placed { filled, .. } = s {
+            let text = if filled.0 > 0 {
+                "waitingForTrigger"
+            } else {
+                "waitingForFill"
+            };
+            for t in st.iter().skip(1) {
+                matches!(t, OrderStatus::Waiting { .. }).then(|| all.push(json!(text)))?;
+            }
+            if all.len() != legs.len() {
+                return None;
+            }
+        }
+        Some(json!({"status": "ok", "response": {"type": "order", "data": {"statuses": all}}}))
     }
 
     fn diff_json(&self, d: &hl_exec::BookDiff) -> Option<BookDiff> {
@@ -1759,6 +1798,7 @@ impl HlExecEngine {
                 Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_) | Plan::OidsOnly { .. } | Plan::Unsupported => None,
+                Plan::Group(_, legs) => self.group_json(legs, st),
                 Plan::Order(_, legs, ctx) => legs
                     .iter()
                     .zip(st)
