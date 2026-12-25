@@ -164,7 +164,9 @@ pub enum UserAction<'a> {
     /// once: per asset the smallest size worth enough, `None` without a price.
     /// Applied at the action's place in the block and answered unsupported:
     /// the action does more than this.
-    ReferencePrices(&'a [(Asset, Option<Sz>)]),
+    /// With them the prices an asset's mark is made of
+    /// ([`crate::margin::MarkInput`]), for the margin check.
+    ReferencePrices(&'a [(Asset, Option<Sz>)], &'a [crate::margin::MarkInput]),
     /// Orders without an answer that take their oids all the same.
     SpendOids {
         /// How many.
@@ -221,6 +223,9 @@ pub enum RejectReason {
     DuplicateOid,
     /// A level total would exceed `u64::MAX` lots.
     LevelOverflow,
+    /// Native's "Insufficient margin to place order." It has taken its oid
+    /// and one more (the oid model over recorded blocks: gap 2).
+    InsufficientMargin,
     /// The book storage is full (preallocated capacity reached).
     CapacityExhausted,
 }

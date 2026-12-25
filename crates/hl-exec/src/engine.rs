@@ -44,9 +44,9 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::account::{AccountCapacity, AccountRules, Accounts, AssetIx, UserId};
+use crate::account::{AccountCapacity, AccountRules, Accounts, AssetIx, StateCheck, UserId};
 use crate::book::{Book, BookError, NewOrder, OwnerTag, Restored, Taker};
-use crate::hook::{AccountHook, Rules, StateLeg};
+use crate::hook::{AccountHook, Rested, Rules, StateLeg};
 use crate::reduce_only::ReduceOnly;
 use crate::types::{
     ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, MinValue,
@@ -191,6 +191,9 @@ pub struct Engine<H = Rules> {
     ro: ReduceOnly,
     waiting: WaitingOrders,
     hook: H,
+    /// A TWAP slice is being placed: the margin rule was fitted to and
+    /// tested on the legs of signed actions only, so it does not see slices.
+    in_slice: bool,
     out: BlockOutcome,
     touched: Vec<u32>,
     touched_mark: Vec<bool>,
@@ -231,7 +234,7 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
             u8::from(modifies.iter().any(|m| taker(m.order.tif))) * 2
         }
         UserAction::SpendOids { taker, .. } => u8::from(taker) * 2,
-        UserAction::ReferencePrices(_) | UserAction::Noop | UserAction::Unsupported(_) => 0,
+        UserAction::ReferencePrices(..) | UserAction::Noop | UserAction::Unsupported(_) => 0,
     }
 }
 
@@ -248,7 +251,7 @@ impl Engine {
     /// An empty engine for `assets` (Hyperliquid asset indexes).
     #[must_use]
     pub fn new(assets: &[Asset], cap: Capacity, config: EngineConfig) -> Self {
-        Self::with_hook(assets, cap, config, Rules)
+        Self::with_hook(assets, cap, config, Rules::default())
     }
 
     /// Load the resting orders of an `l4Snapshots` (each side in the
@@ -361,6 +364,7 @@ impl<H: AccountHook> Engine<H> {
             block_start_oid: 0,
             config,
             hook,
+            in_slice: false,
             out,
         }
     }
@@ -531,6 +535,7 @@ impl<H: AccountHook> Engine<H> {
         self.touched.clear();
         self.cloid_journal.clear();
         self.accounts.begin();
+        self.hook.begin();
         self.ro.begin();
         self.waiting.begin();
         self.block_start_oid = self.next_oid;
@@ -561,7 +566,7 @@ impl<H: AccountHook> Engine<H> {
                 UserAction::Slice { .. }
                 | UserAction::Cancel { .. }
                 | UserAction::SpendOids { .. }
-                | UserAction::ReferencePrices(_)
+                | UserAction::ReferencePrices(..)
                 | UserAction::Noop
                 | UserAction::Unsupported(_) => {}
             }
@@ -585,7 +590,9 @@ impl<H: AccountHook> Engine<H> {
                     let who = self.signer(user);
                     let b = self.by_asset.get(&order.asset).map(|&b| ix(b));
                     let clear = b.and_then(|b| self.clear_sz[b].replace(Sz(0)));
+                    self.in_slice = true;
                     let s = self.place(who, order, block_time_ms);
+                    self.in_slice = false;
                     if let Some(b) = b {
                         self.clear_sz[b] = clear;
                     }
@@ -605,10 +612,17 @@ impl<H: AccountHook> Engine<H> {
                     }
                 }
                 UserAction::Noop => {}
-                UserAction::ReferencePrices(list) => {
+                UserAction::ReferencePrices(list, marks) => {
                     for &(asset, clear) in list {
                         if let Some(&b) = self.by_asset.get(&asset) {
                             self.clear_sz[ix(b)] = clear;
+                        }
+                    }
+                    for m in marks {
+                        if let Some(&b) = self.by_asset.get(&m.asset) {
+                            let book = &self.books[ix(b)];
+                            let (bid, ask) = (book.best(Side::Bid), book.best(Side::Ask));
+                            self.hook.mark(m, bid, ask);
                         }
                     }
                     unsupported = true;
@@ -710,12 +724,18 @@ impl<H: AccountHook> Engine<H> {
         o: &OrderReq,
     ) -> Result<OwnerTag, OrderStatus> {
         let uid = who.uid.ok_or(OrderStatus::Unsupported)?;
+        let b = &self.books[ix(book)];
         let leg = StateLeg {
             uid,
             book,
             order: o,
+            best_bid: b.best(Side::Bid),
+            best_ask: b.best(Side::Ask),
         };
         for c in self.config.rules.check_order {
+            if self.in_slice && c == StateCheck::PerpMargin {
+                continue;
+            }
             self.hook.check(c, &leg, &self.accounts)?;
         }
         Ok(OwnerTag {
@@ -772,7 +792,13 @@ impl<H: AccountHook> Engine<H> {
         };
         let tag = match self.admit_state(who, b, o) {
             Ok(t) => t,
-            Err(s) => return s,
+            Err(s) => {
+                if s == OrderStatus::Rejected(RejectReason::InsufficientMargin) {
+                    // Native's margin refusal spends a second oid.
+                    self.next_oid = self.next_oid.saturating_add(1);
+                }
+                return s;
+            }
         };
         let whole = room.is_some_and(|r| o.sz.0 >= r);
         let cut = OrderReq {
@@ -1103,10 +1129,19 @@ impl<H: AccountHook> Engine<H> {
 
     fn index_rest(&mut self, b: u32, slot: u32, user: User, cloid: Option<Cloid>, oid: Oid) {
         self.oids.insert(oid, (b, slot));
-        let n = self.books[ix(b)].raw_node(slot);
+        let book = &self.books[ix(b)];
+        let n = book.raw_node(slot);
         if n.reduce_only {
             self.ro.add(n.uid, b, n.side, oid);
         }
+        self.hook.rested(&Rested {
+            uid: n.uid,
+            asset: book.asset(),
+            oid,
+            side: n.side,
+            px: n.px,
+            sz: n.sz,
+        });
         if let Some(c) = cloid {
             let k = (b, user, c);
             let old = self.cloids.insert(k, oid);
@@ -1116,6 +1151,7 @@ impl<H: AccountHook> Engine<H> {
 
     fn unindex(&mut self, oid: Oid, user: User) {
         if let Some((b, slot)) = self.oids.remove(&oid) {
+            self.hook.gone(oid);
             let n = self.books[ix(b)].raw_node(slot);
             if n.reduce_only {
                 self.ro.remove(n.uid, b, n.side, oid);
@@ -1344,9 +1380,41 @@ impl<H: AccountHook> Engine<H> {
             };
         }
         self.accounts.undo();
+        self.hook.undo();
         self.ro.undo();
         self.waiting.undo();
         self.next_oid = self.block_start_oid;
+    }
+
+    /// What answers the account checks, for loading it and for the driver's
+    /// corrections.
+    pub fn hook_mut(&mut self) -> &mut H {
+        &mut self.hook
+    }
+
+    /// After a block whose answers were native's: gives the hook the block
+    /// again as a correction would, undone and then order by order from the
+    /// block's own diffs, so that it ends the same way after every block.
+    pub fn replay_hook(&mut self) {
+        self.hook.undo();
+        for d in &self.out.diffs {
+            match d.kind {
+                DiffKind::New { sz, .. } => {
+                    if let Some(uid) = self.accounts.lookup(&d.user) {
+                        self.hook.rested(&Rested {
+                            uid,
+                            asset: d.asset,
+                            oid: d.oid,
+                            side: d.side,
+                            px: d.px,
+                            sz,
+                        });
+                    }
+                }
+                DiffKind::Remove => self.hook.gone(d.oid),
+                DiffKind::Update { .. } => {}
+            }
+        }
     }
 
     /// What answers the account checks.

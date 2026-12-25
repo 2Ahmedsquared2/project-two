@@ -228,6 +228,8 @@ pub struct Margin {
     epoch: u32,
     on: bool,
     funding: bool,
+    /// Something happened that the state did not see: no answer any more.
+    blind: bool,
 }
 
 fn half_even(v: u128) -> u64 {
@@ -701,6 +703,11 @@ impl Margin {
         self.funding = true;
     }
 
+    /// The state missed what a block did: no leg gets an answer from here on.
+    pub fn lose_track(&mut self) {
+        self.blind = true;
+    }
+
     /// An asset's mark, 0 when there is none.
     #[must_use]
     pub fn mark(&self, asset: Asset) -> u64 {
@@ -715,7 +722,7 @@ impl Margin {
             return;
         };
         let n = usize::from(m.n).min(m.cands.len());
-        if n == 0 {
+        if n == 0 && m.main {
             return;
         }
         let last = if a.last != 0 { a.last } else { a.mark };
@@ -741,6 +748,9 @@ impl Margin {
         }
         c.sort_unstable();
         let k = c.len();
+        if k == 0 {
+            return;
+        }
         let mid = if k % 2 == 1 {
             half_even(c[k / 2])
         } else {
@@ -768,7 +778,7 @@ impl Margin {
         sz: u64,
         one_lot: bool,
     ) -> Option<Figures> {
-        let am = self.assets.get(&asset).filter(|a| a.known)?;
+        let am = self.assets.get(&asset).filter(|a| a.known && !self.blind)?;
         let a = self.users.get(&uid).filter(|a| a.followed)?;
         if a.mode == Mode::Portfolio || (self.funding && a.pos.iter().any(|x| x.1.s != 0)) {
             return None;

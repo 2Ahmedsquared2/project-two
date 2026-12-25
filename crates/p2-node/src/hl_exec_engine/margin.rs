@@ -1,0 +1,615 @@
+//! The driver's side of the margin rule ([`hl_exec::margin`]): loading the
+//! margin facts of native's state, the prices marks are made of, and what
+//! native's block says happened to the accounts.
+//!
+//! Our own answers stay in the margin state while a block runs. After it,
+//! [`HlExecEngine::learn_block`] puts native's in their place: its resting
+//! orders, its fills with their fees, and the transfers and leverage changes
+//! it accepted. Nothing of native's block is read before our answer to it.
+//! An account whose balance moved in a way that is not modelled is not
+//! followed any more, and its legs get no answer.
+
+use std::collections::HashMap;
+
+use hl_exec::hook::Rules;
+use hl_exec::margin::{Margin, MarkInput, Mode, Pos, Purse};
+use hl_exec::{Asset, Side};
+use serde_json::Value;
+
+use super::{lots_of, parse_fixed, parse_user, AssetGrid, HlExecEngine};
+use crate::accounts::{MarginSeed, NativeFill};
+use crate::replay::ReplayBlock;
+
+/// Decimals of a dollar amount in millionths.
+const MICRO: u32 = 6;
+/// Decimals a mark candidate keeps below the price grid
+/// ([`hl_exec::margin::MARK_SCALE`]).
+const BELOW_GRID: u32 = 6;
+const HOUR_MS: u64 = 3_600_000;
+/// The USDC token.
+const USDC: u32 = 0;
+
+/// Actions that move spot balances only: nothing to a standard account.
+const SPOT_ONLY: [&str; 6] = [
+    "spotSend",
+    "claimRewards",
+    "cDeposit",
+    "cWithdraw",
+    "subAccountSpotTransfer",
+    "userOutcome",
+];
+/// Actions that move money in ways that are not modelled.
+const NOT_MODELLED: [&str; 3] = ["vaultTransfer", "withdraw3", "borrowLend"];
+/// Transfers that are modelled, unless a multi-sig sends them.
+const MODELLED: [&str; 6] = [
+    "sendAsset",
+    "agentSendAsset",
+    "usdSend",
+    "usdClassTransfer",
+    "subAccountTransfer",
+    "NetChildVaultPositionsAction",
+];
+/// Bridge and paid actions: the tested model ignored them (about 250 in
+/// 7,000 blocks); until their effect is tested, whoever they name is not
+/// followed any more.
+const NAMED_LOSE: [&str; 7] = [
+    "l1ValidatorVoteBridgeDeposit",
+    "VoteEthDepositAction",
+    "VoteEthFinalizedWithdrawalAction",
+    "ValidatorSignWithdrawalAction",
+    "sendToEvmWithData",
+    "gossipPriorityBid",
+    "reserveRequestWeight",
+];
+
+/// What the driver keeps for the margin rule.
+#[derive(Debug, Default)]
+pub(super) struct Driver {
+    /// Dex index by the name coins carry before the colon.
+    dexes: HashMap<String, u32>,
+    /// The last block was followed by [`HlExecEngine::learn_block`].
+    learned: bool,
+    /// A block ran.
+    ran: bool,
+    /// The hour of the last block's time.
+    hour: Option<u64>,
+}
+
+/// One thing native's block did to an account.
+#[derive(Clone, Debug)]
+enum Op {
+    Traded(Asset, u64),
+    Fill {
+        uid: u32,
+        asset: Asset,
+        buy: bool,
+        px: u64,
+        sz: u64,
+        fee: i128,
+    },
+    Lose(u32),
+    /// Not followed any more if its spot balance is part of its margin.
+    LoseShared(u32),
+    Leverage(u32, Asset, u32, bool),
+    Isolated(u32, Asset, i128),
+    Pay(u32, Purse, i128),
+    /// Child vaults whose positions were netted on these assets.
+    Netting(Vec<u32>, Vec<Asset>),
+}
+
+/// The dex of a perp asset index.
+fn dex_of(asset: Asset) -> Option<u32> {
+    match asset {
+        0..=9_999 => Some(0),
+        100_000..=99_999_999 => Some((asset - 100_000) / 10_000),
+        _ => None,
+    }
+}
+
+/// A plain decimal times `10^dec`; digits past that are dropped.
+fn scaled(s: &str, dec: u32) -> Option<i128> {
+    let (neg, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let (int, frac) = s.split_once('.').unwrap_or((s, ""));
+    let plain = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if (int.is_empty() && frac.is_empty()) || !plain(int) || !plain(frac) {
+        return None;
+    }
+    let dec = usize::try_from(dec).ok()?;
+    let zeros = std::iter::repeat(b'0');
+    let mut v: i128 = 0;
+    for b in int.bytes().chain(frac.bytes().chain(zeros).take(dec)) {
+        v = v.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+    }
+    Some(if neg { -v } else { v })
+}
+
+fn mode_of(s: &str) -> Option<Mode> {
+    match s {
+        "i" => Some(Mode::Standard),
+        "u" => Some(Mode::Unified),
+        "p" => Some(Mode::Portfolio),
+        _ => None,
+    }
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// The value `name` has in a list of `[name, value]` pairs.
+fn named<'a>(pairs: &'a Value, name: &str) -> Option<&'a str> {
+    let hit = |p: &&Value| p.get(0).and_then(Value::as_str) == Some(name);
+    let pair = pairs.as_array()?.iter().find(hit)?;
+    pair.get(1)?.as_str()
+}
+
+impl HlExecEngine {
+    fn perp_by_coin(&self, coin: &str) -> Option<&AssetGrid> {
+        self.grid_by_coin(coin).filter(|g| g.is_perp())
+    }
+
+    fn uid(&self, addr: &str) -> Option<u32> {
+        let user = parse_user(addr)?;
+        self.inner.accounts().lookup(&user).map(|u| u.0)
+    }
+
+    /// Loads the margin facts of native's state at the snapshot's height;
+    /// from here on perp legs are checked for margin. Call it after the
+    /// snapshot's orders are in the books.
+    ///
+    /// # Errors
+    /// An address that does not parse or a mode that is not known.
+    pub(super) fn seed_margin(&mut self, seed: &MarginSeed) -> Result<(), String> {
+        let mut m = Margin::new(seed.dexes.clone());
+        let mut dexes = HashMap::new();
+        for g in self.grids.iter().filter(|g| g.is_perp()) {
+            let Some(dex) = dex_of(g.asset) else {
+                continue;
+            };
+            m.add_asset(g.asset, dex);
+            if let Some((name, _)) = g.coin.split_once(':') {
+                dexes.insert(name.to_owned(), dex);
+            }
+        }
+        for (coin, mark, last, lev, iso_only) in &seed.assets {
+            if let Some(g) = self.perp_by_coin(coin) {
+                m.set_asset(g.asset, *mark, *last, *lev, *iso_only);
+            }
+        }
+        let mut ids = HashMap::new();
+        for (user, mode) in &seed.users {
+            let addr = parse_user(user).ok_or("a margin user's address does not parse")?;
+            let mode = mode_of(mode).ok_or_else(|| format!("unknown account mode {mode}"))?;
+            let uid = self.inner.accounts_mut().user_id(addr);
+            let uid = uid.map_err(|_| "no room for a user")?.0;
+            m.add_user(uid, mode);
+            ids.insert(user.as_str(), uid);
+        }
+        for (user, dex, micro) in &seed.cash {
+            if let Some(&uid) = ids.get(user.as_str()) {
+                m.set_cash(uid, *dex, i128::from(*micro));
+            }
+        }
+        for (user, token, total, hold) in &seed.spot {
+            if let Some(&uid) = ids.get(user.as_str()) {
+                m.set_spot(uid, *token, i128::from(*total), i128::from(*hold));
+            }
+        }
+        for (user, coin, s, lev, iso, iu) in &seed.positions {
+            let Some(&uid) = ids.get(user.as_str()) else {
+                continue;
+            };
+            // A position on an asset we have no grid for: its value is unknown.
+            let Some(g) = self.perp_by_coin(coin) else {
+                m.unfollow(uid);
+                continue;
+            };
+            let p = Pos {
+                s: *s,
+                lev: (*lev).max(1),
+                iso: *iso,
+                iu: i128::from(*iu),
+            };
+            m.set_position(uid, g.asset, p);
+        }
+        for (user, coin, bid_ntl, ask_ntl, bid_sz, ask_sz, reserved) in &seed.tracker {
+            let Some(&uid) = ids.get(user.as_str()) else {
+                continue;
+            };
+            let Some(g) = self.perp_by_coin(coin) else {
+                m.unfollow(uid);
+                continue;
+            };
+            let ntl = [i128::from(*bid_ntl), i128::from(*ask_ntl)];
+            let sz = [i128::from(*bid_sz), i128::from(*ask_sz)];
+            m.set_entry(uid, g.asset, ntl, sz, i128::from(*reserved));
+        }
+        let tracked: HashMap<u64, i64> = seed.tracked.iter().copied().collect();
+        for book in self.inner.books() {
+            if dex_of(book.asset()).is_none() {
+                continue;
+            }
+            for side in [Side::Bid, Side::Ask] {
+                for px in book.levels(side) {
+                    for n in book.queue(side, px) {
+                        let Some(uid) = self.inner.accounts().lookup(&n.user) else {
+                            continue;
+                        };
+                        let rests = i64::try_from(n.sz.0).unwrap_or(i64::MAX);
+                        let lots = tracked.get(&n.oid.0).copied().unwrap_or(rests);
+                        m.seed_order(uid.0, book.asset(), n.oid.0, side, px.0, i128::from(lots));
+                    }
+                }
+            }
+        }
+        *self.inner.hook_mut() = Rules::with_margin(m);
+        self.margin = Driver {
+            dexes,
+            ..Driver::default()
+        };
+        Ok(())
+    }
+
+    /// Before a block runs. A block that was not followed by
+    /// [`HlExecEngine::learn_block`] left our own answers in the state, and a
+    /// new hour settled funding: both end the answers they touch.
+    pub(super) fn margin_begin(&mut self, ms: u64) {
+        let hour = ms / HOUR_MS;
+        let lost = self.margin.ran && !self.margin.learned;
+        let funded = self.margin.hour.is_some_and(|h| h != hour);
+        self.margin.hour = Some(hour);
+        self.margin.ran = true;
+        self.margin.learned = false;
+        if let Some(m) = self.inner.hook_mut().margin_mut() {
+            if lost {
+                m.lose_track();
+            }
+            if funded {
+                m.funding_settled();
+            }
+        }
+    }
+
+    fn mark_input<'a>(
+        g: &AssetGrid,
+        texts: impl Iterator<Item = &'a str>,
+        main: bool,
+    ) -> Option<MarkInput> {
+        let mut cands = [0u128; 8];
+        let mut n = 0u8;
+        for t in texts {
+            let v = scaled(t, g.px_decimals.checked_add(BELOW_GRID)?)?;
+            *cands.get_mut(usize::from(n))? = u128::try_from(v).ok()?;
+            n += 1;
+        }
+        Some(MarkInput {
+            asset: g.asset,
+            cands,
+            n,
+            main,
+        })
+    }
+
+    /// The prices a `SetGlobalAction` gives for main-dex marks: the second
+    /// of each pair in `pxs`, and the asset's `externalPerpPxs` if it has one.
+    pub(super) fn global_marks(&self, v: &Value) -> Vec<MarkInput> {
+        if self.inner.hook().margin().is_none() {
+            return Vec::new();
+        }
+        let ext = v.get("externalPerpPxs");
+        let perps = self.grids.iter().filter(|g| g.asset < 10_000);
+        let one = |g: &AssetGrid| {
+            let pair = v.get("pxs")?.get(usize::try_from(g.asset).ok()?)?;
+            let first = pair.get(1)?.as_str()?;
+            let more = ext.and_then(|e| named(e, &g.coin));
+            Self::mark_input(g, std::iter::once(first).chain(more), true)
+        };
+        perps.filter_map(one).collect()
+    }
+
+    /// The prices a `perpDeploy` `setOracle` gives for a builder dex's marks:
+    /// for each coin in `oraclePxs` its value in every list of `markPxs`.
+    /// `None`: the action sets no oracle.
+    pub(super) fn oracle_marks(&self, v: &Value) -> Option<Vec<MarkInput>> {
+        let set = v.get("setOracle")?;
+        self.inner.hook().margin()?;
+        let lists = set.get("markPxs").and_then(Value::as_array);
+        let coins = set.get("oraclePxs").and_then(Value::as_array);
+        let one = |pair: &Value| {
+            let coin = pair.get(0)?.as_str()?;
+            let g = self.perp_by_coin(coin)?;
+            let given = lists.into_iter().flatten().filter_map(|l| named(l, coin));
+            Self::mark_input(g, given, false)
+        };
+        Some(coins.into_iter().flatten().filter_map(one).collect())
+    }
+
+    /// After a block and its correction, if it needed one (`corrected`):
+    /// puts what native's block did in the place of our own answers.
+    /// `fills`: native's, in order; without them nothing can be answered
+    /// from here on.
+    pub fn learn_block(&mut self, b: &ReplayBlock, fills: Option<&[NativeFill]>, corrected: bool) {
+        if self.inner.hook().margin().is_none() {
+            return;
+        }
+        self.margin.learned = true;
+        if !corrected {
+            self.inner.replay_hook();
+        }
+        let mut ops = Vec::new();
+        for f in fills.unwrap_or(&[]) {
+            self.fill_ops(f, &mut ops);
+        }
+        let acts = b.user_actions();
+        for (a, res) in acts.iter().zip(b.native_responses()) {
+            if res.get("status").and_then(Value::as_str) == Some("ok") {
+                let who = a.vault_address.or(a.user);
+                self.action_ops(a.action_type, a.action, who, false, &mut ops);
+            }
+        }
+        let Some(m) = self.inner.hook_mut().margin_mut() else {
+            return;
+        };
+        if fills.is_none() {
+            m.lose_track();
+        }
+        for op in ops {
+            match op {
+                Op::Traded(asset, px) => m.traded(asset, px),
+                Op::Fill {
+                    uid,
+                    asset,
+                    buy,
+                    px,
+                    sz,
+                    fee,
+                } => m.fill(uid, asset, buy, px, sz, fee),
+                Op::Lose(uid) => m.unfollow(uid),
+                Op::LoseShared(uid) => {
+                    if m.mode(uid) != Some(Mode::Standard) {
+                        m.unfollow(uid);
+                    }
+                }
+                Op::Leverage(uid, asset, lev, cross) => m.leverage(uid, asset, lev, cross),
+                Op::Isolated(uid, asset, ntli) => m.isolated_margin(uid, asset, ntli),
+                Op::Pay(uid, purse, micro) => m.pay(uid, purse, micro),
+                Op::Netting(kids, assets) => {
+                    // Netting itself was never seen to change a position.
+                    let sign = |k: u32, a: Asset| m.position(k, a).map_or(0, |p| p.s.signum());
+                    let opposite = assets.iter().any(|&a| {
+                        kids.iter().any(|&k| sign(k, a) > 0) && kids.iter().any(|&k| sign(k, a) < 0)
+                    });
+                    if opposite {
+                        kids.iter().for_each(|&k| m.unfollow(k));
+                    }
+                }
+            }
+        }
+    }
+
+    /// One side of one of native's fills. The fee is native's own.
+    fn fill_ops(&self, f: &NativeFill, ops: &mut Vec<Op>) {
+        let Some(g) = self.grid_by_coin(&f.coin) else {
+            ops.extend(self.uid(&f.user).map(Op::Lose));
+            return;
+        };
+        if !g.is_perp() {
+            return;
+        }
+        let uid = self.uid(&f.user);
+        let read = parse_fixed(&f.px, g.px_decimals)
+            .zip(lots_of(&f.sz, g))
+            .zip(f.fee.as_deref().and_then(|t| scaled(t, MICRO)));
+        let Some(((px, sz), fee)) = read else {
+            ops.extend(uid.map(Op::Lose));
+            return;
+        };
+        ops.push(Op::Traded(g.asset, px));
+        if let Some(uid) = uid {
+            ops.push(Op::Fill {
+                uid,
+                asset: g.asset,
+                buy: f.side == "B",
+                px,
+                sz,
+                fee,
+            });
+        }
+        if let Some(l) = &f.liquidation {
+            // What a liquidation does to the account is not modelled.
+            let hit = text(l, "liquidatedUser").and_then(|u| self.uid(u));
+            ops.extend(hit.or(uid).map(Op::Lose));
+        }
+    }
+
+    /// Everyone an action names as a party.
+    fn parties(&self, x: &Value, who: Option<&str>) -> Vec<u32> {
+        let named = [
+            "destination",
+            "subAccountUser",
+            "vaultAddress",
+            "fromSubAccount",
+        ];
+        let named = named.iter().filter_map(|k| text(x, k));
+        let kids = x.get("childVaultAddresses").and_then(Value::as_array);
+        let kids = kids.into_iter().flatten().filter_map(Value::as_str);
+        let all = who.into_iter().chain(named).chain(kids);
+        all.filter_map(|a| self.uid(a)).collect()
+    }
+
+    /// Every account whose address is anywhere in `x`.
+    fn mentioned(&self, x: &Value, out: &mut Vec<u32>) {
+        match x {
+            Value::String(s) => out.extend(self.uid(s)),
+            Value::Array(l) => l.iter().for_each(|v| self.mentioned(v, out)),
+            Value::Object(o) => o.values().for_each(|v| self.mentioned(v, out)),
+            _ => {}
+        }
+    }
+
+    fn purse(&self, name: &str) -> Option<Purse> {
+        let margin = self.inner.hook().margin()?;
+        let dex = match name {
+            "spot" => return Some(Purse::Spot(USDC)),
+            "" => 0,
+            _ => *self.margin.dexes.get(name)?,
+        };
+        (margin.collateral(dex) == Some(USDC)).then_some(Purse::Dex(dex))
+    }
+
+    /// The ops of a transfer whose effect is modelled; `None` when it does
+    /// not read as one.
+    fn transfer(&self, ty: &str, x: &Value, who: u32) -> Option<Vec<Op>> {
+        let amount = || scaled(x.get("amount")?.as_str()?, MICRO).filter(|a| *a >= 0);
+        let to = |key: &str| text(x, key).and_then(|a| self.uid(a));
+        let main = Purse::Dex(0);
+        Some(match ty {
+            "sendAsset" | "agentSendAsset" => {
+                let from = text(x, "fromSubAccount").map_or(Some(who), |a| self.uid(a));
+                let dst = to("destination");
+                let token = x.get("token")?.as_str()?.split(':').next()?;
+                if token != "USDC" {
+                    let both = from.into_iter().chain(dst);
+                    return Some(both.map(Op::LoseShared).collect());
+                }
+                let src = self.purse(x.get("sourceDex")?.as_str()?)?;
+                let into = self.purse(x.get("destinationDex")?.as_str()?)?;
+                let amt = amount()?;
+                let out = from.map(|u| Op::Pay(u, src, -amt));
+                out.into_iter()
+                    .chain(dst.map(|u| Op::Pay(u, into, amt)))
+                    .collect()
+            }
+            "usdSend" => {
+                let amt = amount()?;
+                let dst = to("destination").map(|u| Op::Pay(u, main, amt));
+                std::iter::once(Op::Pay(who, main, -amt))
+                    .chain(dst)
+                    .collect()
+            }
+            "usdClassTransfer" => {
+                let amt = amount()?;
+                let amt = if x.get("toPerp")?.as_bool()? {
+                    amt
+                } else {
+                    -amt
+                };
+                vec![
+                    Op::Pay(who, main, amt),
+                    Op::Pay(who, Purse::Spot(USDC), -amt),
+                ]
+            }
+            "subAccountTransfer" => {
+                let amt = i128::from(x.get("usd")?.as_u64()?);
+                let amt = if x.get("isDeposit")?.as_bool()? {
+                    amt
+                } else {
+                    -amt
+                };
+                let sub = to("subAccountUser").map(|u| Op::Pay(u, main, amt));
+                std::iter::once(Op::Pay(who, main, -amt))
+                    .chain(sub)
+                    .collect()
+            }
+            "NetChildVaultPositionsAction" => {
+                let kids = x.get("childVaultAddresses")?.as_array()?;
+                let kids = kids.iter().filter_map(Value::as_str);
+                let assets = x.get("assets")?.as_array()?.iter();
+                let assets = assets.filter_map(|a| u32::try_from(a.as_u64()?).ok());
+                vec![Op::Netting(
+                    kids.filter_map(|k| self.uid(k)).collect(),
+                    assets.collect(),
+                )]
+            }
+            _ => return None,
+        })
+    }
+
+    /// What an action native accepted does to the accounts. `multi`: a
+    /// multi-sig sent it, for which no transfer is modelled.
+    fn action_ops(&self, ty: &str, x: &Value, who: Option<&str>, multi: bool, ops: &mut Vec<Op>) {
+        let me = who.and_then(|w| self.uid(w));
+        let lose = |ops: &mut Vec<Op>| ops.extend(self.parties(x, who).into_iter().map(Op::Lose));
+        let perp = || {
+            let a = u32::try_from(x.get("asset")?.as_u64()?).ok()?;
+            self.grid(a).filter(|g| g.is_perp()).map(|g| g.asset)
+        };
+        match ty {
+            "multiSig" if !multi => {
+                let p = &x["payload"];
+                let inner = &p["action"];
+                let ty = inner.get("type").and_then(Value::as_str).unwrap_or("");
+                self.action_ops(ty, inner, text(p, "multiSigUser"), true, ops);
+            }
+            "updateLeverage" => {
+                let lev = x.get("leverage").and_then(Value::as_u64);
+                let lev = lev.and_then(|l| u32::try_from(l).ok());
+                let cross = x.get("isCross").and_then(Value::as_bool);
+                match (me, perp(), lev, cross) {
+                    (Some(u), Some(a), Some(l), Some(c)) => ops.push(Op::Leverage(u, a, l, c)),
+                    _ => ops.extend(me.map(Op::Lose)),
+                }
+            }
+            "updateIsolatedMargin" => {
+                let ntli = x.get("ntli").and_then(Value::as_i64);
+                match (me, perp(), ntli) {
+                    (Some(u), Some(a), Some(n)) => ops.push(Op::Isolated(u, a, i128::from(n))),
+                    _ => ops.extend(me.map(Op::Lose)),
+                }
+            }
+            "userSetAbstraction" | "agentSetAbstraction" => ops.extend(me.map(Op::Lose)),
+            _ if MODELLED.contains(&ty) && !multi => {
+                match me.and_then(|u| self.transfer(ty, x, u)) {
+                    Some(mut moves) => ops.append(&mut moves),
+                    None => lose(ops),
+                }
+            }
+            _ if SPOT_ONLY.contains(&ty) && !multi => {
+                let named = ["destination", "subAccountUser"];
+                let named = named.iter().filter_map(|k| text(x, k));
+                let all = who.into_iter().chain(named);
+                ops.extend(all.filter_map(|a| self.uid(a)).map(Op::LoseShared));
+            }
+            _ if NOT_MODELLED.contains(&ty)
+                || SPOT_ONLY.contains(&ty)
+                || MODELLED.contains(&ty) =>
+            {
+                lose(ops);
+            }
+            _ if NAMED_LOSE.contains(&ty) => {
+                let mut all: Vec<u32> = me.into_iter().collect();
+                self.mentioned(x, &mut all);
+                ops.extend(all.into_iter().map(Op::Lose));
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimals_scale_exactly_and_drop_what_is_below() {
+        assert_eq!(scaled("1.5", 6), Some(1_500_000));
+        assert_eq!(scaled("-0.0000019", 6), Some(-1));
+        assert_eq!(scaled("12", 0), Some(12));
+        assert_eq!(scaled(".5", 1), Some(5));
+        assert_eq!(scaled("1e3", 6), None);
+        assert_eq!(scaled("", 6), None);
+        assert_eq!(scaled("-", 6), None);
+    }
+
+    #[test]
+    fn perp_assets_name_their_dex() {
+        assert_eq!(dex_of(3), Some(0));
+        assert_eq!(dex_of(110_004), Some(1));
+        assert_eq!(dex_of(230_000), Some(13));
+        assert_eq!(dex_of(10_107), None);
+        assert_eq!(dex_of(100_000_005), None);
+    }
+}
