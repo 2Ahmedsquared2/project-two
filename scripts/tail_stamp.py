@@ -21,7 +21,8 @@ only: it opens the node's files for reading and never writes to them.
 --dir is the directory that holds the date names; with --batch-by-block the
 node writes node_order_statuses_by_block/hourly instead. Warnings, the path of
 each file it opens and the final counters go to stderr. Exit codes: 0 ok, 1
-nothing was followed or the disk got too full, 2 refused.
+nothing was followed or the disk got too full, 2 refused. The options and
+counters are listed in docs/LATENCY_PROBE.md.
 
 Both stamps come from the same host, so a difference of two monotonic stamps
 (join_mempool.py) does not depend on any clock sync. Wall time is there to
