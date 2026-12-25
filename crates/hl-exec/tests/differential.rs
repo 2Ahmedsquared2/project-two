@@ -309,7 +309,16 @@ fn run(acts: &[Act]) -> Result<(), String> {
                 );
                 let st = out.statuses_of(0)[0];
                 let live = rb.get(r::Oid(oid.0)).is_some();
-                if live && sz == 0 {
+                let flips = rb
+                    .get(r::Oid(oid.0))
+                    .is_some_and(|o| o.side != rside(side(bid)));
+                if flips {
+                    // Native's rule, which the reference book does not have.
+                    let want = OrderStatus::Rejected(RejectReason::ModifyChangesOrder);
+                    if st != want || e.next_oid() != before {
+                        return Err(format!("act {i} {a:?}: ours {st:?} for the other side"));
+                    }
+                } else if live && sz == 0 {
                     // `Book::modify` takes a leg its caller has checked, as
                     // book-check's replay does. A refused one changes nothing:
                     // the books are compared below.

@@ -17,7 +17,8 @@
 //!   (§5.2) and the oids used here are synthetic ([`OidRule`]);
 //! - `modify`/`batchModify` = cancel old + place new with a new oid
 //!   (INFERENCE, §1.1); the new order is placed even when the old one is not
-//!   found;
+//!   found; a modify to the other side changes nothing (mainnet blocks
+//!   1232430001..=1232440000: 71 of 71 were refused and the old order stayed);
 //! - a leg whose price or size breaks the tick/lot rule is rejected
 //!   (INFERENCE: observed in successful txs, so presumably a per-order error);
 //! - reduce-only legs are placed like any other (UNVERIFIED clipping, §2.3;
@@ -363,6 +364,12 @@ impl Replayer {
         };
         if old.is_none() {
             self.stats.modify_old_unresolved += 1;
+        }
+        let side = if m.order.b { Side::Bid } else { Side::Ask };
+        let was = old.and_then(|(a, oid)| Some(self.books.get(&a)?.get(oid)?.side));
+        if was.is_some_and(|w| w != side) {
+            self.stats.legs_book_rejected += 1;
+            return;
         }
         self.place_leg(owner, &m.order, old);
     }

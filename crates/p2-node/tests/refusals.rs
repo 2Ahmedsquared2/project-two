@@ -241,6 +241,21 @@ fn cases_with_no_recorded_answer_stay_unsupported() {
     assert_eq!(run(&mut e, Some(A), &cancel).1.len(), 1);
 }
 
+/// Recorded on `batchModify` as (new side, old side): the old order stays.
+#[test]
+fn a_modify_to_the_other_side_is_refused() {
+    let mut e = engine();
+    let rest = order(&[leg(0, true, "47845", "0.001", "Alo")]);
+    let oid = run(&mut e, Some(A), &rest).1[0].oid;
+    let sell = batch(oid, &leg(0, false, "47900", "0.001", "Alo"));
+    let (r, d) = run(&mut e, Some(A), &sell);
+    let text = "Attempted to modify to invalid new order";
+    assert_eq!(r, statuses(&json!([{ "error": text }])));
+    assert_eq!(d, []);
+    let cancel = json!({"type":"cancel","cancels":[{"a":0,"o":oid}]});
+    assert_eq!(run(&mut e, Some(A), &cancel).1.len(), 1);
+}
+
 const PREFIX: &str = "Error placing new order during modify: ";
 
 /// `Order must have minimum value of $10.`, limit price times size.

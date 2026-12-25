@@ -1755,8 +1755,9 @@ impl<H: AccountHook> Engine<H> {
     /// - `Unsupported` (reduce-only, trigger): cancelled, because native
     ///   accepts nearly all of these. That it also cancels when a reduce-only
     ///   order would increase the position is a guess.
-    /// - stays, and native refuses: a modify that changes the reduce-only
-    ///   flag (proven, 37 / 1). The answer here is `Unsupported`.
+    /// - stays, and native refuses: a modify that changes the side or the
+    ///   reduce-only flag. Blocks 1232430001..=1232440000: 83 of 83 legs of a
+    ///   known old order (71 side, 12 flag), and none of 167,977 that keep both.
     fn modify(&mut self, who: Signer, m: &ModifyReq, now: u64) -> OrderStatus {
         if !self.by_asset.contains_key(&m.order.asset) {
             self.no_oid(m.order.oid_hint);
@@ -1772,9 +1773,10 @@ impl<H: AccountHook> Engine<H> {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Rejected(RejectReason::ModifyUnknownOrder);
         };
-        if self.books[ix(b)].raw_node(slot).reduce_only != m.order.reduce_only {
+        let old = self.books[ix(b)].raw_node(slot);
+        if old.side != m.order.side || old.reduce_only != m.order.reduce_only {
             self.no_oid(m.order.oid_hint);
-            return OrderStatus::Unsupported;
+            return OrderStatus::Rejected(RejectReason::ModifyChangesOrder);
         }
         let admitted = self.admit(&m.order);
         if !matches!(admitted, Err(NotAdmitted::Refused(_))) {

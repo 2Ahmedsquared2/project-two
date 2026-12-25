@@ -239,6 +239,9 @@ pub enum RejectReason {
     /// Modify of an order that is not resting: native's "Cannot modify
     /// canceled or filled order"; nothing is placed.
     ModifyUnknownOrder,
+    /// Modify to the other side or the other reduce-only flag: native's
+    /// "Attempted to modify to invalid new order"; the old order stays.
+    ModifyChangesOrder,
     /// Asset not in the engine's table.
     UnknownAsset,
     /// The order's oid (hint) is already resting.
