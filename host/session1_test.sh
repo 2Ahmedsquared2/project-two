@@ -1719,4 +1719,14 @@ for a in "" "--only 2"; do
   n="$(grep -c '^tune --undo$' "$work/s1/calls")"; [ "$n" = "$([ -z "$a" ] && echo 1 || echo 0)" ] && ok "S1: the tune is put back only when the session ends there ($a)" || bad "S1: the tune is put back only when the session ends there ($a): $n"
 done
 
+# S6: with a bad signature of hl-visor the hl-node on the disk is not run at all.
+node_home s6; sed -i.bak '1a\
+echo "ran $*" >> "$HOME/node-calls"
+' "$work/s6/hl-node"
+out="$(fn "$work/s6" preflight)"; expect "S6: with a good signature the preflight runs hl-node" 0 $? "ran .*compute-l4-snapshots" "$out$(cat "$work/s6/node-calls")"
+rm "$work/s6/node-calls"; : > "$work/s6/bad-sig"
+out="$(fn "$work/s6" preflight)"; pf_refuses "S6: a bad signature" "signature" "$out" $?
+[ ! -e "$work/s6/node-calls" ] && ok "S6: and hl-node is not run" || bad "S6: and hl-node is not run: $(cat "$work/s6/node-calls")"
+expect "S6: what was left out is named" 0 0 "not checked: compute-l4-snapshots" "$out"
+
 exit "$fail"

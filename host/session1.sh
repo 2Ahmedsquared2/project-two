@@ -706,9 +706,9 @@ preflight() {
   pf_clock
   pf_timer
   pf_boot_unit
-  pf_binary
+  if ((SIGNED == 1)); then pf_binary; else pf_skip "hl-node --version and --help: nothing is run while the signature of hl-visor fails"; fi
   pf_native_times
-  pf_states
+  if ((SIGNED == 1)); then pf_states; else pf_skip "compute-l4-snapshots: not run for the same reason"; fi
   if ((PF_FAILED == 1)); then
     say "PREFLIGHT FAILED: native was not started and there is nothing to pack. The machine is on and billed: fix the lines above, or have the aws agent stop it."
     exit 2
@@ -756,9 +756,11 @@ visor_signed() { # the check of docs/NODE_SETUP.md; prints what gpg says. A good
     return 1
   fi
 }
+SIGNED=0 # 1 = pf_visor found a good signature: only then does the preflight run the hl-node that the visor left on the disk
 pf_visor() {
   local said
-  if said="$(visor_signed)"; then pf_ok "signature of $VISOR: $(grep -m1 'Good signature' <<< "$said" || true)"
+  SIGNED=0
+  if said="$(visor_signed)"; then SIGNED=1; pf_ok "signature of $VISOR: $(grep -m1 'Good signature' <<< "$said" || true)"
   else pf_fail "signature of $VISOR against $VISOR.asc: $(tail -n1 <<< "$said") (Install section of docs/NODE_SETUP.md: hl-visor.asc next to it, pub_key.asc imported by this user)"; fi
 }
 pf_files() {
