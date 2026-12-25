@@ -457,7 +457,14 @@ impl SpotBalances {
     /// most 0.86% of what the side got, in the token it got (on an outcome
     /// market always in the quote token). Only makers got rebates (361),
     /// all of 0.003%.
-    fn owe_fee(&mut self, uid: UserId, market: Market, side: Side, f: &Fill, maker: bool) {
+    fn owe_fee(
+        &mut self,
+        uid: UserId,
+        market: Market,
+        side: Side,
+        (paid, sz): (u128, Sz),
+        maker: bool,
+    ) {
         let Market::Pair {
             base,
             quote,
@@ -467,8 +474,8 @@ impl SpotBalances {
         else {
             return;
         };
-        let paid = i128::try_from(u128::from(f.px.0) * u128::from(f.sz.0));
-        let (Ok(paid), Some(lots)) = (paid, amount(u128::from(base_wei), f.sz.0)) else {
+        let lots = amount(u128::from(base_wei), sz.0);
+        let (Ok(paid), Some(lots)) = (i128::try_from(paid), lots) else {
             self.flag(uid, |f| f.broken = true);
             return;
         };
@@ -512,10 +519,12 @@ impl SpotBalances {
     }
 
     /// A fill of the engine's own: both sides trade, the maker's hold goes
-    /// with what filled, and native's fee is owed by both.
+    /// with what filled, and native's fee is owed by both. Each side trades
+    /// on its own book at its own price: on an outcome market the maker may
+    /// rest on the partner book.
     pub(crate) fn own_fill(
         &mut self,
-        book: Option<u32>,
+        (book, maker_book): (Option<u32>, Option<u32>),
         f: &Fill,
         taker: Option<UserId>,
         maker: Option<UserId>,
@@ -523,22 +532,20 @@ impl SpotBalances {
         if !self.on {
             return;
         }
-        let market = book.map_or(Market::Unknown, |b| self.market(b));
-        let sides = [(taker, f.taker_side), (maker, f.taker_side.opposite())];
-        for (i, (uid, side)) in sides.into_iter().enumerate() {
+        let sides = [
+            (taker, book, f.taker_side, f.px),
+            (maker, maker_book, f.maker_side(), f.maker_px),
+        ];
+        for (i, (uid, book, side, px)) in sides.into_iter().enumerate() {
             let Some(uid) = uid else { continue };
+            let market = book.map_or(Market::Unknown, |b| self.market(b));
             match market {
                 Market::Perp => self.mark_perp(uid),
                 Market::Unknown => self.mark_moved(uid),
                 Market::Pair { .. } => {
-                    self.trade(
-                        uid,
-                        market,
-                        side,
-                        u128::from(f.px.0) * u128::from(f.sz.0),
-                        f.sz.0,
-                    );
-                    self.owe_fee(uid, market, side, f, i == 1);
+                    let paid = u128::from(px.0) * u128::from(f.sz.0);
+                    self.trade(uid, market, side, paid, f.sz.0);
+                    self.owe_fee(uid, market, side, (paid, f.sz), i == 1);
                 }
             }
         }
@@ -923,6 +930,8 @@ mod tests {
             maker_user: crate::types::User([2; 20]),
             px: Px(7),
             sz: Sz(sz),
+            maker_asset: 10_000,
+            maker_px: Px(7),
         }
     }
 
@@ -933,7 +942,7 @@ mod tests {
         r.set_total(M, 5, 1000);
         r.rested(0, M, Oid(1), Side::Ask, Px(7), Sz(10));
         r.begin();
-        r.own_fill(Some(0), &fill(4), Some(U), Some(M));
+        r.own_fill((Some(0), Some(0)), &fill(4), Some(U), Some(M));
         assert_eq!(
             r.cell(U, 0),
             Cell {
@@ -1018,7 +1027,7 @@ mod tests {
         r.set_total(M, 5, 1000);
         r.rested(0, M, Oid(1), Side::Ask, Px(7), Sz(10));
         r.begin();
-        r.own_fill(Some(0), &fill(4), Some(U), Some(M));
+        r.own_fill((Some(0), Some(0)), &fill(4), Some(U), Some(M));
         r.native_fee(U, Some(0), Some((5, 3)));
         r.native_fee(M, Some(0), Some((0, 1)));
         r.fees_paid();
@@ -1031,7 +1040,7 @@ mod tests {
         assert_eq!(verdict(&r, &order(Side::Ask, 9, 4, Tif::Gtc)), REFUSED);
         // A fee that cannot be read: the balance is not known.
         r.begin();
-        r.own_fill(Some(0), &fill(1), Some(U), Some(M));
+        r.own_fill((Some(0), Some(0)), &fill(1), Some(U), Some(M));
         r.native_fee(U, Some(0), None);
         r.fees_paid();
         assert_eq!(
@@ -1049,7 +1058,7 @@ mod tests {
         r.set_total(U, 0, 100);
         r.rested(0, M, Oid(1), Side::Ask, Px(7), Sz(10));
         r.begin();
-        r.own_fill(Some(0), &fill(4), Some(U), Some(M));
+        r.own_fill((Some(0), Some(0)), &fill(4), Some(U), Some(M));
         let owes = |c: Cell| (c.total, c.owed, c.rebate);
         assert_eq!(owes(r.cell(U, 5)), (400, 9, 0));
         assert_eq!(owes(r.cell(U, 0)), (72, 0, 0));
@@ -1161,7 +1170,7 @@ mod tests {
             Verdict::Abstain
         );
         let mut r = rule();
-        r.own_fill(Some(1), &fill(1), Some(U), None);
+        r.own_fill((Some(1), Some(1)), &fill(1), Some(U), None);
         assert!(r.is_moved(U));
     }
 }

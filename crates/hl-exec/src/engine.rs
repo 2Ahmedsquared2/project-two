@@ -42,6 +42,9 @@
 //!   with nothing to match, a reduce-only order with nothing to reduce and
 //!   the minimum value are answered first. Where the rule cannot tell, the
 //!   leg is `Unsupported`.
+//! - outcome markets, only where the driver paired the two books
+//!   ([`Engine::set_pair`]): the two coins of an outcome match each other.
+//!   See `Engine::place_paired` for the rules and what they rest on.
 //! - NOT modelled, answered `Unsupported` (the block cannot count): spot
 //!   balances, reduce-only, trigger / TP-SL orders, open-order limits,
 //!   scheduleCancel, TWAP, EVM, every non-trading action, and anything native
@@ -51,14 +54,14 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::account::{AccountCapacity, AccountRules, Accounts, AssetIx, StateCheck, UserId};
-use crate::book::{Book, BookError, NewOrder, OwnerTag, Restored, Taker};
+use crate::book::{crosses, Book, BookError, NewOrder, OwnerTag, Restored, Taker};
 use crate::hook::{AccountHook, Rested, Rules, StateLeg};
 use crate::margin::MarkInput;
 use crate::reduce_only::ReduceOnly;
 use crate::types::{
-    ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, MinValue,
-    ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, RejectReason, RestingOrder, Side, Sz, Tif,
-    Undecided, User, UserAction,
+    ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, Fill,
+    MinValue, ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, PairRule, Px, RejectReason,
+    RestingOrder, Side, Sz, Tif, Undecided, User, UserAction,
 };
 use crate::waiting::{Waiting, WaitingOrders};
 
@@ -206,9 +209,30 @@ pub struct Engine<H = Rules> {
     out: BlockOutcome,
     touched: Vec<u32>,
     touched_mark: Vec<bool>,
+    /// Per book: the book it matches with, for the two coins of an outcome.
+    /// Not block state.
+    pairs: Vec<Option<(u32, PairRule)>>,
+    /// The resting orders the leg being placed could match on a pair of
+    /// books, in priority order. Reused: no allocation per leg.
+    cands: Vec<Cand>,
 }
 
 type CloidKey = (u32, User, Cloid);
+
+/// A resting order a leg on a pair of books could match.
+#[derive(Clone, Copy, Debug)]
+struct Cand {
+    /// It rests on the partner book.
+    partner: bool,
+    slot: u32,
+    /// Its price in the taker's book.
+    px: Px,
+    sz: u64,
+    /// It is the taker's own.
+    own: bool,
+    /// How much of it the taker takes.
+    take: u64,
+}
 
 /// The signer of an action, with its account id looked up once per action.
 /// No id only when the user table is full.
@@ -363,6 +387,8 @@ impl<H: AccountHook> Engine<H> {
             touched: Vec::with_capacity(books.len()),
             touched_mark: vec![false; books.len()],
             min_value: vec![None; books.len()],
+            pairs: vec![None; books.len()],
+            cands: Vec::new(),
             ro: ReduceOnly::default(),
             waiting: WaitingOrders::default(),
             own_order: false,
@@ -389,6 +415,20 @@ impl<H: AccountHook> Engine<H> {
         if let Some(&b) = self.by_asset.get(&asset) {
             self.min_value[ix(b)] = rule;
         }
+    }
+
+    /// Says that the books of `a` and `b` match each other: the two coins of
+    /// an outcome. `false`, and no change, when an asset is not in the table,
+    /// the two are one, or `rule.one` is 0. A book without a pair behaves as
+    /// it always did.
+    pub fn set_pair(&mut self, a: Asset, b: Asset, rule: PairRule) -> bool {
+        let both = self.by_asset.get(&a).zip(self.by_asset.get(&b));
+        let Some((&x, &y)) = both.filter(|(x, y)| x != y && rule.one.0 > 0) else {
+            return false;
+        };
+        self.pairs[ix(x)] = Some((y, rule));
+        self.pairs[ix(y)] = Some((x, rule));
+        true
     }
 
     /// The minimum value's answer for an order that would rest; `None`: rest it.
@@ -780,13 +820,14 @@ impl<H: AccountHook> Engine<H> {
         who: Signer,
         book: u32,
         o: &OrderReq,
+        crossing: Option<Px>,
     ) -> Result<OwnerTag, OrderStatus> {
         let uid = who.uid.ok_or(OrderStatus::Unsupported)?;
         let leg = StateLeg {
             uid,
             book,
             order: o,
-            crossing: self.books[ix(book)].crossing(o.side, o.px),
+            crossing,
             positions_known: self.ro.knows(uid),
             own_order: self.own_order,
         };
@@ -828,6 +869,11 @@ impl<H: AccountHook> Engine<H> {
             }
         };
         self.touch(b);
+        let pair = self.pairs[ix(b)];
+        if let Some((partner, _)) = pair {
+            // Its orders may fill or leave: an undo must find it.
+            self.touch(partner);
+        }
         let oid = self.take_oid(o.oid_hint);
         if self.oids.contains_key(&oid) {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
@@ -843,6 +889,9 @@ impl<H: AccountHook> Engine<H> {
             self.waiting.add(oid, w);
             return OrderStatus::Waiting { oid };
         }
+        if let Some((partner, rule)) = pair {
+            return self.place_paired(who, (b, partner), rule, o, oid, now);
+        }
         let room = match who.uid.and_then(|uid| self.room(uid, b, o.side)) {
             _ if !o.reduce_only => None,
             None => return OrderStatus::Unsupported,
@@ -854,13 +903,10 @@ impl<H: AccountHook> Engine<H> {
             ..*o
         };
         self.refused_later = self.refused_before_margin(b, &cut, whole);
-        let tag = match self.admit_state(who, b, o) {
+        let crossing = self.books[ix(b)].crossing(o.side, o.px);
+        let tag = match self.admit_checked(who, b, o, crossing) {
             Ok(t) => t,
-            Err(s) => {
-                let more = crate::checks::extra_oids(&s);
-                self.next_oid = self.next_oid.saturating_add(more);
-                return s;
-            }
+            Err(s) => return s,
         };
         let o = &cut;
         let new = NewOrder {
@@ -881,6 +927,241 @@ impl<H: AccountHook> Engine<H> {
             return s;
         }
         self.place_taker(b, new, tag, o, whole)
+    }
+
+    /// [`Engine::admit_state`], spending the oids a refusal spends beyond the
+    /// leg's own.
+    fn admit_checked(
+        &mut self,
+        who: Signer,
+        book: u32,
+        o: &OrderReq,
+        crossing: Option<Px>,
+    ) -> Result<OwnerTag, OrderStatus> {
+        let checked = self.admit_state(who, book, o, crossing);
+        if let Err(s) = &checked {
+            let more = crate::checks::extra_oids(s);
+            self.next_oid = self.next_oid.saturating_add(more);
+        }
+        checked
+    }
+
+    /// A leg on one of the two books of an outcome, `b` its own book and
+    /// `p` the partner's. A resting order of the partner at `q` acts here at
+    /// `one - q` on the opposite side, so a buy matches a partner buy when
+    /// the two prices add to `one` or more, a sell a partner sell when they
+    /// add to `one` or less.
+    ///
+    /// From our node's blocks 1232430001..=1232440000 (the rule chosen on
+    /// the first 5,000 and run once on the rest: 25,814 of 25,831 legs right
+    /// in answer, fills and diffs) and Hyperliquid's docs (HIP-4):
+    ///
+    /// - priority: the better price in the taker's book first; at one price
+    ///   resting sells before resting buys, whichever book they are on; then
+    ///   each level's queue. The taker's price is `one - q` on the partner
+    ///   book, the maker keeps its own.
+    /// - fills and diffs name the partner book first, then the own book,
+    ///   each in priority order; one oid for the whole order.
+    /// - a post-only order that another user's order would fill is refused
+    ///   and nothing changes. The text has no prices when the order's size,
+    ///   walked in priority order, reaches the partner book; else it names the
+    ///   own book's best prices. One that meets only its own user's orders
+    ///   takes them off, in priority order, and rests (212 of 212 legs).
+    /// - IOC and GTC as on one book.
+    ///
+    /// No answer where the records do not decide: a taker that would meet an
+    /// order of its own user (6 legs, native's answers not of one kind), a
+    /// post-only order that meets both its own user's and another's (2 legs,
+    /// one each way), a refusal that would print an empty side of the own
+    /// book (2 legs), reduce-only, a price of `one` or more, a value under
+    /// the pair's minimum.
+    ///
+    /// Not known: how many oids native spends after an order that filled
+    /// here (one or two, by no rule found). The engine spends one, as on
+    /// every book.
+    fn place_paired(
+        &mut self,
+        who: Signer,
+        (b, p): (u32, u32),
+        rule: PairRule,
+        o: &OrderReq,
+        oid: Oid,
+        now: u64,
+    ) -> OrderStatus {
+        if o.reduce_only || o.px >= rule.one || value(o) < rule.min_value {
+            return OrderStatus::Unsupported;
+        }
+        if !self.find_cands((b, p), rule.one, who.user, o) {
+            return OrderStatus::Unsupported;
+        }
+        // Another user's order to match: what the account rules ask about.
+        let crossing = self.cands.iter().find(|c| !c.own).map(|c| c.px);
+        self.refused_later = o.tif == Tif::Ioc && crossing.is_none();
+        let tag = match self.admit_checked(who, b, o, crossing) {
+            Ok(t) => t,
+            Err(s) => return s,
+        };
+        let new = NewOrder {
+            oid,
+            user: who.user,
+            cloid: o.cloid,
+            side: o.side,
+            px: o.px,
+            sz: o.sz,
+            t_ms: now,
+            prio: o.priority,
+        };
+        let own = self.cands.iter().any(|c| c.own);
+        if o.tif != Tif::Alo {
+            if own {
+                return OrderStatus::Unsupported;
+            }
+            return self.take_paired((b, p), new, tag, o);
+        }
+        if crossing.is_some() {
+            if own {
+                return OrderStatus::Unsupported;
+            }
+            if self.cands.iter().any(|c| c.partner && c.take > 0) {
+                return OrderStatus::Rejected(RejectReason::AloWouldCrossPartner);
+            }
+            let book = &self.books[ix(b)];
+            return match (book.best(Side::Bid), book.best(Side::Ask)) {
+                (bid @ Some(_), ask @ Some(_)) => {
+                    OrderStatus::Rejected(RejectReason::AloWouldCross { bid, ask })
+                }
+                _ => OrderStatus::Unsupported,
+            };
+        }
+        for i in 0..self.cands.len() {
+            let c = self.cands[i];
+            self.remove_resting(if c.partner { p } else { b }, c.slot);
+        }
+        self.place_alo(b, new, tag, o, false)
+    }
+
+    /// Fills `cands` with the resting orders a leg could match on its own
+    /// book `b` and the partner book `p`, in priority order, and how much of
+    /// each the leg would take from other users. A post-only order gets all
+    /// of them, a taker those up to where it is filled. `false`: a partner
+    /// order rests at `one` or above, which no rule covers.
+    fn find_cands(&mut self, books: (u32, u32), one: Px, user: User, o: &OrderReq) -> bool {
+        let mut cands = std::mem::take(&mut self.cands);
+        cands.clear();
+        let mut own_book = self.books[ix(books.0)]
+            .resting(o.side.opposite())
+            .peekable();
+        let mut partner_book = self.books[ix(books.1)].resting(o.side).peekable();
+        let mut left = o.sz.0;
+        let mut known = true;
+        while o.tif == Tif::Alo || left > 0 {
+            let here = own_book.peek().map(|&(_, n)| n.px);
+            let here = here.filter(|&px| crosses(o.side, o.px, px));
+            let there = partner_book.peek().map(|&(_, n)| n.px);
+            let there = there.map(|rests| one.0.checked_sub(rests.0).filter(|&px| px > 0));
+            if there == Some(None) {
+                known = false;
+                break;
+            }
+            let there = there.flatten().map(Px);
+            let there = there.filter(|&px| crosses(o.side, o.px, px));
+            // At one price resting sells go first: the own book's asks for a
+            // buyer, the partner book's for a seller.
+            let partner = match (here, there) {
+                (None, None) => break,
+                (Some(_), None) => false,
+                (None, Some(_)) => true,
+                (Some(own), Some(other)) if own == other => o.side == Side::Ask,
+                (Some(own), Some(other)) => (other < own) == (o.side == Side::Bid),
+            };
+            let next = if partner {
+                partner_book.next().zip(there)
+            } else {
+                own_book.next().zip(here)
+            };
+            let Some(((slot, n), px)) = next else { break };
+            let own = n.user == user;
+            let take = if own { 0 } else { left.min(n.sz.0) };
+            left -= take;
+            cands.push(Cand {
+                partner,
+                slot,
+                px,
+                sz: n.sz.0,
+                own,
+                take,
+            });
+        }
+        drop((own_book, partner_book));
+        self.cands = cands;
+        known
+    }
+
+    /// A GTC or IOC order on a pair of books, no order of its own user among
+    /// `cands`: fills what `cands` gives it, the partner book's first.
+    fn take_paired(
+        &mut self,
+        (b, p): (u32, u32),
+        new: NewOrder,
+        tag: OwnerTag,
+        o: &OrderReq,
+    ) -> OrderStatus {
+        if o.tif == Tif::Gtc && !self.books[ix(b)].has_room(o.side, o.px, o.sz.0) {
+            return OrderStatus::Rejected(RejectReason::LevelOverflow);
+        }
+        let d0 = self.out.diffs.len();
+        let f0 = self.out.fills.len();
+        let asset = self.books[ix(b)].asset();
+        let mut filled = 0u64;
+        let mut notional = 0u128;
+        for partner in [true, false] {
+            let book = &mut self.books[ix(if partner { p } else { b })];
+            let first = self.out.diffs.len();
+            for c in self.cands.iter().filter(|c| c.partner == partner) {
+                if c.take == 0 {
+                    continue;
+                }
+                let maker = *book.raw_node(c.slot);
+                self.out.fills.push(Fill {
+                    asset,
+                    taker: new.oid,
+                    taker_user: new.user,
+                    taker_side: o.side,
+                    maker: maker.oid,
+                    maker_user: maker.user,
+                    px: c.px,
+                    sz: Sz(c.take),
+                    maker_asset: book.asset(),
+                    maker_px: maker.px,
+                });
+                filled = filled.saturating_add(c.take);
+                notional = notional.saturating_add(u128::from(c.px.0) * u128::from(c.take));
+                let left = Sz(c.sz - c.take);
+                let kind = DiffKind::Update {
+                    orig: Sz(c.sz),
+                    new: left,
+                };
+                self.out.diffs.push(book.diff_of(c.slot, kind));
+                // The slots come from this leg's own walk: both are live.
+                let _ = if left.0 == 0 {
+                    book.remove(c.slot).map(|n| n.sz)
+                } else {
+                    book.resize(c.slot, left)
+                };
+            }
+            // Then this book's removes of what filled whole, in fill order.
+            for i in first..self.out.diffs.len() {
+                let d = self.out.diffs[i];
+                if matches!(d.kind, DiffKind::Update { new: Sz(0), .. }) {
+                    self.out.diffs.push(BookDiff {
+                        kind: DiffKind::Remove,
+                        ..d
+                    });
+                }
+            }
+        }
+        let remaining = o.sz.0 - filled;
+        self.finish_taker(b, new, tag, o, (d0, f0), (filled, notional, remaining))
     }
 
     /// Whether the leg (cut to what a reduce-only order may take) gets one
@@ -993,13 +1274,35 @@ impl<H: AccountHook> Engine<H> {
             &mut self.out.diffs,
             &mut self.out.fills,
         );
+        self.finish_taker(
+            b,
+            new,
+            tag,
+            o,
+            (d0, f0),
+            (m.filled, m.notional, m.remaining),
+        )
+    }
+
+    /// After a taker's matching (its diffs from `d0`, its fills from `f0`):
+    /// the accounts, the remainder of a GTC order, the answer.
+    fn finish_taker(
+        &mut self,
+        b: u32,
+        new: NewOrder,
+        tag: OwnerTag,
+        o: &OrderReq,
+        (d0, f0): (usize, usize),
+        (filled, notional, remaining): (u64, u128, u64),
+    ) -> OrderStatus {
+        let NewOrder { oid, user, .. } = new;
         let moved = self.move_positions(b, f0);
         self.settle_makers(d0, f0);
         let book = &mut self.books[ix(b)];
         let mut rested = Sz(0);
-        if o.tif == Tif::Gtc && m.remaining > 0 {
+        if o.tif == Tif::Gtc && remaining > 0 {
             let rest = NewOrder {
-                sz: Sz(m.remaining),
+                sz: Sz(remaining),
                 ..new
             };
             match book.rest_tagged(rest, tag, None) {
@@ -1007,18 +1310,18 @@ impl<H: AccountHook> Engine<H> {
                     self.out.diffs.push(book.diff_of(
                         slot,
                         DiffKind::New {
-                            sz: Sz(m.remaining),
+                            sz: Sz(remaining),
                             insert_before: None,
                         },
                     ));
                     self.index_rest(b, slot, user, o.cloid, oid);
-                    rested = Sz(m.remaining);
+                    rested = Sz(remaining);
                 }
                 // Room was checked and the book is never crossed after matching.
                 Err(e) => return OrderStatus::Rejected(book_reject(e)),
             }
         }
-        if o.tif == Tif::Ioc && m.filled == 0 {
+        if o.tif == Tif::Ioc && filled == 0 {
             return OrderStatus::Rejected(RejectReason::IocNoMatch);
         }
         self.trim_after(b, f0, tag.uid);
@@ -1027,8 +1330,8 @@ impl<H: AccountHook> Engine<H> {
         }
         OrderStatus::Placed {
             oid,
-            filled: Sz(m.filled),
-            notional: m.notional,
+            filled: Sz(filled),
+            notional,
             rested,
         }
     }
@@ -1061,13 +1364,10 @@ impl<H: AccountHook> Engine<H> {
         let mut ok = true;
         for i in f0..self.out.fills.len() {
             let f = self.out.fills[i];
-            let maker_side = match f.taker_side {
-                Side::Bid => Side::Ask,
-                Side::Ask => Side::Bid,
-            };
-            for (user, side, oid) in [
-                (f.taker_user, f.taker_side, f.taker),
-                (f.maker_user, maker_side, f.maker),
+            let maker_book = self.maker_book(b, &f);
+            for (user, side, oid, b) in [
+                (f.taker_user, f.taker_side, f.taker, b),
+                (f.maker_user, f.maker_side(), f.maker, maker_book),
             ] {
                 let Some(uid) = self.accounts.lookup(&user) else {
                     continue;
@@ -1080,6 +1380,11 @@ impl<H: AccountHook> Engine<H> {
             }
         }
         ok
+    }
+
+    /// The book the maker of `f` rested on, `b` being the taker's.
+    fn maker_book(&self, b: u32, f: &Fill) -> u32 {
+        self.by_asset.get(&f.maker_asset).copied().unwrap_or(b)
     }
 
     fn add_position(&mut self, uid: UserId, b: u32, side: Side, lots: u64) -> Option<()> {
@@ -1099,8 +1404,9 @@ impl<H: AccountHook> Engine<H> {
             return;
         }
         for i in f0..self.out.fills.len() {
-            if let Some(uid) = self.accounts.lookup(&self.out.fills[i].maker_user) {
-                self.trim(uid, b);
+            let f = self.out.fills[i];
+            if let Some(uid) = self.accounts.lookup(&f.maker_user) {
+                self.trim(uid, self.maker_book(b, &f));
             }
         }
         self.trim(taker, b);

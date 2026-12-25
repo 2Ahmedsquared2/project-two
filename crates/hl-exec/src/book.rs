@@ -200,7 +200,7 @@ pub struct Book {
     journal: Vec<Undo>,
 }
 
-fn crosses(side: Side, px: Px, opposite_best: Px) -> bool {
+pub(crate) fn crosses(side: Side, px: Px, opposite_best: Px) -> bool {
     match side {
         Side::Bid => px >= opposite_best,
         Side::Ask => px <= opposite_best,
@@ -406,6 +406,20 @@ impl Book {
             let n = &self.nodes[idx(cur)];
             cur = n.next;
             Some(n)
+        })
+    }
+
+    /// Every order of a side with its slot: best price first, front of queue
+    /// first.
+    pub(crate) fn resting(&self, side: Side) -> impl Iterator<Item = (u32, &Node)> + '_ {
+        self.ladder(side).iter().rev().flat_map(move |&(_, l)| {
+            let mut cur = self.levels[idx(l)].head;
+            std::iter::from_fn(move || {
+                let slot = cur;
+                let n = self.nodes.get(idx(slot)).filter(|_| slot != NIL)?;
+                cur = n.next;
+                Some((slot, n))
+            })
         })
     }
 
@@ -730,6 +744,8 @@ impl Book {
                 maker_user: maker.user,
                 px: best,
                 sz: Sz(take),
+                maker_asset: self.asset,
+                maker_px: best,
             });
             r.remaining -= take;
             r.filled += take;
