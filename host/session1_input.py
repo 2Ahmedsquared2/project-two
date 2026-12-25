@@ -6,6 +6,7 @@ dexs   print the dex names of a saved perpDexs answer, one per line
 check  list what a recording holds and what is missing, one line per item
 books  print coins (perps plus spot pairs) times check snapshots
 s3sum  print the size of a file and the SHA256 that S3 shows for its upload
+stamp  print the size of a file, its time of change in ns and how many seconds ago that was
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import hashlib
 import json
 import re
 import sys
+import time
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from functools import cache
@@ -417,6 +419,12 @@ def s3sum(path: Path) -> str:
     return f"{size} bytes, SHA256 {whole}-{len(parts)}"
 
 
+def stamp(path: Path) -> str:
+    """Two of these around a copy show whether the file changed while it was read."""
+    s = path.stat()
+    return f"{s.st_size} {s.st_mtime_ns} {(time.time_ns() - s.st_mtime_ns) // 10**9}"
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="job", required=True)
@@ -440,6 +448,8 @@ def main() -> int:
     b.add_argument("checks", type=int)
     u = sub.add_parser("s3sum")
     u.add_argument("file", type=Path)
+    t = sub.add_parser("stamp")
+    t.add_argument("file", type=Path)
     a = p.parse_args()
     try:
         if a.job == "cut":
@@ -451,6 +461,8 @@ def main() -> int:
             print(base_state(a.session)[1])
         elif a.job == "s3sum":
             print(s3sum(a.file))
+        elif a.job == "stamp":
+            print(stamp(a.file))
         elif a.job == "dexs":
             print("\n".join(dexs(a.perp_dexs)))
         else:

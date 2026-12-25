@@ -56,6 +56,7 @@ TIP_EARLY_S=-2          # and not under this: clocks differ a little, more than 
 LINE_LAG_S=60           # the newest written block may be this old at the tip (every line is flushed: --disable-output-file-buffering)
 CAPTURE_A_MIN=120
 STALL_STOP_MIN=5        # stop condition: capture A without a new, recent block for this long
+STATE_SETTLE_S=60       # a state file that changed later than this ago is left for the next look: native may still write it
 STOP_WAIT_S=300         # native gets this long to stop before the pack goes on without it
 MAX_RECORD_BYTES=50000000 # a larger file is not a small record: it stays out of records.tgz
 MAX_TGZ_BYTES=500000000 # a larger records.tgz is not for the Mac: its disk is small
@@ -333,9 +334,40 @@ native_majflt() { # major faults of the native process, or empty
     { sed 's/^.*) //' "/proc/$pid/stat" 2> /dev/null | awk '{print $10}'; } || true
   fi
 }
+stamp() { input_py stamp "$1" 2> /dev/null || true; } # "SIZE MTIME_NS AGE_S" of a file, empty when it cannot be read
+settled() { # settled FILE : unchanged for STATE_SETTLE_S, so native is not in the middle of writing it
+  local age
+  age="$(stamp "$1" | cut -d' ' -f3)"
+  if [ -n "$age" ] && ((age >= STATE_SETTLE_S)); then return 0; fi
+  say "    state file $1 changed ${age:-?} s ago: not taken now, native may still write it"
+  return 1
+}
+copy_state() { # copy_state FROM TO : TO is there only when FROM did not change while it was read and TO has its size
+  local before after got
+  before="$(stamp "$1" | cut -d' ' -f1,2)"
+  if [ -n "$before" ] && cp -p "$1" "$2.part"; then
+    after="$(stamp "$1" | cut -d' ' -f1,2)"
+    got="$(stamp "$2.part" | cut -d' ' -f1)"
+    if [ "$after" = "$before" ] && [ "$got" = "${before% *}" ]; then mv "$2.part" "$2"; return; fi
+  fi
+  rm -f "$2.part"
+  return 1
+}
 keep_state() { # keep_state FILE : a hard link in abci/ (a copy where that fails, with its time); a failure is said and stops nothing
   local to="$SESSION_DIR/abci/$(basename "$1")"
-  if ! ln "$1" "$to" 2> /dev/null && ! cp -p "$1" "$to"; then status "ATTENTION: state file $1 was not kept"; fi
+  if ! ln "$1" "$to" 2> /dev/null && ! copy_state "$1" "$to"; then status "ATTENTION: state file $1 was not kept: it cannot be copied, or changed while it was"; fi
+}
+recheck_states() { # after native has stopped: a copy in abci/ that is not native's file any more is made again, or taken out
+  local f own
+  rm -f "$SESSION_DIR"/abci/*.part
+  for f in "$SESSION_DIR"/abci/*; do
+    if [ ! -f "$f" ]; then continue; fi
+    own="$({ find "$HL_HOME/data/periodic_abci_states" -type f -name "$(basename "$f")" 2> /dev/null || true; } | sort -V | tail -n1)"
+    if [ -z "$own" ]; then put states.txt "$(basename "$f"): native's own file is gone, so the one in abci/ cannot be compared again"; continue; fi
+    if [ "$f" -ef "$own" ] || [ "$(stamp "$f" | cut -d' ' -f1)" = "$(stamp "$own" | cut -d' ' -f1)" ]; then continue; fi
+    if copy_state "$own" "$f"; then put states.txt "$(basename "$f"): the copy had another size than native's file and was made again"
+    else rm -f "$f"; status "ATTENTION: state file $own: the copy in abci/ was not whole and cannot be made again, so it was taken out"; fi
+  done
 }
 hash_now() {
   local pid
@@ -627,17 +659,21 @@ link_new_states() { # keep every periodic_abci_states file written since capture
   mkdir -p "$SESSION_DIR/abci"
   while IFS= read -r f; do
     if [ -n "$f" ] && [ ! -e "$SESSION_DIR/abci/$(basename "$f")" ]; then
-      keep_state "$f"
+      if settled "$f"; then keep_state "$f"; fi # one that native is stopped in the middle of is never settled
     fi
   done < <(files_since "$HL_HOME/data/periodic_abci_states" "$SESSION_DIR/capture-A.start")
 }
 
 link_state_before() { # the newest state from before capture A: the window starts from it
   local f
-  f="$({ find "$HL_HOME/data/periodic_abci_states" -type f ! -newer "$SESSION_DIR/capture-A.start" 2> /dev/null || true; } | sort -V | tail -n1)"
-  if [ -z "$f" ]; then say "    no state file from before capture A"; return 0; fi
-  mkdir -p "$SESSION_DIR/abci"
-  keep_state "$f"
+  while IFS= read -r f; do
+    if [ -n "$f" ] && settled "$f"; then
+      mkdir -p "$SESSION_DIR/abci"
+      keep_state "$f"
+      return 0
+    fi
+  done < <({ find "$HL_HOME/data/periodic_abci_states" -type f ! -newer "$SESSION_DIR/capture-A.start" 2> /dev/null || true; } | sort -rV)
+  say "    no state file from before capture A"
 }
 
 # ================= preflight =================
@@ -1061,7 +1097,7 @@ step4() {
   note "right after the first: metaAndAssetCtxs and perpsAtOpenInterestCap per dex, answers for ${USERS_WANTED} users of the newest fills (local node only), and a snapshot with trigger orders"
   note "another ${SNAP_LATER_BLOCKS} blocks after the first and one ${SNAP_END_MIN} min before the end; all are kept, with the wall time of each in snapshots.txt, since a snapshot may slow native"
   unconfirmed "fileSnapshot is answered when the file is complete; check: snapshots.txt. A file without height or end is kept as .bad and recorded"
-  note "expected files: see the capture table in docs/bench/SESSION1.md; periodic_abci_states files are hard-linked into ${SESSION_DIR}/abci as they appear (the node may prune them)"
+  note "expected files: see the capture table in docs/bench/SESSION1.md; periodic_abci_states files are hard-linked into ${SESSION_DIR}/abci once unchanged for ${STATE_SETTLE_S} s, or copied when that is another mount (the node may prune them)"
   check "until ${CAPTURE_A_MIN} min after capture-A.start: every minute the stop conditions and a new block under ${LINE_LAG_S} s old, STOP after ${STALL_STOP_MIN} min without one; every 5 minutes new state files are linked" capture_wait
   cmd touch "$SESSION_DIR/capture-A.end"
   put capture-A.txt "end $(date -u +%FT%TZ) height $( ((DRY == 0)) && last_height || echo '<height>')"
@@ -1348,6 +1384,7 @@ step7() {
   cmd_soft timeout -k "$KILL_S" 60 "$here/capture-host.sh" "$SESSION_DIR/host-after"
   cmd_soft sudo "$here/tune.sh" --undo
   check "record the final hash and version (from the stored path; start hash compared)" final_hash
+  check "the state files in abci/ against native's own, now that nothing writes them: one of another size is copied again or taken out" recheck_states
   check "the recording, item by item, into RECORDING.txt: what the replay and docs/ACCOUNT_STATE_DESIGN.md need, at most ${CHECK_S} s" check_recording
   check "pack: data written since synced.marker (or since the state the window starts from), states and snapshots into session1-<utc>.tar.zst (gzip if no zstd); the small records into records.tgz; each read back (zstd -t, file count), SHA256SUMS" pack_session
   note "left out: catch-up output. Without synced.marker only records.tgz is made"

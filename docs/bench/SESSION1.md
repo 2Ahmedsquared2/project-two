@@ -261,7 +261,16 @@ native adds `_by_block` to four of the names:
 | fills | `node_fills_by_block/hourly/{date}/{hour}` |
 | misc events (set A only) | `misc_events_by_block/hourly/{date}/{hour}` |
 | time per block | `node_fast_block_times/hourly/{date}/{hour}` |
-| states | `periodic_abci_states/{date}/{height}.rmp`; linked into `session1/abci` as they appear |
+| states | `periodic_abci_states/{date}/{height}.rmp`; linked into `session1/abci`, see below |
+
+A state is taken only when it has not changed for 60 seconds, so none that native
+is still writing. A hard link costs nothing, but works only when `session1/` and
+`<NODE_HOME>/hl` are under one mount ("The temporary volume"). Otherwise each state
+is copied, about 2 GB read and written beside native, and a copy counts only when
+the file did not change meanwhile. After native has stopped, step 7 compares each
+size in `abci/` with native's own file. A copy that differs is made again or taken
+out, and `states.txt` or `STATUS.txt` says so. A state from the last minute before
+native stops may be cut off: it is not taken and stays in native's folder.
 
 The snapshots go to `session1/l4`:
 

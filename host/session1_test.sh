@@ -557,7 +557,7 @@ expect "native that does not stop: packed all the same, and said" 0 "$rc" "still
 expect "the records say it too" 0 0 "did not stop" "$(/usr/bin/tar -xzOf "$c/out/records.tgz" ./pack.txt 2>&1)"
 packed; out="$(fn "$k" "$seven"'native_pid() { if (($(uptime_s) < 890)); then echo 123; fi; }; step7')"
 refute "native that needs 290 s is waited for" "still running" "$out"
-packed; mkdir -p "$k/hl/data/periodic_abci_states/d"; echo a > "$k/hl/data/periodic_abci_states/d/1.rmp"; touch -t 202612010130 "$k/hl/data/periodic_abci_states/d/1.rmp"; echo b > "$k/hl/data/periodic_abci_states/d/2.rmp"
+packed; mkdir -p "$k/hl/data/periodic_abci_states/d"; echo a > "$k/hl/data/periodic_abci_states/d/1.rmp"; touch -t 202612010130 "$k/hl/data/periodic_abci_states/d/1.rmp"; echo b > "$k/hl/data/periodic_abci_states/d/2.rmp"; touch -t 202612010300 "$k/hl/data/periodic_abci_states/d/2.rmp"
 fn "$k" link_new_states > /dev/null
 [ ! -e "$c/abci/1.rmp" ] && [ -e "$c/abci/2.rmp" ] && ok "states of the catch-up are not linked" || bad "states of the catch-up are not linked"
 
@@ -1282,7 +1282,7 @@ expect "and it says where to get it" 0 0 "docs/NODE_SETUP.md" "$out"
 
 # Round 3, S7: native's state files stay where native wrote them; abci/ only gets a second name for them.
 n7="$work/states"; node_home states; st="$n7/hl/data/periodic_abci_states/20261201"; mkdir "$n7/session1"
-touch -t 202612010000 "$st/10000.rmp"; touch -t 202612010100 "$n7/session1/capture-A.start"; echo new > "$st/20000.rmp"
+touch -t 202612010000 "$st/10000.rmp"; touch -t 202612010100 "$n7/session1/capture-A.start"; echo new > "$st/20000.rmp"; touch -t 202612010200 "$st/20000.rmp"
 fn "$n7" 'link_state_before; link_new_states' > /dev/null
 for f in 10000 20000; do
   [ -s "$st/$f.rmp" ] && cmp -s "$st/$f.rmp" "$n7/session1/abci/$f.rmp" && ok "state $f is in abci/ and still in native's folder" || bad "state $f is in abci/ and still in native's folder"
@@ -1659,5 +1659,41 @@ out="$(hashed ': > "$HOME/stat-broken"; check_stops; check_stops')"
 [ "$(reads)" = 3 ] && ok "L1: a file that cannot be told apart is read each time" || bad "L1: a file that cannot be told apart is read each time ($(reads) times)"
 out="$(hashed 'echo "aaa  x" > "$SESSION_DIR/binary-hash.txt"; HASHED_ID=""; record_hash capture-A; check_stops')"
 expect "L1: a build that is recorded later and is not the start build still stops" 3 $? "STOP CONDITION.*hash changed" "$out"
+
+# C1: a state file that native is still writing is never kept cut off and called ok.
+c1="$work/c1"; own="$c1/hl/data/periodic_abci_states/20261201"; kept="$c1/session1/abci"
+states() { # states CODE : no hard link works (two mounts); 9000.rmp is from before capture A, 10000.rmp after it, 10 of its 30 bytes written now
+  rm -rf "$c1"; node_home c1; rm "$own"/*; mkdir -p "$c1/session1"
+  echo before > "$own/9000.rmp"; touch -t 202612010000 "$own/9000.rmp"; touch -t 202612010100 "$c1/session1/capture-A.start"
+  printf 0123456789 > "$own/10000.rmp"
+  fn "$c1" "$clock"'own="$HL_HOME/data/periodic_abci_states/20261201"; ln() { return 1; }
+    whole() { printf 012345678901234567890123456789 > "$own/10000.rmp"; touch -t 202612010200 "$own/10000.rmp"; }; '"$1"
+}
+size() { wc -c < "$1" 2> /dev/null | tr -d ' '; }
+out="$(states 'link_new_states')"; expect "C1: a state that changed just now is left for the next look, and that is said" 0 $? "10000.rmp changed [0-9]* s ago" "$out"
+[ ! -e "$kept/10000.rmp" ] && ok "C1: and is not in abci/" || bad "C1: and is not in abci/ ($(size "$kept/10000.rmp") bytes)"
+out="$(states 'link_new_states; whole; link_new_states')"
+[ "$(size "$kept/10000.rmp")" = 30 ] && ok "C1: at the next look the whole file is kept" || bad "C1: at the next look the whole file is kept ($(size "$kept/10000.rmp") bytes)"
+out="$(states 'whole; cp() { command cp "$@"; echo more >> "$own/10000.rmp"; }; link_new_states; cat "$SESSION_DIR/STATUS.txt"')"
+expect "C1: a file that changes while it is copied is said" 0 $? "ATTENTION: state file .*10000.rmp was not kept" "$out"
+[ -z "$(ls "$kept")" ] && ok "C1: and neither it nor a part of it is kept" || bad "C1: and neither it nor a part of it is kept: $(ls "$kept")"
+out="$(states 'whole; cp() { command cp "$@"; printf 0123 > "${!#}"; }; link_new_states')"
+[ -z "$(ls "$kept")" ] && ok "C1: nor a copy that is shorter than the file" || bad "C1: nor a copy that is shorter than the file: $(ls "$kept")"
+out="$(states 'mkdir "$SESSION_DIR/abci"; cp "$own/10000.rmp" "$SESSION_DIR/abci/"; whole; recheck_states')"
+[ "$(size "$kept/10000.rmp")" = 30 ] && ok "C1: after native has stopped a cut-off copy is made again" || bad "C1: after native has stopped a cut-off copy is made again ($(size "$kept/10000.rmp") bytes)"
+expect "C1: and that is recorded" 0 0 "10000.rmp: the copy had another size" "$(cat "$c1/session1/states.txt" 2> /dev/null)"
+out="$(states 'mkdir "$SESSION_DIR/abci"; cp "$own/10000.rmp" "$SESSION_DIR/abci/"; whole; cp() { return 1; }; recheck_states; echo WENT-ON')"
+expect "C1: one that cannot be made again ends nothing and is said" 0 $? "ATTENTION: state file .*10000.rmp.*taken out" "$out"
+[ ! -e "$kept/10000.rmp" ] && ok "C1: and is not left as if it were good" || bad "C1: and is not left as if it were good"
+out="$(states 'mkdir "$SESSION_DIR/abci"; echo x > "$SESSION_DIR/abci/8000.rmp"; recheck_states; echo WENT-ON')"
+expect "C1: a state that native has deleted since is kept, and named" 0 $? "8000.rmp: native's own file is gone" "$out"
+[ -e "$kept/8000.rmp" ] && ok "C1: it is still there" || bad "C1: it is still there"
+out="$(states 'unset -f ln; whole; link_new_states; recheck_states; [ "$SESSION_DIR/abci/10000.rmp" -ef "$own/10000.rmp" ] && echo SAME-FILE')"
+expect "C1: under one mount it is a link, and nothing is copied" 0 $? "SAME-FILE" "$out"
+out="$(states 'touch -t 202612010030 "$own/10000.rmp"; echo now > "$own/11000.rmp"; : > "$SESSION_DIR/capture-A.start"; link_state_before; ls "$SESSION_DIR/abci"')"
+expect "C1: the state from before capture A is the newest that is finished" 0 $? "^10000.rmp" "$out"
+refute "C1: and not the one still being written" "^11000.rmp" "$out"
+out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
+[ "$(grep -n 'CHECK: the state files in abci/' <<< "$out" | cut -d: -f1)" -lt "$(grep -n 'CHECK: the recording, item by item' <<< "$out" | cut -d: -f1)" ] 2> /dev/null && ok "C1: step 7 compares the states before it checks the recording" || bad "C1: step 7 compares the states before it checks the recording"
 
 exit "$fail"
