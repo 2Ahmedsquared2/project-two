@@ -51,6 +51,7 @@ What the script expects from the aws side, and how the script checks it.
 | `systemd-run` and python3 3.9 or later are there | preflight |
 | 250 GB are free on the disk that holds `<NODE_HOME>/hl` | preflight |
 | The clock is synchronized and at most 0.5 s off | preflight |
+| No native runs, and `hl-visor.service` is stopped and disabled (step 2 of "Start") | preflight, and again before native starts: exit 2 when `hl-visor` or `hl-node` runs or the service is active or enabled |
 
 No `cargo` and no build: the session runs none of our tools.
 
@@ -81,6 +82,18 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
    aws ssm send-command --instance-ids <INSTANCE> --region <REGION> --document-name AWS-RunShellScript --parameters '{"commands":["<COMMAND>"],"executionTimeout":["3600"]}'
    aws ssm get-command-invocation --command-id <COMMAND_ID> --instance-id <INSTANCE> --region <REGION>
    ```
+
+   First stop native's own service and keep it off. An earlier session left it
+   enabled, so it may have started at this boot. While it runs, it could start an
+   `hl-visor` that nobody has verified yet:
+
+   ```
+   systemctl disable --now hl-visor.service
+   pgrep -a 'hl-visor|hl-node'
+   ```
+
+   The second command must print nothing. `host/session1_post.sh` enables the
+   service again at the end.
 
 3. Before the preflight, fetch the signature and the key as in `docs/NODE_SETUP.md`
    (Install): `hl-visor.asc` next to `hl-visor`, and `pub_key.asc` imported with
@@ -190,9 +203,9 @@ one. To go on, run the next steps the same way, one after the other. Wait until
 `session1` is not active before each.
 
 - **Step 2:** stop native first, with `systemctl stop visor-A` (`visor-B` once step 5
-  began), and wait until `pgrep -x hl-node` prints nothing. If `visor-A`
-  still runs, the script takes the failed start as a stop condition, stops native
-  and packs. The 120 minutes start again, and native goes on from what is on the
+  began), and wait until `pgrep -x hl-node` prints nothing. If one still runs, the
+  script refuses with exit 2 and leaves it running, with nobody checking the stop
+  conditions: stop it and run the step again. The 120 minutes start again, and native goes on from what is on the
   disk.
 - **Steps 3 and 4:** native must be running. Step 3 keeps a saved answer when the
   new request gets none. Step 4 keeps its first start time and its first snapshot,

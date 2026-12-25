@@ -696,6 +696,7 @@ node_bin() { # the node binary the visor left, or empty
 
 preflight() {
   PF_FAILED=0
+  pf_none_running
   pf_files
   pf_visor
   pf_units
@@ -713,6 +714,27 @@ preflight() {
     exit 2
   fi
   say "PREFLIGHT PASSED"
+}
+
+OLD_UNIT=hl-visor.service # the machine's own service for native; session1_post.sh enables it again at the end
+native_there() { # what runs native now, or could start it by itself: one line, empty when nothing does
+  local n rc out="" s
+  for n in hl-visor hl-node; do
+    rc=0
+    pgrep -x "$n" > /dev/null || rc=$?
+    case "$rc" in 0) out="$out, $n is running" ;; 1) ;; *) out="$out, pgrep -x $n failed (exit $rc)" ;; esac
+  done
+  s="$(systemctl is-active "$OLD_UNIT" 2> /dev/null || true)"
+  case "$s" in "" | inactive | failed | unknown) ;; *) out="$out, $OLD_UNIT is $s" ;; esac
+  s="$(systemctl is-enabled "$OLD_UNIT" 2> /dev/null || true)"
+  case "$s" in enabled*) out="$out, $OLD_UNIT is $s" ;; esac
+  echo "${out#, }"
+}
+pf_none_running() { # step 2 would take any hl-node process for its own: another build, and one whose signature nobody checked
+  local there
+  there="$(native_there)"
+  if [ -z "$there" ]; then pf_ok "no native runs and $OLD_UNIT is off"
+  else pf_fail "$there: stop it first ('systemctl disable --now $OLD_UNIT' as root), then wait until 'pgrep -x hl-node' prints nothing"; fi
 }
 
 # The full fingerprint of the vendor's signing key (pub_key.asc of hyperliquid-dex/node). Read from the key file and from the
@@ -935,6 +957,7 @@ step1_upload() { # at the end nobody is there to repair it: what the upload need
 
 step2() {
   step_begin 2 "Start native (flag set A), record binary hash and version, wait for the tip" "$B2"
+  check "no native runs yet and $OLD_UNIT is off; else exit 2, native is not started" step2_none_running
   check "the signature of hl-visor again, right before it runs: gpg --verify $VISOR.asc $VISOR; a failure exits 2, native is not started and nothing is recorded" step2_signature
   cmd touch "$SESSION_DIR/sync.marker"
   cmd_bg visor-A "$VISOR" run-non-validator "${FLAGS_A[@]}"
@@ -955,6 +978,14 @@ step2() {
   put steps.log "step 2 end"
 }
 
+step2_none_running() {
+  local there
+  there="$(native_there)"
+  if [ -z "$there" ]; then return 0; fi
+  status "ATTENTION: REFUSED: $there. This run started no native and stopped none: stop that one, then start again"
+  if [ -z "$ONLY" ]; then cmd_soft sudo "$here/tune.sh" --undo; fi # as in step2_signature; with --only 2 the session goes on, tuned
+  refuse_session
+}
 step2_signature() {
   local said
   if said="$(visor_signed)"; then put steps.log "signature of $VISOR: $(grep -m1 'Good signature' <<< "$said" || true)"; return 0; fi

@@ -73,9 +73,13 @@ echo "gpg: Good signature from test" >&2
 if [ -e "$HOME/validsig" ]; then cat "$HOME/validsig"; elif [ ! -e "$HOME/no-validsig" ]; then echo "[GNUPG:] VALIDSIG CF2C2EA3DC3E8F042A55FB6503254A9349F1820B 2026-12-18 1 0 4 0 22 10 00 CF2C2EA3DC3E8F042A55FB6503254A9349F1820B"; fi
 exit 0'
 stub uname 'if [ -n "$T_LINUX" ]; then echo Linux; else exec /usr/bin/uname "$@"; fi'
-stub pgrep 'exit 1'
+stub pgrep '[ -n "$T_PGREP" ] && exit "$T_PGREP"; [ -n "$T_RUNS" ] && [ "$2" = "$T_RUNS" ] && echo 4242 && exit 0; exit 1'
 stub systemd-run 'echo "systemd-run $*" >> "$HOME/calls"; [ ! -e "$HOME/unit-broken" ]'
-stub systemctl 'if [ "$1" = is-enabled ]; then echo "${T_ENABLED:-enabled}"; [ "${T_ENABLED:-enabled}" = enabled ]; exit; fi # a read, not logged
+stub systemctl 'case "$1 $2" in # hl-visor.service, off unless a test says else
+  "is-enabled hl-visor.service") echo "${T_OLD_ENABLED:-disabled}"; [ "$T_OLD_ENABLED" = enabled ]; exit ;;
+  "is-active hl-visor.service") echo "${T_OLD_ACTIVE:-inactive}"; [ "$T_OLD_ACTIVE" = active ]; exit ;;
+esac
+if [ "$1" = is-enabled ]; then echo "${T_ENABLED:-enabled}"; [ "${T_ENABLED:-enabled}" = enabled ]; exit; fi # a read, not logged
 echo "systemctl $*" >> "$HOME/calls"'
 stub systemd-analyze 'case "$T_VERIFY" in
   other) echo "/lib/systemd/system/other.service:23: Unknown key name in section Service, ignoring." >&2; exit 1 ;;
@@ -1695,5 +1699,24 @@ expect "C1: the state from before capture A is the newest that is finished" 0 $?
 refute "C1: and not the one still being written" "^11000.rmp" "$out"
 out="$(HOME="$work/home" SESSION1_DIR="$work/home/session1" bash "$script" --dry-run)"
 [ "$(grep -n 'CHECK: the state files in abci/' <<< "$out" | cut -d: -f1)" -lt "$(grep -n 'CHECK: the recording, item by item' <<< "$out" | cut -d: -f1)" ] 2> /dev/null && ok "C1: step 7 compares the states before it checks the recording" || bad "C1: step 7 compares the states before it checks the recording"
+
+# S1: a native that runs already, or a service that can start one, refuses the session.
+node_home s1
+out="$(fn "$work/s1" preflight)"; expect "S1: with none running the preflight passes and says so" 0 $? "ok: no native runs and hl-visor.service is off" "$out"
+for n in hl-visor hl-node; do out="$(T_RUNS=$n fn "$work/s1" preflight)"; pf_refuses "S1: $n runs" "$n is running" "$out" $?; done
+for n in active activating; do out="$(T_OLD_ACTIVE=$n fn "$work/s1" preflight)"; pf_refuses "S1: the old service is $n" "hl-visor.service is $n" "$out" $?; done
+out="$(T_OLD_ENABLED=enabled fn "$work/s1" preflight)"; pf_refuses "S1: the old service is enabled" "hl-visor.service is enabled" "$out" $?
+out="$(T_PGREP=127 fn "$work/s1" preflight)"; pf_refuses "S1: pgrep does not work" "pgrep -x hl-node failed (exit 127)" "$out" $?
+mkdir "$work/s1/host"; printf '#!/bin/sh\necho "tune $*" >> "$HOME/calls"\n' > "$work/s1/host/tune.sh"; chmod +x "$work/s1/host/tune.sh"
+late_native() { # late_native ARGS : one that comes up after step 1
+  rm -rf "$work/s1/session1" "$work/s1/calls"; mkdir "$work/s1/session1"; echo 1 > "$work/s1/session1/start_epoch"
+  T_RUNS=hl-node T_LINUX=1 fn "$work/s1" 'here="$HOME/host"; '"$polls"'step1() { step_begin 1 x 1; }; main --i-have-ahmeds-yes --port-3001-closed '"$1"
+}
+for a in "" "--only 2"; do
+  out="$(late_native "$a")"; expect "S1: step 2 ($a) looks again and refuses" 2 $? "REFUSED: hl-node is running" "$out"
+  refute "S1: it starts no second one and packs nothing ($a)" "unit=visor-A\|STEP7" "$(cat "$work/s1/calls")$out"
+  expect "S1: STATUS.txt has it ($a)" 0 0 "ATTENTION: REFUSED: hl-node is running" "$(cat "$work/s1/session1/STATUS.txt")"
+  n="$(grep -c '^tune --undo$' "$work/s1/calls")"; [ "$n" = "$([ -z "$a" ] && echo 1 || echo 0)" ] && ok "S1: the tune is put back only when the session ends there ($a)" || bad "S1: the tune is put back only when the session ends there ($a): $n"
+done
 
 exit "$fail"
