@@ -119,9 +119,9 @@ proptest! {
             let scale = u32::try_from(px_scale + sz_scale).unwrap();
             let ten = u128::from(px) * u128::from(sz) >= 10 * 10u128.pow(scale);
             // The order to be changed is the book's only bid, at 10: a price
-            // more than 22 times lower may be out of native's price band, and
-            // a modify there is not answered.
-            let near = path != 2 || u128::from(px) * 22 >= 10 * 10u128.pow(u32::try_from(px_scale).unwrap());
+            // under 0.053 of it may be out of native's price band, and a modify
+            // there is not answered.
+            let near = path != 2 || u128::from(px) * 1_000 >= 530 * 10u128.pow(u32::try_from(px_scale).unwrap());
             prop_assert_eq!(accepted, good && ten && near, "{} {} {:?}", p, s, r);
         }
         for d in &diffs {

@@ -273,8 +273,14 @@ impl SpotBalances {
     /// Whether what the account has will not be known again.
     #[must_use]
     pub fn is_lost(&self, uid: UserId) -> bool {
+        self.may_have_less(uid) || self.facts(uid).gained
+    }
+
+    /// Whether the account may have less than its cells say.
+    #[must_use]
+    pub fn may_have_less(&self, uid: UserId) -> bool {
         let f = self.facts(uid);
-        let account = f.mode.is_none() || f.moved || f.evm || f.gained;
+        let account = f.mode.is_none() || f.moved || f.evm;
         !self.on || self.lost || account || self.flags.get(uid.0).broken
     }
 
@@ -622,6 +628,8 @@ impl SpotBalances {
         };
         let Some((token, wei)) = fee.filter(|f| f.0 == base || f.0 == quote) else {
             self.mark_moved(uid);
+            // Not a mark of the block's actions: it is not taken back.
+            self.fresh.retain(|u| *u != uid);
             return;
         };
         match wei.checked_neg() {

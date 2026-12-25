@@ -6,8 +6,9 @@
 //! frozen test on 1232433001..=1232437000. Where it cannot tell, the answer
 //! is [`Verdict::Abstain`], never a guess:
 //!
-//! - an account that is not followed (not loaded, portfolio margin, or one
-//!   that did something whose effect on its balances is not modelled);
+//! - an account that is not followed (not loaded, or one that did something
+//!   whose effect on its balances is not modelled);
+//! - a portfolio-margin account's order that a unified one could not pay;
 //! - a leg priced past the mark that comes within a twentieth of
 //!   [`Figures::charge`] of the limit;
 //! - every account with a position once funding was settled (not recorded).
@@ -152,6 +153,20 @@ impl Budget {
         self.free = self.free.saturating_sub(mul(past, i128::from(z)));
         z
     }
+}
+
+/// Whose transfer, from where, how much.
+type Sent = (u32, Purse, i128);
+
+/// How far an account's margin covers an order that matches at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    /// All of it, or margin is no matter.
+    Whole,
+    /// As far as this reaches.
+    UpTo(Budget),
+    /// Cannot tell.
+    Unknown,
 }
 
 /// The margin check's answer for one leg.
@@ -401,7 +416,7 @@ pub struct Margin {
     /// What was free at the block's updates to a lower cross leverage.
     lowered: Vec<((u32, Asset, u32), Option<i128>)>,
     /// What the sender could send at the block's transfers.
-    sent: Vec<((u32, Purse, i128), Option<i128>)>,
+    sent: Vec<(Sent, Option<(i128, i128)>)>,
     /// Accounts that may wait for [`Margin::settle_spot`].
     open: Vec<u32>,
     epoch: u32,
@@ -922,9 +937,10 @@ impl Margin {
         if let Change::Isolated(uid, asset, ntli) = *change {
             let f = self.iso_figures(uid, asset);
             self.asked.push(((uid, asset, ntli), f));
-            let answer = f.and_then(|f| f.answer(ntli));
-            if answer.is_some_and(|a| a != IsoAnswer::Accepted) {
-                return;
+            match f.and_then(|f| f.answer(ntli)) {
+                Some(IsoAnswer::Accepted) => {}
+                Some(_) => return,
+                None => return self.unfollow(uid),
             }
         }
         if let Change::Leverage(uid, asset, lev, true) = *change {
@@ -934,41 +950,73 @@ impl Margin {
                 self.lowered.push(((uid, asset, lev), room));
                 // Refused: 75 of 75 with less than nothing free, none of 86
                 // others, in blocks 1232430001..=1232440000.
-                if room.is_some_and(|r| r < 0) {
-                    return;
+                match room {
+                    Some(0..) => {}
+                    Some(_) => return,
+                    None => return self.unfollow(uid),
                 }
             }
         }
-        if let Change::Send(Some((uid, purse)), _, micro) = *change {
-            let room = self.sendable(uid, purse);
-            self.sent.push(((uid, purse, micro), room));
-            if room.is_some_and(|r| r < micro) {
-                return;
+        if let Change::Send(from, to, micro) = *change {
+            let room = from.and_then(|(uid, purse)| self.sendable(uid, purse));
+            if let Some((uid, purse)) = from {
+                self.sent.push(((uid, purse, micro), room));
+            }
+            match room {
+                Some((_, most)) if most < micro => return,
+                Some((least, _)) if least >= micro => {}
+                // Whether it goes through is not known: for the rest of the
+                // block neither is what the two have.
+                _ => {
+                    for (uid, _) in from.into_iter().chain(to) {
+                        self.unfollow(uid);
+                    }
+                    return;
+                }
             }
         }
         self.apply(change);
     }
 
-    /// What was there for the block's next transfer like this.
-    pub fn sent(&mut self, uid: u32, purse: Purse, micro: i128) -> Option<i128> {
+    /// What was there for the block's next transfer like this, at least and at
+    /// most.
+    pub fn sent(&mut self, uid: u32, purse: Purse, micro: i128) -> Option<(i128, i128)> {
         let key = (uid, purse, micro);
         let at = self.sent.iter().position(|x| x.0 == key)?;
         self.sent.remove(at).1
     }
 
-    /// What an account can send from a purse: what is free there. `None` for
+    /// What an account can send from a purse, at least and at most: what is
+    /// free there. The docs (margining, transfers) keep back a tenth of the
+    /// positions' value where that is more than their margin; no recorded
+    /// transfer shows it, so between the two there is no answer. `None` for
     /// the spot balance of a standard account, which is no margin, and for a
     /// dex of a unified one: none was recorded.
-    fn sendable(&self, uid: u32, purse: Purse) -> Option<i128> {
+    fn sendable(&self, uid: u32, purse: Purse) -> Option<(i128, i128)> {
         let acct = self.known(uid).filter(|_| !self.blind)?;
         if self.funding && acct.pos.iter().any(|x| x.1.s != 0) {
             return None;
         }
-        match (acct.mode, purse) {
-            (Mode::Standard, Purse::Dex(dex)) => Some(self.free_and_held(acct, dex, 0)?.0),
-            (Mode::Unified, Purse::Spot(token)) => self.free_of(uid, token),
-            _ => None,
+        let (free, coll) = match (acct.mode, purse) {
+            (Mode::Standard, Purse::Dex(dex)) => (self.free_and_held(acct, dex, 0)?.0, None),
+            (Mode::Unified, Purse::Spot(token)) => (self.free_of(uid, token)?, Some(token)),
+            _ => return None,
+        };
+        let (mut value, mut margin) = (0i128, 0i128);
+        for (asset, p) in acct.pos.iter().filter(|x| !x.1.iso) {
+            let am = self.asset(*asset);
+            let there = match purse {
+                Purse::Dex(dex) => am.dex == dex,
+                Purse::Spot(_) => self.collateral(am.dex) == coll,
+            };
+            if there {
+                let v = mul(i128::from(p.s).abs(), i128::from(am.mark));
+                value = value.saturating_add(v);
+                margin = margin.saturating_add(fdiv(v, i128::from(p.lev.max(1))));
+            }
         }
+        let more = fdiv(value, 10).saturating_sub(margin).max(0);
+        Some((free.saturating_sub(more), free))
     }
 
     /// What was free at the block's next update to a lower cross leverage
@@ -1278,6 +1326,24 @@ impl Margin {
         Some(free.saturating_add(back).saturating_sub(held))
     }
 
+    /// How far an order that matches at once is covered. Where
+    /// [`Self::budget`] says nothing, one that passes the check at its full
+    /// size is; so is one that only reduces a position.
+    #[must_use]
+    pub fn cover(&self, uid: u32, asset: Asset, side: Side, px: u64, sz: u64) -> Cover {
+        if !self.assets.contains_key(&asset) {
+            return Cover::Whole;
+        }
+        if let Some(b) = self.budget(uid, asset, side) {
+            return Cover::UpTo(b);
+        }
+        let whole = self.measure(uid, asset, side, px, sz, false);
+        match whole.map(|f| f.verdict()) {
+            Some(Verdict::Pass) => Cover::Whole,
+            _ => Cover::Unknown,
+        }
+    }
+
     /// What the account can spend on an order that matches at once. `None`
     /// where the rule was not seen to hold: the order reduces a position, adds
     /// to an isolated one or adds no reservation, or there are no figures.
@@ -1351,6 +1417,25 @@ impl Margin {
         let dexes = 0..u32::try_from(self.coll.len()).unwrap_or(u32::MAX);
         let mut held = dexes.filter(|&d| self.collateral(d) == Some(token));
         Some(self.free_and_held(acct, held.next()?, 0)?.0)
+    }
+
+    /// [`Self::free_of`] in the middle of a block: with `spot` wei of the token
+    /// that are not held, in the place of the balance at its start.
+    #[must_use]
+    pub fn free_with(&self, uid: u32, token: u32, spot: i128) -> Option<i128> {
+        let acct = self.users.get(&uid).filter(|a| a.followed && !self.blind)?;
+        if self.funding && acct.pos.iter().any(|x| x.1.s != 0) {
+            return None;
+        }
+        let dexes = 0..u32::try_from(self.coll.len()).unwrap_or(u32::MAX);
+        let mut held = dexes.filter(|&d| self.collateral(d) == Some(token));
+        let (free, _) = self.free_and_held(acct, held.next()?, 0)?;
+        if acct.mode == Mode::Standard {
+            return Some(free);
+        }
+        let then = acct.spot.iter().find(|x| x.0 == token);
+        let then = then.map_or(0, |x| fdiv(x.1.saturating_sub(x.2), 100));
+        Some(free.saturating_sub(then).saturating_add(fdiv(spot, 100)))
     }
 
     /// Why [`Margin::check`] abstained.

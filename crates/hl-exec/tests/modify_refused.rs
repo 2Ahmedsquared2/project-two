@@ -276,6 +276,23 @@ fn a_changed_side_or_reduce_only_flag_keeps_the_old_order() {
     for order in [side, flag] {
         assert_kept(order, RejectReason::ModifyChangesOrder);
     }
+    // Not recorded together with another fault, or as a trigger order.
+    let zero = OrderReq { sz: Sz(0), ..side };
+    let tick = OrderReq {
+        pre_reject: Some(RejectReason::TickSize),
+        ..side
+    };
+    let trigger = OrderReq {
+        tif: Tif::Trigger,
+        ..side
+    };
+    for order in [zero, tick, trigger] {
+        let mut e = engine();
+        let before = book(&e);
+        let out = modify(&mut e, OrderRef::Oid(OLD), order);
+        assert_eq!(out.statuses_of(0), &[OrderStatus::Unsupported]);
+        assert_eq!((book(&e), e.next_oid()), (before, NEXT));
+    }
     // The other way round: a reduce-only order replaced by a plain one.
     let mut e = engine();
     e.set_reduce_only(OLD);
@@ -371,11 +388,11 @@ proptest! {
             [Side::Bid, Side::Ask]
                 .into_iter()
                 .flat_map(|s| b.levels(s).flat_map(move |px| b.queue(s, px)))
-                .map(|n| (n.oid, n.user, n.cloid))
+                .map(|n| (n.oid, n.user, n.cloid, n.side))
                 .collect()
         };
         prop_assume!(!live.is_empty());
-        let (oid, user, cloid) = live[pick.index(live.len())];
+        let (oid, user, cloid, side) = live[pick.index(live.len())];
         let target = match cloid {
             Some(c) if by_cloid => OrderRef::Cloid(c),
             _ => OrderRef::Oid(oid),
@@ -391,7 +408,14 @@ proptest! {
         let mut twin = e.clone();
         let m = [ModifyReq { target, order }];
         let out = e.execute_block(0, &[UserAction::Modify { user, modifies: &m }]);
-        prop_assert!(matches!(out.statuses_of(0)[0], OrderStatus::Rejected(_)));
+        // A change of the side with another fault has no answer. An order named
+        // by its cloid may be another one with the same.
+        let st = out.statuses_of(0)[0];
+        let refused = matches!(st, OrderStatus::Rejected(_));
+        prop_assert!(refused || st == OrderStatus::Unsupported);
+        if matches!(target, OrderRef::Oid(_)) {
+            prop_assert_eq!(refused, order.side == side);
+        }
         prop_assert!(out.diffs.is_empty() && out.fills.is_empty());
         prop_assert_eq!(book(&e), book(&twin));
         prop_assert_eq!(e.next_oid(), twin.next_oid());

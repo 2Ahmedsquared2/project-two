@@ -12,7 +12,7 @@
 //! an engine answers as it did without accounts.
 
 use crate::account::{Accounts, StateCheck, UserId};
-use crate::margin::{Budget, Change, Margin, MarkInput, Verdict};
+use crate::margin::{Change, Cover, Margin, MarkInput, Verdict};
 use crate::types::{Asset, Fill, Oid, OrderReq, OrderStatus, Px, RejectReason, Side, Sz, Tif};
 
 /// An order leg about to reach the book.
@@ -69,10 +69,9 @@ pub trait AccountHook {
         None
     }
 
-    /// What the account can spend on an order that matches at once; `None`:
-    /// no limit is known.
-    fn budget(&self, _uid: UserId, _order: &OrderReq) -> Option<Budget> {
-        None
+    /// How far the account's margin covers an order that matches at once.
+    fn cover(&self, _uid: UserId, _order: &OrderReq) -> Cover {
+        Cover::Whole
     }
 
     /// A resting order was filled.
@@ -122,16 +121,20 @@ impl Rules {
         &self.abstained
     }
 
-    /// The order holds collateral that the account's free margin, where it is
-    /// known, does not cover.
+    /// The order holds collateral that the account's free margin does not
+    /// cover, or may not.
     fn short_of_margin(&self, leg: &StateLeg<'_>, accounts: &Accounts) -> bool {
         let Some((token, need)) = accounts.checks().spot.holds_collateral(leg) else {
             return false;
         };
-        let margin = self.margin.as_ref();
-        let free = margin.and_then(|m| m.free_of(leg.uid.0, u32::from(token)));
+        let Some(margin) = self.margin.as_ref() else {
+            return false;
+        };
+        let c = accounts.checks().spot.cell(leg.uid, token);
+        let spot = c.total.saturating_sub(c.hold).saturating_sub(c.owed);
+        let free = margin.free_with(leg.uid.0, u32::from(token), spot);
         // Spot wei of a collateral token are hundredths of a micro-dollar.
-        free.is_some_and(|f| f.saturating_mul(100) < need)
+        free.is_none_or(|f| f.saturating_mul(100) < need)
     }
 
     /// The margin state, when loaded.
@@ -182,8 +185,10 @@ impl AccountHook for Rules {
         self.margin.as_ref()?.known_mark(asset).map(Px)
     }
 
-    fn budget(&self, uid: UserId, o: &OrderReq) -> Option<Budget> {
-        self.margin.as_ref()?.budget(uid.0, o.asset, o.side)
+    fn cover(&self, uid: UserId, o: &OrderReq) -> Cover {
+        self.margin.as_ref().map_or(Cover::Whole, |m| {
+            m.cover(uid.0, o.asset, o.side, o.px.0, o.sz.0)
+        })
     }
 
     // One arm per rule as they are built, each rule in its own file.

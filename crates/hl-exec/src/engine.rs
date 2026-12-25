@@ -46,10 +46,12 @@
 //! - outcome markets, only where the driver paired the two books
 //!   ([`Engine::set_pair`]): the two coins of an outcome match each other.
 //!   See `Engine::place_paired` for the rules and what they rest on.
-//! - NOT modelled, answered `Unsupported` (the block cannot count): spot
-//!   balances, reduce-only, trigger / TP-SL orders, open-order limits,
-//!   scheduleCancel, TWAP, EVM, every non-trading action, and anything native
-//!   does at block boundaries (expiry, liquidation, triggers, funding).
+//! - spot balances, reduce-only orders, open-order limits and trigger orders
+//!   that wait, only once the driver loaded what they rest on
+//!   ([`crate::checks`]); else `Unsupported`.
+//! - NOT modelled (the block cannot count): non-trading actions, which the
+//!   driver answers, and what native does at block boundaries (expiry,
+//!   liquidation, triggers, funding).
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -57,8 +59,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::account::{AccountCapacity, AccountRules, Accounts, AssetIx, StateCheck, UserId};
 use crate::book::{crosses, Book, BookError, NewOrder, OwnerTag, Restored, Taker};
 use crate::hook::{AccountHook, Rested, Rules, StateLeg};
-use crate::margin::Change;
-use crate::margin::MarkInput;
+use crate::margin::{Change, Cover, MarkInput};
 use crate::reduce_only::ReduceOnly;
 use crate::types::{
     ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, Fill,
@@ -1209,10 +1210,53 @@ impl<H: AccountHook> Engine<H> {
         }
     }
 
+    /// An order that matches at once as far as the book fills it, at the worst
+    /// price it meets.
+    fn met(&self, b: u32, user: User, o: &OrderReq) -> OrderReq {
+        let family = family_of(&self.families, user);
+        let book = &self.books[ix(b)];
+        let opp = o.side.opposite();
+        let (mut filled, mut worst) = (0u64, o.px);
+        for px in book.levels(opp) {
+            let reach = match o.side {
+                Side::Bid => px <= o.px,
+                Side::Ask => px >= o.px,
+            };
+            if !reach || filled >= o.sz.0 {
+                break;
+            }
+            for maker in book.queue(opp, px) {
+                if !(self.config.stp && (maker.user == user || family.contains(&maker.user))) {
+                    filled = filled.saturating_add(maker.sz.0);
+                    worst = px;
+                }
+                if filled >= o.sz.0 {
+                    break;
+                }
+            }
+        }
+        OrderReq {
+            px: worst,
+            sz: Sz(filled.min(o.sz.0)),
+            ..*o
+        }
+    }
+
     /// The lots of an order that its account's margin covers, when that is
-    /// less than what the book would fill.
-    fn covered(&self, b: u32, uid: UserId, user: User, o: &OrderReq) -> Option<u64> {
-        let mut budget = self.hook.budget(uid, o)?;
+    /// less than what the book would fill. `Err`: cannot tell.
+    fn covered(&self, b: u32, uid: UserId, user: User, o: &OrderReq) -> Result<Option<u64>, ()> {
+        let mut cover = self.hook.cover(uid, o);
+        if cover == Cover::Unknown && !self.own_order && o.tif == Tif::Ioc {
+            // It pays what it meets, not its limit.
+            cover = self.hook.cover(uid, &self.met(b, user, o));
+        }
+        let mut budget = match cover {
+            Cover::Whole => return Ok(None),
+            Cover::UpTo(b) => b,
+            // The slices of TWAPs were all counted without a limit here.
+            Cover::Unknown if self.own_order => return Ok(None),
+            Cover::Unknown => return Err(()),
+        };
         let family = family_of(&self.families, user);
         let book = &self.books[ix(b)];
         let opp = o.side.opposite();
@@ -1234,14 +1278,14 @@ impl<H: AccountHook> Engine<H> {
                 let got = budget.take(px.0, want);
                 filled += got;
                 if got < want {
-                    return Some(filled);
+                    return Ok(Some(filled));
                 }
                 if filled == o.sz.0 {
-                    return None;
+                    return Ok(None);
                 }
             }
         }
-        None
+        Ok(None)
     }
 
     /// A GTC or IOC order. `whole`: it is reduce-only and takes all there is
@@ -1272,18 +1316,20 @@ impl<H: AccountHook> Engine<H> {
         let covered = if crosses {
             self.covered(b, tag.uid, user, o)
         } else {
-            None
+            Ok(None)
         };
-        if covered == Some(0) {
+        let covered = match covered {
             // Native ended all 94 TWAPs of an account without margin at their
-            // first slice, for one oid each. An action's leg has passed the
-            // one-lot check: not recorded.
-            return if self.own_order {
-                OrderStatus::Rejected(RejectReason::InsufficientMargin)
-            } else {
-                OrderStatus::Unsupported
-            };
-        }
+            // first slice, for one oid each.
+            Ok(Some(0)) if self.own_order => {
+                return OrderStatus::Rejected(RejectReason::InsufficientMargin);
+            }
+            Ok(None) => None,
+            Ok(cut) if self.own_order => cut,
+            // Where an action's order is cut, the size was native's in 48 of
+            // 65 recorded ones: too few for an answer.
+            _ => return OrderStatus::Unsupported,
+        };
         let book = &mut self.books[ix(b)];
         if o.tif == Tif::Gtc && !book.has_room(o.side, o.px, o.sz.0) {
             return OrderStatus::Rejected(RejectReason::LevelOverflow);
@@ -1307,14 +1353,8 @@ impl<H: AccountHook> Engine<H> {
             // 30 of 31 such orders took two oids. A GTC one was not recorded.
             let _ = self.take_oid(None);
         }
-        self.finish_taker(
-            b,
-            new,
-            tag,
-            o,
-            (d0, f0),
-            (m.filled, m.notional, m.remaining),
-        )
+        let filled = (m.filled, m.notional, m.remaining);
+        self.finish_taker(b, new, tag, o, (d0, f0), filled)
     }
 
     /// After a taker's matching (its diffs from `d0`, its fills from `f0`):
@@ -1762,6 +1802,8 @@ impl<H: AccountHook> Engine<H> {
     /// - stays, and native refuses: a modify that changes the side or the
     ///   reduce-only flag. Blocks 1232430001..=1232440000: 83 of 83 legs of a
     ///   known old order (71 side, 12 flag), and none of 167,977 that keep both.
+    ///   With another fault besides, as a trigger order or on another asset it
+    ///   was not recorded: `Unsupported`, and the old order stays.
     fn modify(&mut self, who: Signer, m: &ModifyReq, now: u64) -> OrderStatus {
         if !self.by_asset.contains_key(&m.order.asset) {
             self.no_oid(m.order.oid_hint);
@@ -1780,7 +1822,13 @@ impl<H: AccountHook> Engine<H> {
         let old = self.books[ix(b)].raw_node(slot);
         if old.side != m.order.side || old.reduce_only != m.order.reduce_only {
             self.no_oid(m.order.oid_hint);
-            return OrderStatus::Rejected(RejectReason::ModifyChangesOrder);
+            let good = !matches!(self.admit(&m.order), Err(NotAdmitted::Refused(_)));
+            let plain = matches!(m.order.tif, Tif::Alo | Tif::Gtc | Tif::Ioc);
+            return if good && plain && self.by_asset.get(&m.order.asset) == Some(&b) {
+                OrderStatus::Rejected(RejectReason::ModifyChangesOrder)
+            } else {
+                OrderStatus::Unsupported
+            };
         }
         let admitted = self.admit(&m.order);
         if !matches!(admitted, Err(NotAdmitted::Refused(_))) {

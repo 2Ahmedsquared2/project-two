@@ -314,7 +314,11 @@ fn run(acts: &[Act]) -> Result<(), String> {
                     .is_some_and(|o| o.side != rside(side(bid)));
                 if flips {
                     // Native's rule, which the reference book does not have.
-                    let want = OrderStatus::Rejected(RejectReason::ModifyChangesOrder);
+                    let want = if sz == 0 || tt == Tif::Other {
+                        OrderStatus::Unsupported
+                    } else {
+                        OrderStatus::Rejected(RejectReason::ModifyChangesOrder)
+                    };
                     if st != want || e.next_oid() != before {
                         return Err(format!("act {i} {a:?}: ours {st:?} for the other side"));
                     }

@@ -17,13 +17,14 @@ use hl_exec::margin::{Change, Margin, MarkInput, Mode, Pos, Purse};
 use hl_exec::{Asset, Side};
 use serde_json::Value;
 
+use super::moves::NEW_ACCOUNT;
 use super::{lots_of, parse_fixed, parse_user, AssetGrid, HlExecEngine};
 use crate::accounts::{MarginSeed, NativeFill};
 use crate::engine::UserAction;
 use crate::replay::ReplayBlock;
 
 /// Decimals of a dollar amount in millionths.
-const MICRO: u32 = 6;
+pub(super) const MICRO: u32 = 6;
 /// Decimals a mark candidate keeps below the price grid
 /// ([`hl_exec::margin::MARK_SCALE`]).
 const BELOW_GRID: u32 = 6;
@@ -328,9 +329,15 @@ impl HlExecEngine {
     /// legs after it in its block.
     pub(super) fn margin_changes(&self, a: &UserAction<'_>) -> Vec<Change> {
         let mut out = Vec::new();
-        if self.inner.hook().margin().is_some() {
+        let mine = |u| self.owns_what_it_moves(a.action, u);
+        if self.inner.hook().margin().is_some() && Self::owner(a).is_none_or(mine) {
             let who = a.vault_address.or(a.user);
             self.action_ops(a.action_type, a.action, who, false, &mut out);
+            // That the sender is lost is for after the block: its answer
+            // needs what it had.
+            if matches!(out.first(), Some(Change::Send(..))) {
+                out.truncate(1);
+            }
         }
         out
     }
@@ -342,6 +349,7 @@ impl HlExecEngine {
     pub fn learn_block(&mut self, b: &ReplayBlock, fills: Option<&[NativeFill]>, corrected: bool) {
         if !corrected {
             self.learn_approvals(b);
+            self.learn_rights(b, false);
             self.checks
                 .settle_equal(&mut self.inner, &b.user_actions(), b.native_responses());
         }
@@ -363,6 +371,11 @@ impl HlExecEngine {
             if res.get("status").and_then(Value::as_str) == Some("ok") {
                 let who = a.vault_address.or(a.user);
                 self.action_ops(a.action_type, a.action, who, false, &mut ops);
+                // From now on it is there: only the first transfer pays.
+                if super::moves::handles(a.action_type) {
+                    let to = text(a.action, "destination").and_then(parse_user);
+                    self.rights.made.extend(to);
+                }
             }
         }
         let Some(m) = self.inner.hook_mut().margin_mut() else {
@@ -535,6 +548,19 @@ impl HlExecEngine {
         let amount = || scaled(x.get("amount")?.as_str()?, MICRO).filter(|a| *a >= 0);
         let to = |key: &str| text(x, key).and_then(|a| self.uid(a));
         let main = Purse::Dex(0);
+        // A new account costs its sender a dollar, out of the same purse: to
+        // the micro-dollar for the 11 that one account paid from its perp
+        // funds in blocks 1232430001..=1232440000. From a shared balance it
+        // was not measured.
+        let new = text(x, "destination").is_some_and(|d| !self.has_account(d));
+        let send = |from: Option<(u32, Purse)>, dst, amt: i128| match from {
+            Some((u, purse)) if new => {
+                let all = Change::Send(from, None, amt.saturating_add(NEW_ACCOUNT));
+                let shared = matches!(purse, Purse::Spot(_)).then_some(Change::Lose(u));
+                std::iter::once(all).chain(shared).collect()
+            }
+            _ => vec![Change::Send(from, dst, amt)],
+        };
         Some(match ty {
             "sendAsset" | "agentSendAsset" => {
                 let from = text(x, "fromSubAccount").map_or(Some(who), |a| self.uid(a));
@@ -547,12 +573,12 @@ impl HlExecEngine {
                 let src = self.purse(x.get("sourceDex")?.as_str()?)?;
                 let into = self.purse(x.get("destinationDex")?.as_str()?)?;
                 let amt = amount()?;
-                let (from, dst) = (from.map(|u| (u, src)), dst.map(|u| (u, into)));
-                vec![Change::Send(from, dst, amt)]
+                let dst = dst.map(|u| (u, into));
+                send(from.map(|u| (u, src)), dst, amt)
             }
             "usdSend" => {
                 let dst = to("destination").map(|u| (u, main));
-                vec![Change::Send(Some((who, main)), dst, amount()?)]
+                send(Some((who, main)), dst, amount()?)
             }
             "usdClassTransfer" => {
                 let (perp, spot) = (Some((who, main)), Some((who, Purse::Spot(USDC))));
