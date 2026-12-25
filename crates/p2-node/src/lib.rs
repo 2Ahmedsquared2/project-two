@@ -15,6 +15,7 @@ pub mod grids;
 pub mod hl_exec_engine;
 pub mod native_times;
 pub mod replay;
+pub mod signer;
 pub mod source;
 pub mod state_file;
 pub mod stats;

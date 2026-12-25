@@ -50,6 +50,7 @@ fn run(e: &mut HlExecEngine, t: u64, action: &Value) -> BlockOutcome {
         user: Some(MAKER),
         vault_address: None,
         expires_after: None,
+        signature: None,
     };
     e.execute_block_bundled(t, &[ua], &[1])
 }
