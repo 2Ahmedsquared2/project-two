@@ -139,7 +139,7 @@ pub struct MatchResult {
 
 /// The taker side of a match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Taker {
+pub struct Taker<'a> {
     /// Taker oid.
     pub oid: Oid,
     /// Taker user.
@@ -152,8 +152,11 @@ pub struct Taker {
     pub sz: Sz,
     /// Self-trade prevention: a resting order of the same user is removed
     /// instead of filled and matching continues (Hyperliquid docs,
-    /// trading/self-trade-prevention; exact-address scope).
+    /// trading/self-trade-prevention).
     pub stp: bool,
+    /// Whose resting orders count as the taker's own too: the child vaults of
+    /// one parent never trade with each other. Empty for almost everyone.
+    pub family: &'a [User],
 }
 
 /// One journaled change, undone by [`Book::rollback`].
@@ -709,7 +712,7 @@ impl Book {
     /// anything.
     pub fn match_taker(
         &mut self,
-        t: Taker,
+        t: Taker<'_>,
         diffs: &mut Vec<BookDiff>,
         fills: &mut Vec<Fill>,
     ) -> MatchResult {
@@ -728,7 +731,7 @@ impl Book {
             }
             let slot = self.levels[idx(lvl)].head;
             let maker = self.nodes[idx(slot)];
-            if t.stp && maker.user == t.user {
+            if t.stp && (maker.user == t.user || t.family.contains(&maker.user)) {
                 diffs.push(self.diff(&maker, DiffKind::Remove));
                 let _ = self.remove(slot);
                 r.stp_cancels = r.stp_cancels.saturating_add(1);

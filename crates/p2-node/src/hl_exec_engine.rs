@@ -472,6 +472,11 @@ impl HlExecEngine {
             let (sub, master) = pair.ok_or("a sub-account's address does not parse")?;
             self.masters.insert(sub, master);
         }
+        for family in &seed.siblings {
+            let users: Option<Vec<User>> = family.iter().map(|u| parse_user(u)).collect();
+            let users = users.ok_or("a child vault's address does not parse")?;
+            self.inner.add_family(&users);
+        }
         for user in &seed.users {
             let user = parse_user(user).ok_or("a user's address does not parse")?;
             self.inner.set_positions_known(user, true);
@@ -1171,7 +1176,7 @@ impl HlExecEngine {
                 0 => Plan::Moves(self.margin_changes(a)),
                 legs => Plan::OidsOnly {
                     legs,
-                    taker: false,
+                    taker: pass_of(a.action_type, a.action) == 2,
                     why: NOT_AN_ORDER,
                 },
             },
@@ -2266,7 +2271,7 @@ impl HlExecEngine {
         // After the cancels: one of the block may have run before the order.
         let mut doubtful = Vec::new();
         let pairs = Self::printed_pairs(b, out);
-        let walk = OidWalk::new(b);
+        let walk = self.walk(b);
         let printed = b.native_responses().iter().flat_map(statuses);
         let first = printed.filter_map(placed_oid).min();
         self.unheld.close(first);
@@ -2364,13 +2369,107 @@ impl HlExecEngine {
         news
     }
 
+    fn walk(&self, b: &ReplayBlock) -> OidWalk {
+        OidWalk::new(b, &self.after_own(b))
+    }
+
+    /// The legs without a match that may have cancelled a resting order of
+    /// their own account or family, and the oids each took: two, or `None`
+    /// when the block does not tell which leg, or whether a cancel, did it.
+    fn after_own(&self, b: &ReplayBlock) -> HashMap<(usize, usize), Option<u64>> {
+        let mut found = HashMap::new();
+        let filled = |d: &&BookDiff| matches!(d.raw_book_diff, DiffKind::Update { .. });
+        let filled: HashSet<u64> = b
+            .native_diffs()
+            .iter()
+            .filter(filled)
+            .map(|d| d.oid)
+            .collect();
+        let gone: Vec<(&BookDiff, User)> = b
+            .native_diffs()
+            .iter()
+            .filter(|d| d.raw_book_diff == DiffKind::Remove && !filled.contains(&d.oid))
+            .filter_map(|d| Some((d, parse_user(&d.user)?)))
+            .collect();
+        if gone.is_empty() {
+            return found;
+        }
+        let acts = b.user_actions();
+        // What the owners took away themselves.
+        let mut by_oid = HashSet::new();
+        let mut by_cloid = HashSet::new();
+        for (a, native) in acts.iter().zip(b.native_responses()) {
+            let Some(user) = Self::owner(a) else { continue };
+            let refs: Vec<OrderRef> = if matches!(a.action_type, "cancel" | "cancelByCloid") {
+                let cancels = a.action["cancels"].as_array().into_iter().flatten();
+                let done = cancels
+                    .zip(statuses(native))
+                    .filter(|(_, s)| *s == "success");
+                done.filter_map(|(c, _)| cancel_of(c, a.action_type == "cancelByCloid"))
+                    .map(|c| c.target)
+                    .collect()
+            } else {
+                targets(a.action)
+            };
+            for r in refs {
+                match r {
+                    OrderRef::Oid(o) => drop(by_oid.insert(o.0)),
+                    OrderRef::Cloid(_) => drop(by_cloid.insert(user)),
+                }
+            }
+        }
+        let mut claimed: HashMap<u64, Vec<(usize, usize)>> = HashMap::new();
+        for (i, (a, native)) in acts.iter().zip(b.native_responses()).enumerate() {
+            let Some(user) = Self::owner(a) else { continue };
+            let family = self.inner.family(user);
+            for (l, (o, s)) in order_legs(a.action)
+                .into_iter()
+                .zip(statuses(native))
+                .enumerate()
+            {
+                let text = s["error"].as_str().unwrap_or_default();
+                if !text.contains("could not immediately match") {
+                    continue;
+                }
+                let grid = o["a"]
+                    .as_u64()
+                    .and_then(|a| self.grid(u32::try_from(a).ok()?));
+                let Some(g) = grid else { continue };
+                let px = |p: &str| parse_fixed(p, g.px_decimals);
+                let Some(limit) = o["p"].as_str().and_then(px) else {
+                    continue;
+                };
+                for (d, owner) in &gone {
+                    let at = px(&d.px);
+                    let met = match o["b"].as_bool() {
+                        Some(true) => {
+                            d.side != Some(NodeSide::Bid) && at.is_some_and(|p| p <= limit)
+                        }
+                        _ => d.side != Some(NodeSide::Ask) && at.is_some_and(|p| p >= limit),
+                    };
+                    let kin = *owner == user || family.contains(owner);
+                    if !(kin && met && d.coin == g.coin) || by_oid.contains(&d.oid) {
+                        continue;
+                    }
+                    let sure = !by_cloid.contains(owner);
+                    found.insert((i, l), sure.then_some(2));
+                    claimed.entry(d.oid).or_default().push((i, l));
+                }
+            }
+        }
+        for legs in claimed.values().filter(|c| c.len() > 1) {
+            found.extend(legs.iter().map(|&at| (at, None)));
+        }
+        found
+    }
+
     /// What native's block says of each order it placed, by oid. An order
     /// that rests and is not in here (a trigger that fired, an action we do
     /// not read) has an unknown cloid and priority.
     fn placed(&self, b: &ReplayBlock) -> HashMap<u64, Placed> {
         let mut by_oid = HashMap::new();
         let mut single = Vec::new();
-        let walk = OidWalk::new(b);
+        let walk = self.walk(b);
         let news = b.native_diffs().iter();
         let news = news.filter(|d| matches!(d.raw_book_diff, DiffKind::New { .. }));
         let news: HashMap<u64, &BookDiff> = news.map(|d| (d.oid, d)).collect();
@@ -2496,7 +2595,7 @@ impl HlExecEngine {
                 next = next.max(d.oid.saturating_add(1));
             }
         }
-        if let Some(n) = OidWalk::new(b).next {
+        if let Some(n) = self.walk(b).next {
             return next.max(n);
         }
         let after = self.inner.next_oid().0;
@@ -2628,7 +2727,8 @@ struct OidWalk {
 }
 
 impl OidWalk {
-    fn new(b: &ReplayBlock) -> Self {
+    /// `cancelled`: see [`HlExecEngine::after_own`].
+    fn new(b: &ReplayBlock, cancelled: &HashMap<(usize, usize), Option<u64>>) -> Self {
         // In the order they ran: action and leg, printed oid, oids spent.
         type Leg = ((usize, usize), Option<u64>, Option<u64>);
         let mut run: Vec<Leg> = Vec::new();
@@ -2669,7 +2769,9 @@ impl OidWalk {
                 let legs = legs.unwrap_or(std::slice::from_ref(&whole));
                 run.extend(legs.iter().enumerate().map(|(l, leg)| {
                     let oid = placed_oid(leg);
-                    ((i, l), oid, oid.map(|_| 1).or_else(|| oids_spent(leg)))
+                    let cost = cancelled.get(&(i, l)).copied();
+                    let cost = cost.unwrap_or_else(|| oids_spent(leg));
+                    ((i, l), oid, oid.map(|_| 1).or(cost))
                 }));
             }
         }
@@ -2724,6 +2826,8 @@ fn pass_of(ty: &str, action: &Value) -> u8 {
     let alo = |l: &&Value| l.pointer("/t/limit/tif").and_then(Value::as_str) == Some("Alo");
     match ty {
         "cancel" | "cancelByCloid" => 1,
+        // By the oids printed around it: 26 of 26 where they can tell.
+        "userOutcome" if oids_taken(action) > 0 => 2,
         _ => u8::from(!order_legs(action).iter().all(alo)) * 2,
     }
 }

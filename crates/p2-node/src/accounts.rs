@@ -31,6 +31,10 @@ pub struct AccountSeed {
     /// `(sub-account, master)`.
     #[serde(default)]
     pub masters: Vec<(String, String)>,
+    /// The child vaults of each parent vault: they do not trade with each
+    /// other.
+    #[serde(default)]
+    pub siblings: Vec<Vec<String>>,
     /// Running TWAPs.
     #[serde(default)]
     pub twaps: Vec<crate::twap::TwapSeed>,
