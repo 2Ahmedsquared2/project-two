@@ -39,6 +39,8 @@ mod decimal;
 mod ecdsa;
 mod hex;
 mod network;
+mod ordered;
+mod recover;
 mod signing;
 
 pub use action::{Action, Cloid, EncodeError, LimitOrder, Tif};
@@ -48,4 +50,6 @@ pub use client::{
 };
 pub use decimal::{Decimal8, ParseDecimalError, PxRuleError};
 pub use network::{Network, EXCHANGE_PATH, TESTNET_API_URL};
+pub use ordered::{parse_json, Json, OrderedError};
+pub use recover::{connection_id_of, recover_l1, Source};
 pub use signing::{connection_id, SignError, Signature, SignedAction, Signer, L1_CHAIN_ID};
