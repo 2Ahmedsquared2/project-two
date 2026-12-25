@@ -121,7 +121,7 @@ fn a_whole_price_may_have_any_number_of_figures() {
 
 /// Prices and sizes made up; the rule is of blocks 1232430001..=1232440000.
 #[test]
-fn a_price_twenty_times_off_is_refused_and_takes_no_oid() {
+fn a_price_twenty_times_off_refuses_the_order_and_takes_no_oid() {
     let book = |e: &mut HlExecEngine| {
         let two = order(&[
             leg(0, true, "40000", "0.01", "Gtc"),
@@ -142,13 +142,19 @@ fn a_price_twenty_times_off_is_refused_and_takes_no_oid() {
         let mut e = engine();
         book(&mut e);
         let good = leg(0, true, "39000", "0.01", "Gtc");
-        let (r, _) = run(&mut e, Some(A), &order(&[far.clone(), good]));
-        let want = if rests {
-            json!([{"resting":{"oid":2}}, {"resting":{"oid":3}}])
+        // One answer for all the legs, in 60 of 60 orders with more than one.
+        let both = order(&[good.clone(), far.clone(), good.clone()]);
+        let (r, d) = run(&mut e, Some(A), &both);
+        let (want, next) = if rests {
+            let oids = [2, 3, 4].map(|o| json!({"resting":{"oid":o}}));
+            (json!(oids), 5)
         } else {
-            json!([{ "error": text }, {"resting":{"oid":2}}])
+            (json!([{ "error": text }]), 2)
         };
         assert_eq!(r, statuses(&want), "{far}");
+        assert_eq!(d.len(), if rests { 3 } else { 0 });
+        let (r, _) = run(&mut e, Some(A), &order(&[good]));
+        assert_eq!(r, statuses(&json!([{"resting":{"oid":next}}])));
     }
     // Too close to the edge to tell, and never recorded on a modify.
     let mut e = engine();
