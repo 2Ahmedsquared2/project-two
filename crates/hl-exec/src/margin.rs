@@ -23,6 +23,16 @@ use crate::engine::Fx;
 use crate::types::{Asset, Side};
 use crate::votes::{VoteInput, Votes};
 
+/// The leverage up to which a dex lends its free margin to the others of a
+/// unified account: `max_withdraw_leverage` in native's state.
+const fn lend_leverage(dex: u32) -> i128 {
+    if dex == 0 {
+        10
+    } else {
+        50
+    }
+}
+
 /// Floor of `a / b`; 0 when `b` is not positive.
 fn fdiv(a: i128, b: i128) -> i128 {
     if b <= 0 {
@@ -1344,6 +1354,7 @@ impl Margin {
         lots[ask] = lots[ask].saturating_add(measured);
         let after = fdiv(needs(ntl, lots, pos, mark)[ask], lev);
         let (free, held) = self.free_and_held(acct, am.dex, entry.reserved)?;
+        let free = free.saturating_sub(self.kept_elsewhere(acct, am.dex));
         let own_loss = loss(buy, px, mark, measured);
         let charge = if one_lot {
             0
@@ -1444,6 +1455,42 @@ impl Margin {
             mark,
             lev,
             lots: 0,
+        })
+    }
+
+    /// What the other dexes of a unified account have free but do not lend to
+    /// `dex`: each keeps the margin its positions would need at
+    /// [`lend_leverage`]. Recorded: an account with 36 dollars free in the main
+    /// dex, all of it under that limit, was refused 141 orders elsewhere.
+    /// Not for portfolio margin: such accounts went past it.
+    fn kept_elsewhere(&self, acct: &Acct, dex: u32) -> i128 {
+        if acct.mode != Mode::Unified {
+            return 0;
+        }
+        let coll = self.collateral(dex);
+        let dexes = u32::try_from(self.coll.len()).unwrap_or(u32::MAX);
+        let others = (0..dexes).filter(|&d| d != dex && self.collateral(d) == coll);
+        others.fold(0i128, |kept, d| {
+            let (mut free, mut more) = (acct.cash(d), 0i128);
+            let here = acct.pos.iter().filter(|x| x.1.s != 0 && !x.1.iso);
+            for (asset, p) in here {
+                let am = self.asset(*asset);
+                if am.dex != d {
+                    continue;
+                }
+                let worth = mul(i128::from(p.s), i128::from(am.mark));
+                let value = worth.saturating_abs();
+                let margin = fdiv(value, i128::from(p.lev.max(1)));
+                free = free.saturating_add(worth).saturating_sub(margin);
+                let lent = fdiv(value, lend_leverage(d)).saturating_sub(margin);
+                more = more.saturating_add(lent.max(0));
+            }
+            if more == 0 {
+                return kept;
+            }
+            let there = acct.trk.iter().filter(|x| self.asset(x.0).dex == d);
+            let held = there.fold(0i128, |sum, x| sum.saturating_add(x.1.reserved));
+            kept.saturating_add(more.min(free.saturating_sub(held)).max(0))
         })
     }
 
@@ -1682,6 +1729,52 @@ mod tests {
         let f = m.figures(U, BTC, Side::Bid, 105, 100, false);
         assert_eq!(f.map(|f| (f.room, f.own_loss)), Some((0, 500)));
         assert_eq!(m.check(U, BTC, Side::Bid, 106, 100, false), Verdict::Refuse);
+    }
+
+    /// The main dex keeps a tenth of its positions' value for itself.
+    #[test]
+    fn a_unified_account_borrows_from_the_main_dex_only_what_that_can_lend() {
+        let with = |mode, equity: i128| {
+            // 1,000 BTC lots worth 100,000: 5,000 of margin at 20 times.
+            let mut m = state(mode, equity - 100_000);
+            let p = Pos {
+                s: 1_000,
+                lev: 20,
+                iso: false,
+                iu: 0,
+            };
+            m.set_position(U, BTC, p);
+            m
+        };
+        let alt = |m: &Margin, sz| m.check(U, ALT, Side::Bid, 50, sz, false);
+        // 2,000 more than the margin, but less than the tenth.
+        let m = with(Mode::Unified, 7_000);
+        assert_eq!(alt(&m, 1), Verdict::Refuse);
+        assert_eq!(m.check(U, BTC, Side::Bid, 100, 1, false), Verdict::Pass);
+        // 20 over the tenth: enough for 4 lots at 10 times.
+        let m = with(Mode::Unified, 10_020);
+        assert_eq!(alt(&m, 4), Verdict::Pass);
+        assert_eq!(alt(&m, 5), Verdict::Refuse);
+        // Less than its margin: what is missing counts in full.
+        let mut m = with(Mode::Unified, 4_900);
+        m.set_cash(U, 1, 110);
+        assert_eq!(alt(&m, 2), Verdict::Pass);
+        assert_eq!(alt(&m, 3), Verdict::Refuse);
+        // Portfolio margin is not held to it.
+        let m = with(Mode::Portfolio, 7_000);
+        assert_eq!(alt(&m, 1), Verdict::Pass);
+        // A builder dex lends all but its margin.
+        let mut m = state(Mode::Unified, 0);
+        let p = Pos {
+            s: 100,
+            lev: 20,
+            iso: false,
+            iu: 0,
+        };
+        m.set_position(U, ALT, p);
+        m.set_cash(U, 1, 260 - 5_000);
+        assert_eq!(m.check(U, BTC, Side::Bid, 100, 2, false), Verdict::Pass);
+        assert_eq!(m.check(U, BTC, Side::Bid, 100, 3, false), Verdict::Refuse);
     }
 
     /// The other open orders weigh on a leg priced past the mark.
