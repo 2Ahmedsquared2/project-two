@@ -1495,7 +1495,7 @@ upload_lines() { # the keys start with session1-, the only ones the upload role 
 
 mac_line() { # is records.tgz small enough for the Mac; it stays in out/ either way
   local f="$SESSION_DIR/out/records.tgz" n limit="$((MAX_TGZ_BYTES / 1000000)) MB"
-  manual "records.tgz holds host names, addresses and peers (logs, host-before, host-after): never commit a file from it as it is"
+  manual "records.tgz holds host names, addresses, peers, the asset tag and the bucket's name (logs, host-before, host-after, upload.conf): never commit a file from it as it is"
   if ((DRY == 1)); then
     manual "copy records.tgz, and nothing else, from the bucket to the Mac; not when it is over $limit (the real run prints its size and says which)"
   elif [ ! -s "$f" ]; then

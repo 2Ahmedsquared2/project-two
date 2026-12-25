@@ -17,3 +17,12 @@ __pycache__/
 /host/__pycache__/
 records.tgz
 session1-*.tar.*
+# and so does what comes out of its archives (formal/replay/ is ours and stays)
+session1/
+host-before/
+host-after/
+upload.conf
+upload-test.log
+/replay/
+**/replay/raw/
+**/replay/session/

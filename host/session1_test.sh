@@ -1734,4 +1734,11 @@ node_home l2; mkdir "$work/l2/session1"
 fn "$work/l2" 'curl() { return 28; }; take_snapshot later' > /dev/null
 expect "L2: a failed snapshot is recorded with its time" 0 0 "^later FAILED .* wall_ms [0-9]* at 20[0-9-]*T[0-9:]*Z\$" "$(cat "$work/l2/session1/snapshots.txt")"
 
+# S8: what comes out of the archives names the machine and the bucket too: git ignores it, and the page says what it holds.
+for f in session1/run.log host-before/x host-after/x upload.conf replay/x got/replay/raw/x got/replay/session/replay.log; do
+  git -C "$here/.." check-ignore -q --no-index "$f" && ok "S8: git ignores $f" || bad "S8: git ignores $f"
+done
+git -C "$here/.." check-ignore -q --no-index formal/replay/run.sh && bad "S8: but not our own formal/replay" || ok "S8: but not our own formal/replay"
+expect "S8: the page names the asset tag and the bucket among what records.tgz holds" 0 0 "No file from .records.tgz. is committed[^|]*asset tag[^|]*upload.conf[^|]*bucket" "$pagetext"
+
 exit "$fail"

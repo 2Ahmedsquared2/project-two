@@ -533,7 +533,9 @@ session ran with `--upload-unchecked`) the same holds for the volume, and:
    prints its size. Over 500 MB it prints `do NOT copy records.tgz to the Mac`,
    and the file stays on the disk. The raw capture stays in the bucket.
    **No file from `records.tgz` is committed as it is: it holds host names,
-   addresses and peers.**
+   addresses and peers, the machine's asset tag (on AWS that can be the instance
+   id), and `upload.conf` with the bucket's name.** It goes to the private bucket
+   and to the Mac, nowhere else.
 3. Stop the machine and confirm it. Never terminate it:
 
    ```
