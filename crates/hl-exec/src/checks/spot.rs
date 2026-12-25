@@ -22,12 +22,18 @@
 //! The refusal spends two order ids. A post-only order that would cross is
 //! refused for that first.
 //!
-//! No answer (abstention): a portfolio-margin account; a unified account
-//! with perp exposure on a collateral token; an account after an action that
-//! moves funds and is not applied here, after an EVM transaction, after a
-//! fill of ours whose fee is not known, or whose balance fell below zero; a
-//! market whose tokens the state file does not hold; a short IOC on an
-//! outcome market.
+//! What we hold of a balance is a range. `total` is the least the account
+//! may have, and is mostly exact. It may have more after a move we know only
+//! a bound of ([`SpotBalances::may_have_lost`]), after a credit no action
+//! shows ([`SpotBalances::may_have_gained`]), and when a trade or a hold of
+//! native's took more than we had. An order that the least amount covers
+//! passes; one that the most amount does not cover is refused.
+//!
+//! No answer (abstention): an order between the two; a portfolio-margin
+//! account; a unified account with perp exposure on a collateral token; an
+//! account after an action that moves funds and is not applied here, after an
+//! EVM transaction or after a fill of ours whose fee is not known; a market
+//! whose tokens the state file does not hold; a short IOC on an outcome market.
 
 use std::collections::HashMap;
 
@@ -74,13 +80,14 @@ pub enum Mode {
 /// One account's balance of one token, in wei.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Cell {
-    /// The balance.
+    /// The balance, or the least it may be.
     pub total: i128,
     /// Held by resting orders.
     pub hold: i128,
 }
 
 /// What does not change with a block's undo.
+#[allow(clippy::struct_excessive_bools)] // Four separate facts, not a state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Facts {
     /// `Some`: the state file was read for this account, and no cell means
@@ -92,6 +99,8 @@ struct Facts {
     evm: bool,
     /// It has, or had, a perp position, perp cash or a perp fill.
     perp: bool,
+    /// It may have been credited unseen.
+    gained: bool,
 }
 
 /// Block state of one account.
@@ -99,8 +108,10 @@ struct Facts {
 struct Flags {
     /// A fill of ours moved its balance; native's fee for it is not known.
     fee_owed: bool,
-    /// A fill took more than the account held, or a number did not fit.
+    /// A fill took more than we knew of: there was a credit we did not see.
     short: bool,
+    /// A number did not fit.
+    broken: bool,
 }
 
 /// What a resting order holds.
@@ -126,6 +137,8 @@ pub struct SpotBalances {
     facts: Vec<Facts>,
     flags: Journaled<Flags>,
     cells: HashMap<CellKey, Cell, Fx>,
+    /// How much more than its cell an account may have of a token.
+    above: HashMap<CellKey, i128, Fx>,
     cell_journal: Vec<(CellKey, Option<Cell>)>,
     held: HashMap<Oid, Held, Fx>,
     held_journal: Vec<(Oid, Option<Held>)>,
@@ -253,6 +266,51 @@ impl SpotBalances {
         self.put(uid, token, c);
     }
 
+    /// Funds the account got (`wei` above 0) or gave away. Between blocks
+    /// only: a block's undo does not take it back.
+    pub fn moved_by(&mut self, uid: UserId, token: u16, wei: i128) {
+        self.add(uid, token, wei);
+    }
+
+    /// The account may have lost up to `wei` of `token`. As
+    /// [`SpotBalances::moved_by`].
+    pub fn may_have_lost(&mut self, uid: UserId, token: u16, wei: i128) {
+        // Not below zero: only so much of it is a doubt.
+        let lost = wei.min(self.cell(uid, token).total);
+        self.add(uid, token, -lost);
+        let a = self.above.entry((uid.0, token)).or_default();
+        *a = a.saturating_add(lost);
+    }
+
+    /// The account may have been credited, now or later, with no action that
+    /// shows it.
+    pub fn may_have_gained(&mut self, uid: UserId) {
+        if let Some(f) = self.facts_mut(uid) {
+            f.gained = true;
+        }
+    }
+
+    /// Whether the state file was read for this account.
+    #[must_use]
+    pub fn is_tracked(&self, uid: UserId) -> bool {
+        self.facts(uid).mode.is_some()
+    }
+
+    /// Adds `wei` to a total. Native lets no balance fall below zero, so a
+    /// sum that does shows a credit we did not see.
+    fn add(&mut self, uid: UserId, token: u16, wei: i128) {
+        let mut c = self.cell(uid, token);
+        let Some(t) = c.total.checked_add(wei) else {
+            self.flag(uid, |f| f.broken = true);
+            return;
+        };
+        c.total = t.max(0);
+        self.put(uid, token, c);
+        if t < 0 {
+            self.flag(uid, |f| f.short = true);
+        }
+    }
+
     /// The account's cell of `token`; all zero without one.
     #[must_use]
     pub fn cell(&self, uid: UserId, token: u16) -> Cell {
@@ -325,7 +383,7 @@ impl SpotBalances {
     /// Adds `lots` (taken off when `release`) of an order's hold to its cell.
     fn move_hold(&mut self, h: &Held, lots: u64, release: bool) {
         let Some(wei) = amount(h.per_lot, lots) else {
-            self.flag(h.uid, |f| f.short = true);
+            self.flag(h.uid, |f| f.broken = true);
             return;
         };
         let mut c = self.cell(h.uid, h.token);
@@ -339,7 +397,7 @@ impl SpotBalances {
                 c.hold = n;
                 self.put(h.uid, h.token, c);
             }
-            None => self.flag(h.uid, |f| f.short = true),
+            None => self.flag(h.uid, |f| f.broken = true),
         }
     }
 
@@ -385,8 +443,9 @@ impl SpotBalances {
         }
     }
 
-    /// Moves the two tokens of one side of a fill.
-    fn trade(&mut self, uid: UserId, market: Market, side: Side, px: u64, lots: u64) {
+    /// Moves the two tokens of one side of a fill. `paid`: in the quote
+    /// token's wei.
+    fn trade(&mut self, uid: UserId, market: Market, side: Side, paid: u128, lots: u64) {
         let Market::Pair {
             base,
             quote,
@@ -396,29 +455,17 @@ impl SpotBalances {
         else {
             return;
         };
-        let paid = amount(u128::from(px), lots);
         let got = amount(u128::from(base_wei), lots);
-        let (Some(paid), Some(got)) = (paid, got) else {
-            self.flag(uid, |f| f.short = true);
+        let (Ok(paid), Some(got)) = (i128::try_from(paid), got) else {
+            self.flag(uid, |f| f.broken = true);
             return;
         };
-        let (quote_delta, base_delta) = match side {
-            Side::Bid => (paid.checked_neg(), Some(got)),
-            Side::Ask => (Some(paid), got.checked_neg()),
+        let (paid, got) = match side {
+            Side::Bid => (-paid, got),
+            Side::Ask => (paid, -got),
         };
-        for (token, delta) in [(quote, quote_delta), (base, base_delta)] {
-            let mut c = self.cell(uid, token);
-            match delta.and_then(|d| c.total.checked_add(d)) {
-                Some(t) => {
-                    c.total = t;
-                    self.put(uid, token, c);
-                    if t < 0 {
-                        self.flag(uid, |f| f.short = true);
-                    }
-                }
-                None => self.flag(uid, |f| f.short = true),
-            }
-        }
+        self.add(uid, quote, paid);
+        self.add(uid, base, got);
     }
 
     /// A fill of the engine's own: both sides trade, the maker's hold goes
@@ -441,7 +488,13 @@ impl SpotBalances {
                 Market::Perp => self.mark_perp(uid),
                 Market::Unknown => self.mark_moved(uid),
                 Market::Pair { .. } => {
-                    self.trade(uid, market, side, f.px.0, f.sz.0);
+                    self.trade(
+                        uid,
+                        market,
+                        side,
+                        u128::from(f.px.0) * u128::from(f.sz.0),
+                        f.sz.0,
+                    );
                     self.flag(uid, |x| x.fee_owed = true);
                 }
             }
@@ -454,14 +507,15 @@ impl SpotBalances {
     }
 
     /// One side of a fill as native recorded it. Holds are not touched:
-    /// native's book diffs carry them.
+    /// native's book diffs carry them. `paid`: price times size in the quote
+    /// token's wei, cut to a whole one.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn native_fill(
         &mut self,
         uid: UserId,
         book: Option<u32>,
         side: Side,
-        px: u64,
+        paid: u128,
         lots: u64,
         fee: Option<(u16, i128)>,
         liquidation: bool,
@@ -477,7 +531,7 @@ impl SpotBalances {
             Market::Perp => self.mark_perp(uid),
             Market::Unknown => self.mark_moved(uid),
             Market::Pair { .. } => {
-                self.trade(uid, market, side, px, lots);
+                self.trade(uid, market, side, paid, lots);
                 self.native_fee(uid, book, fee);
             }
         }
@@ -492,16 +546,9 @@ impl SpotBalances {
             self.mark_moved(uid);
             return;
         };
-        let mut c = self.cell(uid, token);
-        match c.total.checked_sub(wei) {
-            Some(t) => {
-                c.total = t;
-                self.put(uid, token, c);
-                if t < 0 {
-                    self.flag(uid, |f| f.short = true);
-                }
-            }
-            None => self.flag(uid, |f| f.short = true),
+        match wei.checked_neg() {
+            Some(w) => self.add(uid, token, w),
+            None => self.flag(uid, |f| f.broken = true),
         }
     }
 
@@ -569,15 +616,22 @@ impl SpotBalances {
             .ok_or("spot: tokens of the market not known")?;
         let need = amount(per_lot, o.sz.0).ok_or("spot: amount does not fit")?;
         let c = self.cell(leg.uid, token);
-        if flags.short || c.total < 0 || c.hold < 0 || c.hold > c.total {
-            return Err("spot: balance not consistent (a fill took more than we hold)");
+        if flags.broken || c.hold < 0 {
+            return Err("spot: an amount did not fit");
         }
         if mode == Mode::Unified && facts.perp && self.collateral.contains(&token) {
             return Err("spot: unified account with perp exposure, collateral token");
         }
-        let free = c.total - c.hold;
-        if free >= need {
+        // Native holds no more than there is: a hold above our total shows a
+        // credit we did not see.
+        if c.total.max(c.hold) - c.hold >= need {
             return Ok(Verdict::Pass);
+        }
+        let above = self.above.get(&(leg.uid.0, token)).copied();
+        let most = c.total.saturating_add(above.unwrap_or(0));
+        let open = facts.gained || flags.short || c.hold > c.total;
+        if open || most - c.hold >= need {
+            return Err("spot: only the least balance is known, and it is too small");
         }
         let refused = Ok(Verdict::Refuse(RejectReason::InsufficientSpotBalance));
         if o.tif != Tif::Ioc {
@@ -587,7 +641,7 @@ impl SpotBalances {
             return Err("spot: short taker on an outcome market");
         }
         let one_lot = i128::try_from(per_lot).unwrap_or(i128::MAX);
-        if c.hold == 0 && c.total < one_lot {
+        if c.hold == 0 && most < one_lot {
             return refused;
         }
         Err("spot: short taker that native would cut, or with orders to take off")
@@ -914,7 +968,7 @@ mod tests {
     fn native_s_fill_moves_the_tokens_and_takes_its_fee() {
         let mut r = rule();
         r.set_total(U, 0, 100);
-        r.native_fill(U, Some(0), Side::Bid, 7, 4, Some((5, 3)), false);
+        r.native_fill(U, Some(0), Side::Bid, 28, 4, Some((5, 3)), false);
         assert_eq!(r.cell(U, 0).total, 72);
         assert_eq!(r.cell(U, 5).total, 397);
         assert_eq!(
@@ -931,10 +985,57 @@ mod tests {
     }
 
     #[test]
-    fn a_fill_that_takes_more_than_there_is_ends_the_answers() {
+    fn after_a_fill_that_takes_more_than_there_is_only_the_least_is_known() {
         let mut r = rule();
-        r.native_fill(U, Some(0), Side::Ask, 7, 4, Some((0, 0)), false);
-        assert_eq!(r.cell(U, 5).total, -400);
+        r.native_fill(U, Some(0), Side::Ask, 28, 4, Some((0, 0)), false);
+        assert_eq!(r.cell(U, 5).total, 0);
+        // It got 28 for what it sold.
+        assert_eq!(
+            verdict(&r, &order(Side::Bid, 1, 28, Tif::Gtc)),
+            Verdict::Pass
+        );
+        assert_eq!(
+            verdict(&r, &order(Side::Bid, 1, 29, Tif::Gtc)),
+            Verdict::Abstain
+        );
+    }
+
+    #[test]
+    fn a_transfer_between_blocks_moves_the_balance() {
+        let mut r = rule();
+        r.set_total(U, 0, 100);
+        r.moved_by(U, 0, 50);
+        r.moved_by(U, 0, -30);
+        let buy = |n| order(Side::Bid, 1, n, Tif::Gtc);
+        assert_eq!(verdict(&r, &buy(120)), Verdict::Pass);
+        assert_eq!(verdict(&r, &buy(121)), REFUSED);
+        // It gave more than we knew of: there was a credit we did not see.
+        r.moved_by(U, 0, -130);
+        assert_eq!(verdict(&r, &buy(1)), Verdict::Abstain);
+    }
+
+    #[test]
+    fn a_move_known_within_bounds_leaves_only_what_lies_between_open() {
+        let mut r = rule();
+        r.set_total(U, 0, 100);
+        r.may_have_lost(U, 0, 10);
+        let buy = |n| order(Side::Bid, 1, n, Tif::Gtc);
+        assert_eq!(verdict(&r, &buy(90)), Verdict::Pass);
+        assert_eq!(verdict(&r, &buy(91)), Verdict::Abstain);
+        assert_eq!(verdict(&r, &buy(100)), Verdict::Abstain);
+        assert_eq!(verdict(&r, &buy(101)), REFUSED);
+        r.may_have_lost(U, 0, 1000);
+        assert_eq!(verdict(&r, &buy(1)), Verdict::Abstain);
+        assert_eq!(verdict(&r, &buy(101)), REFUSED);
+        r.may_have_gained(U);
+        assert_eq!(verdict(&r, &buy(101)), Verdict::Abstain);
+    }
+
+    #[test]
+    fn a_hold_above_the_total_shows_an_unseen_credit() {
+        let mut r = rule();
+        r.set_total(U, 0, 100);
+        r.rested(0, U, Oid(1), Side::Bid, Px(1), Sz(150));
         assert_eq!(
             verdict(&r, &order(Side::Bid, 1, 1, Tif::Gtc)),
             Verdict::Abstain

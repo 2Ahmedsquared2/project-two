@@ -208,6 +208,7 @@ impl Checks {
     }
 
     /// One side of a fill of the corrected block, as native recorded it.
+    /// `paid`: price times size in ticks times lots, cut to a whole one.
     /// `fee`: token and wei taken from the account, `None` when it cannot be
     /// read.
     #[allow(clippy::too_many_arguments)]
@@ -216,7 +217,7 @@ impl Checks {
         uid: UserId,
         asset: Asset,
         side: Side,
-        px: u64,
+        paid: u128,
         lots: u64,
         fee: Option<(u16, i128)>,
         liquidation: bool,
@@ -225,10 +226,9 @@ impl Checks {
             return;
         }
         let book = self.books.get(&asset).copied();
-        self.open
-            .traded(uid, book, u128::from(px) * u128::from(lots));
+        self.open.traded(uid, book, paid);
         self.spot
-            .native_fill(uid, book, side, px, lots, fee, liquidation);
+            .native_fill(uid, book, side, paid, lots, fee, liquidation);
     }
 
     /// Native's fee for one side of a fill the engine made itself, in a block
