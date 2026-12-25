@@ -1,0 +1,25 @@
+# Boot unit for session 1: at every boot, early, remove the temporary sudo grant
+# of the node user. Install it as /etc/systemd/system/p2-s1-sudoers-rm.service,
+# run 'systemctl enable p2-s1-sudoers-rm.service', and reboot once: the marker
+# under /run (empty after every boot) shows it ran at this boot, and --preflight
+# looks for it. Page: docs/bench/SESSION1.md.
+#
+# Shaped like systemd's own systemd-tmpfiles-setup.service: DefaultDependencies=no,
+# After=local-fs.target (the file lives on the root file system), Before=sysinit.target.
+# Nothing later than the local file systems is waited for: a unit that keeps the
+# default dependencies and orders itself after later targets can sit in an ordering
+# cycle, and systemd then drops one unit of the cycle at boot.
+[Unit]
+Description=Remove the session 1 sudo grant at boot
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/rm -f /etc/sudoers.d/90-session1
+ExecStartPost=/usr/bin/touch /run/p2-s1-sudoers-rm.done
+
+[Install]
+WantedBy=sysinit.target
