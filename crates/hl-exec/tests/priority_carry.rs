@@ -149,9 +149,16 @@ fn a_correction_gives_the_place_back() {
     block(&mut e, 1000, 0);
     block(&mut e, 1300, 5);
     cancel(&mut e, 1400, &[0]);
-    // Native did not cancel: 0 is there, and leaves too late to matter.
+    // Native did not cancel: all is as before the block.
     e.resync(&[]).unwrap();
     assert_eq!(queue(&e), [1, 0]);
+    let times: Vec<u64> = e
+        .book(0)
+        .unwrap()
+        .queue(Side::Bid, Px(100))
+        .map(|n| n.t_ms)
+        .collect();
+    assert_eq!(times, [1300, 1000]);
     let mut e = fresh();
     block(&mut e, 1000, 0);
     block(&mut e, 1300, 5);

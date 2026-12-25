@@ -20,7 +20,7 @@ fn u(n: u8) -> String {
 }
 
 /// User 1 is standard with $50 of perp and $20 of spot funds, user 2 unified
-/// with $30, user 3 portfolio margin. 11 is user 1's agent, 21 a builder with
+/// with $30, user 3 portfolio margin, user 4 standard with $10 of perp funds. 11 is user 1's agent, 21 a builder with
 /// $100 and 22 one with a cent less.
 fn engine() -> HlExecEngine {
     let grid = AssetGrid {
@@ -32,14 +32,14 @@ fn engine() -> HlExecEngine {
     };
     let snap = L4Snapshot::from_json(r#"[10,[["P",[[],[]]]]]"#).unwrap();
     let (mut e, _) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(1)).unwrap();
-    let users = [u(1), u(2), u(3)];
-    let modes = json!([[u(1), "i"], [u(2), "u"], [u(3), "p"]]);
+    let users = [u(1), u(2), u(3), u(4)];
+    let modes = json!([[u(1), "i"], [u(2), "u"], [u(3), "p"], [u(4), "i"]]);
     let full: Vec<_> = (100..111).map(|b| json!([u(2), u(b), 10])).collect();
     let seed = json!({"height": 10, "masters": [[u(2), u(3)], [u(14), u(1)]], "users": users, "approvals": full,
         "builders": [[u(21), 100 * MICRO], [u(22), 100 * MICRO - 10_000], [u(100), 100 * MICRO]],
         "agents": {"main": [[u(1), u(11)]], "extra": []},
         "margin": {"dexes": [0], "assets": [["P", 100, 100, 10, false]], "users": modes,
-            "cash": [[u(1), 0, 50 * MICRO]], "positions": [], "tracker": [], "tracked": [],
+            "cash": [[u(1), 0, 50 * MICRO], [u(4), 0, 10 * MICRO]], "positions": [], "tracker": [], "tracked": [],
             "spot": [[u(1), 0, 20 * WEI, 0], [u(2), 0, 30 * WEI, 0]]},
         "checks": {"users": users, "spot": {"tokens": [[0, "USDC", 8], [7, "TOK", 8]],
             "collateral": [0], "markets": [], "perp_exposed": [],
@@ -49,7 +49,7 @@ fn engine() -> HlExecEngine {
         .unwrap();
     // 60 is in native's state, but no account we follow.
     let mut table = 10u64.to_be_bytes().to_vec();
-    for n in [1, 2, 3, 11, 60] {
+    for n in [1, 2, 3, 4, 11, 60] {
         table.extend([n; 20]);
     }
     e.seed_addresses(KnownAddresses::from_bytes(&table).unwrap())
@@ -300,8 +300,8 @@ fn the_agents_are_native_s_after_a_correction() {
 fn what_follows_a_transfer_in_doubt_has_no_answer() {
     let sub =
         json!({"type": "subAccountTransfer", "subAccountUser": u(2), "isDeposit": true, "usd": 1});
-    let bare = json!({"type": "usdSend", "destination": "63".repeat(20), "amount": "1", "time": 1});
-    for first in [sub, usd(99, "49.5"), bare, usd(2, "29.0000001")] {
+    let nobody = json!({"type": "usdSend", "destination": "0x63", "amount": "1", "time": 1});
+    for first in [sub, usd(99, "49.5"), nobody, usd(2, "29.0000001")] {
         let got = ask_at(&mut engine(), T, 1, &[first.clone(), usd(2, "50")]);
         assert_eq!(got[1], None, "{first}");
     }
@@ -397,4 +397,80 @@ fn a_sub_account_transfer_of_nothing_has_no_answer() {
     let sub = |usd: u64| json!({"type": "subAccountTransfer", "subAccountUser": u(14), "isDeposit": true, "usd": usd});
     assert_eq!(ask(1, sub(1)), ok());
     assert_eq!(ask(1, sub(0)), None);
+}
+
+/// A block with one action of each user.
+fn ask_as(e: &mut HlExecEngine, acts: &[(u8, Value)]) -> Vec<Option<Value>> {
+    let users: Vec<String> = acts.iter().map(|a| u(a.0)).collect();
+    let acts: Vec<_> = acts
+        .iter()
+        .zip(&users)
+        .map(|((_, action), user)| UserAction {
+            action_type: action["type"].as_str().unwrap(),
+            action,
+            nonce: 1,
+            user: Some(user),
+            vault_address: None,
+            expires_after: None,
+            signature: None,
+        })
+        .collect();
+    let read = |r| match r {
+        ActionResult::Response(v) => Some(v),
+        ActionResult::Unsupported => None,
+    };
+    let out = e.execute_block(T * 1_000_000, &acts);
+    out.results.into_iter().map(read).collect()
+}
+
+/// `action`, its destination without the `0x`.
+fn bare(mut action: Value) -> Value {
+    let to = action["destination"].as_str().unwrap()[2..].to_owned();
+    action["destination"] = to.into();
+    action
+}
+
+#[test]
+fn who_gets_money_under_a_bare_address_is_followed() {
+    let all = json!({"type": "usdSend", "destination": u(1), "amount": "15", "time": 1});
+    // 4 has $10 and gets $10.
+    let got = ask_as(&mut engine(), &[(1, bare(usd(4, "10"))), (4, all.clone())]);
+    assert_eq!(got, [ok(), ok()]);
+    let mut e = engine();
+    corrected(&mut e, 1, &bare(usd(4, "10")), &ok().unwrap());
+    assert_eq!(ask_as(&mut e, &[(4, all)]), [ok()]);
+}
+
+#[test]
+fn an_account_made_under_a_bare_address_is_there() {
+    let mut e = engine();
+    corrected(&mut e, 1, &bare(usd(99, "10")), &ok().unwrap());
+    // $39 are left: the dollar was paid once.
+    assert_eq!(ask_at(&mut e, T, 1, &[usd(99, "39")]), [ok()]);
+    let two = [bare(usd(99, "10")), usd(99, "10"), usd(2, "28.5")];
+    assert_eq!(ask_at(&mut engine(), T, 1, &two)[2], None);
+}
+
+/// 11 was 1's agent, which is no account: the dollar may be due.
+#[test]
+fn an_agent_that_was_replaced_is_no_account() {
+    let approve =
+        json!({"type": "approveAgent", "agentAddress": u(12), "agentName": null, "nonce": 1});
+    let mut e = engine();
+    corrected(&mut e, 1, &approve, &ok().unwrap());
+    assert_eq!(ask_at(&mut e, T, 1, &[usd(11, "50")]), [None]);
+}
+
+#[test]
+fn what_follows_a_transfer_of_nothing_has_no_answer() {
+    let got = ask_at(&mut engine(), T, 1, &[usd(99, "0"), usd(2, "49.5")]);
+    assert_eq!(got, [None, None]);
+}
+
+#[test]
+fn an_agent_paid_in_its_block_has_no_answer() {
+    let approve =
+        json!({"type": "approveAgent", "agentAddress": u(61), "agentName": "a", "nonce": 1});
+    let got = ask_at(&mut engine(), T, 1, &[usd(61, "1"), approve]);
+    assert_eq!(got, [ok(), None]);
 }

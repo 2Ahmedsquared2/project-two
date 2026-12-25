@@ -20,6 +20,7 @@ use serde_json::Value;
 use super::moves::Account;
 use super::{lots_of, parse_fixed, parse_user, AssetGrid, HlExecEngine};
 use crate::accounts::{MarginSeed, NativeFill};
+use crate::checks::destination;
 use crate::engine::UserAction;
 use crate::replay::ReplayBlock;
 
@@ -148,7 +149,7 @@ impl HlExecEngine {
     }
 
     pub(super) fn uid(&self, addr: &str) -> Option<u32> {
-        let user = parse_user(addr)?;
+        let user = destination(addr)?;
         self.inner.accounts().lookup(&user).map(|u| u.0)
     }
 
@@ -339,7 +340,7 @@ impl HlExecEngine {
             self.action_ops(a.action_type, a.action, who, false, &mut out);
         }
         // Whether it goes through is not known, or not to the last digit.
-        if !mine || super::moves::is_cut(a) {
+        if !mine || super::moves::is_inexact(a) {
             out.extend(self.parties(a.action, who).into_iter().map(Change::Lose));
         }
         out
@@ -378,7 +379,7 @@ impl HlExecEngine {
                 self.action_ops(a.action_type, a.action, who, false, &mut ops);
                 // From now on it is there: only the first transfer pays.
                 if super::moves::handles(a.action_type) {
-                    let to = text(a.action, "destination").and_then(parse_user);
+                    let to = text(a.action, "destination").and_then(destination);
                     self.rights.made.extend(to);
                 }
             }
