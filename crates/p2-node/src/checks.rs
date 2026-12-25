@@ -544,6 +544,13 @@ impl Driver {
                 let (usdc, _) = dollars(0)?;
                 return Some(vec![Effect::MayHaveLost(who, usdc, 1_000)]);
             }
+            // $0.0005 a request (Hyperliquid docs, rate limits), from the perp
+            // side or from here.
+            "reserveRequestWeight" => {
+                let cents = x["weight"].as_u64()?.div_ceil(20);
+                let (usdc, wei) = dollars(i128::from(cents))?;
+                return Some(vec![Effect::MayHaveLost(who, usdc, wei)]);
+            }
             "spotSend" => ("spot", "spot"),
             "sendAsset" | "agentSendAsset" => {
                 (x["sourceDex"].as_str()?, x["destinationDex"].as_str()?)
