@@ -528,7 +528,9 @@ Four other ends:
   back to 240 minutes after boot.
 - **Exit 4, `PACK FAILED`.** The bad archive is removed and the raw files stay.
   It is also the exit when the pack fails after a death in an earlier step. Fix
-  the cause and run step 7 again.
+  the cause and run step 7 again. With an `upload.conf` the host powers off 2 minutes
+  later and the grant is gone, so that needs a new start, the volume mounted again
+  and the grant.
 - **Exit 5, `RECORDING INCOMPLETE`.** The pack is good and is uploaded like any
   other. The exit says that a must-have item is missing. After a stop condition
   the exit stays 3, and `RECORDING.txt` says the same.

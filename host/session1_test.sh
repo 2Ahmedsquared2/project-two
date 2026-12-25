@@ -1734,6 +1734,20 @@ node_home l2; mkdir "$work/l2/session1"
 fn "$work/l2" 'curl() { return 28; }; take_snapshot later' > /dev/null
 expect "L2: a failed snapshot is recorded with its time" 0 0 "^later FAILED .* wall_ms [0-9]* at 20[0-9-]*T[0-9:]*Z\$" "$(cat "$work/l2/session1/snapshots.txt")"
 
+# L3: test b reads only the block times written since the restart, not those of the whole session.
+node_home l3; bt="$work/l3/hl/data/node_fast_block_times/hourly/20261201"; mkdir "$work/l3/session1"
+echo '{"height":7,"apply_duration":5}' > "$bt/5"; echo '{"height":8,"apply_duration":0.25}' > "$bt/6"
+touch -t 202612010000 "$work/l3/session1/start_marker"; touch -t 202612010100 "$bt/5"; touch -t 202612010200 "$work/l3/session1/test-restart.marker"
+expect "L3: test b sums the files written since the restart" 0 0 "^1 0.250000\$" "$(fn "$work/l3" 'sum_apply 0 9')"
+
+# S9: after a failed pack the last line fits what the host does next.
+for n in yes no; do
+  packed; if [ "$n" = yes ]; then echo x > "$c/upload.conf"; fi
+  out="$(T_TAR=fail fn "$k" "$seven"'bash() { :; }; step7')"
+  if [ "$n" = yes ]; then expect "S9: with an upload.conf it says that the machine powers off" 4 $? "PACK FAILED.*powers off in 2 min and the sudo grant is gone" "$out"
+  else expect "S9: without one that it stays on" 4 $? "PACK FAILED.*The machine is on and billed" "$out"; fi
+done
+
 # S8: what comes out of the archives names the machine and the bucket too: git ignores it, and the page says what it holds.
 for f in session1/run.log host-before/x host-after/x upload.conf replay/x got/replay/raw/x got/replay/session/replay.log; do
   git -C "$here/.." check-ignore -q --no-index "$f" && ok "S8: git ignores $f" || bad "S8: git ignores $f"

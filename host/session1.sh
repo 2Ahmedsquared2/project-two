@@ -518,8 +518,8 @@ behind_s() { # behind_s MS|none : whole seconds (rounded down) that this time is
 # line, so a stalled node would look as if it were at the tip.
 tip_lag_s() { behind_s "$(l1_ms)"; }
 at_tip() { [ "$1" != none ] && (($1 >= TIP_EARLY_S && $1 < TIP_LAG_S)); }
-sum_apply() { # sum_apply H0 H1 : "n seconds" for heights H0 < h <= H1 over this session's files
-  files_since "$HL_HOME/data/node_fast_block_times" "$SESSION_DIR/start_marker" | xargs -r cat |
+sum_apply() { # sum_apply H0 H1 : "n seconds" for heights H0 < h <= H1, all after the restart of step 5: the files before it stay unread
+  files_since "$HL_HOME/data/node_fast_block_times" "$SESSION_DIR/test-restart.marker" | xargs -r cat |
     awk -v h0="$1" -v h1="$2" '{
       if (match($0, /"height":[0-9]+/)) {
         h = substr($0, RSTART + 9, RLENGTH - 9) + 0
@@ -1434,7 +1434,9 @@ step7() {
   post_session
   say ""
   if ((PACK_FAILED == 1)); then
-    say "PACK FAILED: see the lines above. The raw files are still on this disk ($HL_HOME/data, $SESSION_DIR). Never delete the disk; run --only 7 again after the cause is fixed. The machine is on and billed."
+    local next="The machine is on and billed."
+    if [ -s "$SESSION_DIR/upload.conf" ]; then next="The machine powers off in 2 min and the sudo grant is gone (post.txt): --only 7 needs a new start, the volume mounted and the grant."; fi
+    say "PACK FAILED: see the lines above. The raw files are still on this disk ($HL_HOME/data, $SESSION_DIR). Never delete the disk; run --only 7 again after the cause is fixed. $next"
     exit 4
   fi
   if ((INCOMPLETE == 1)); then
