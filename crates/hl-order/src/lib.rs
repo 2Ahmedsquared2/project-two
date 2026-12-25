@@ -37,6 +37,7 @@ mod action;
 mod client;
 mod decimal;
 mod ecdsa;
+mod evm;
 mod hex;
 mod network;
 mod signing;
@@ -47,5 +48,6 @@ pub use client::{
     TransportError,
 };
 pub use decimal::{Decimal8, ParseDecimalError, PxRuleError};
+pub use evm::{decode_evm_tx, EvmTx};
 pub use network::{Network, EXCHANGE_PATH, TESTNET_API_URL};
 pub use signing::{connection_id, SignError, Signature, SignedAction, Signer, L1_CHAIN_ID};
