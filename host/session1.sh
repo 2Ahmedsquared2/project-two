@@ -1173,7 +1173,7 @@ take_snapshot() { # take_snapshot LABEL [true] : l4/LABEL-<height in the file>.j
     put snapshots.txt "$1 height $SNAP_H wall_ms $ms at $(date -u +%FT%TZ)"
   else
     if [ -e "$tmp" ]; then mv "$tmp" "$SESSION_DIR/l4/$1.bad"; fi
-    put snapshots.txt "$1 FAILED (curl exit $rc, or no height or end in the file) wall_ms $ms"
+    put snapshots.txt "$1 FAILED (curl exit $rc, or no height or end in the file) wall_ms $ms at $(date -u +%FT%TZ)"
   fi
 }
 first_height() { # the height IN the first snapshot's file: l4/START, written once; an earlier run's is kept

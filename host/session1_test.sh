@@ -1729,4 +1729,9 @@ out="$(fn "$work/s6" preflight)"; pf_refuses "S6: a bad signature" "signature" "
 [ ! -e "$work/s6/node-calls" ] && ok "S6: and hl-node is not run" || bad "S6: and hl-node is not run: $(cat "$work/s6/node-calls")"
 expect "S6: what was left out is named" 0 0 "not checked: compute-l4-snapshots" "$out"
 
+# L2: a failed snapshot may have loaded native too, so its line has the time as well.
+node_home l2; mkdir "$work/l2/session1"
+fn "$work/l2" 'curl() { return 28; }; take_snapshot later' > /dev/null
+expect "L2: a failed snapshot is recorded with its time" 0 0 "^later FAILED .* wall_ms [0-9]* at 20[0-9-]*T[0-9:]*Z\$" "$(cat "$work/l2/session1/snapshots.txt")"
+
 exit "$fail"
