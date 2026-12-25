@@ -174,6 +174,14 @@ pub enum UserAction<'a> {
     /// With them the prices an asset's mark is made of
     /// ([`crate::margin::MarkInput`]), for the margin check.
     ReferencePrices(&'a [(Asset, Option<Sz>)], &'a [crate::margin::MarkInput]),
+    /// A validator's price votes, which a main-dex mark is made of too. They
+    /// change nothing else; it has no statuses.
+    PriceVotes {
+        /// Its place in the loaded votes ([`crate::votes::VoteSeed::votes`]).
+        voter: usize,
+        /// One for each asset.
+        votes: &'a [crate::votes::VoteInput],
+    },
     /// Not an order: what it does to accounts, for the margin of the legs
     /// after it in the block.
     Accounts {

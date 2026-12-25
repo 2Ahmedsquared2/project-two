@@ -125,6 +125,35 @@ pub struct MarginSeed {
     pub tracked: Vec<(u64, i64)>,
     /// `(user, token, total, held)` of the collateral tokens.
     pub spot: Vec<(String, u32, i64, i64)>,
+    /// What main-dex marks are made of; without it they are close, not equal.
+    #[serde(default)]
+    pub votes: Option<VotesSeed>,
+}
+
+/// The validators' price votes in native's state.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct VotesSeed {
+    /// When native last set prices, in milliseconds.
+    pub last_ms: u64,
+    /// Who votes; the votes below are in this order.
+    pub voters: Vec<String>,
+    /// By coin.
+    pub assets: Vec<VotedSeed>,
+}
+
+/// One coin's votes. Prices are integers on its price grid; 0: none.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct VotedSeed {
+    /// The coin.
+    pub coin: String,
+    /// Average distance of the book from spot: the sum, in 1e-12 seconds.
+    pub sum: i64,
+    /// Its weight, in milliseconds.
+    pub weight: u32,
+    /// The medians in use: spot, mark.
+    pub taken: [u64; 2],
+    /// Spot and mark of each voter.
+    pub votes: Vec<[u64; 2]>,
 }
 
 /// What native's state says of the `HyperEVM` transaction pools.

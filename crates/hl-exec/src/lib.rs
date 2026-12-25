@@ -23,6 +23,7 @@ pub mod hook;
 pub mod margin;
 mod reduce_only;
 pub mod types;
+pub mod votes;
 mod waiting;
 
 pub use engine::{Engine, EngineConfig, LoadError, ResyncError};

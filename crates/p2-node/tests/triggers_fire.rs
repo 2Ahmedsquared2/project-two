@@ -18,6 +18,10 @@ const VALIDATOR: &str = "0xcccccccccccccccccccccccccccccccccccccccc";
 /// BTC in tenths of a dollar and of a coin: the holder is long 2.0, the maker
 /// bids 5.0 at 99 and asks 5.0 at 101. Order 3 is a stop at 95.
 fn seeded(triggers: &Value) -> HlExecEngine {
+    seeded_with(triggers, &Value::Null)
+}
+
+fn seeded_with(triggers: &Value, votes: &Value) -> HlExecEngine {
     let grid = AssetGrid {
         usdc_quote: false,
         asset: 0,
@@ -36,6 +40,9 @@ fn seeded(triggers: &Value) -> HlExecEngine {
             "positions":[[HOLDER,"BTC",20,20,false,0]],"tracker":[],"tracked":[],"spot":[]}});
     if !triggers.is_null() {
         seed["triggers"] = triggers.clone();
+    }
+    if !votes.is_null() {
+        seed["margin"]["votes"] = votes.clone();
     }
     e.seed_accounts(&serde_json::from_value(seed).unwrap())
         .unwrap();
@@ -181,4 +188,38 @@ fn a_trigger_native_fired_leaves_its_owners_position_known() {
         e.learn_block(&b, Some(&[]), true);
         assert_eq!(price(&mut e, "95.0").book_diffs, sold(), "equal: {equal}");
     }
+}
+
+/// The price sent is under the stop's 95, the book and the validators' votes
+/// are not: native does not fire it. With a vote at 94 it does.
+#[test]
+fn the_validators_votes_are_part_of_the_mark() {
+    for voted in [false, true] {
+        // Ten seconds before the blocks: the medians are taken anew.
+        let votes = json!({"last_ms":1_757_289_591_000_u64,"voters":[VALIDATOR],"assets":[
+            {"coin":"BTC","sum":0,"weight":380_000,"taken":[1000,1000],"votes":[[1000,1000]]}]});
+        let mut e = seeded_with(&stop_at_95(), &votes);
+        if voted {
+            let vote = json!({"type":"validatorL1UpdateReferenceOracle",
+                "oraclePxs":[["BTC","94.0"]],"externalPerpPxs":[["BTC","94.0"]],
+                "scalarUpdates":{"usdtUsdcPx":"1.0","nativePx":"61.31"}});
+            let ok = json!({"status":"ok","response":{"type":"default"}});
+            let b = block(11, &[(VALIDATOR, vote, ok)], &json!([]));
+            e.execute_block(b.block().time_ns, &b.user_actions());
+            e.learn_block(&b, Some(&[]), false);
+        }
+        let fired = price(&mut e, "94.0").book_diffs;
+        assert_eq!(fired, if voted { sold() } else { vec![] }, "voted: {voted}");
+    }
+}
+
+#[test]
+fn votes_that_do_not_fit_the_voters_are_an_error() {
+    let votes = json!({"last_ms":1,"voters":[VALIDATOR],"assets":[
+        {"coin":"BTC","sum":0,"weight":1,"taken":[1,1],"votes":[]}]});
+    let mut e = seeded(&Value::Null);
+    let seed = json!({"height":10,"margin":{"dexes":[0],"assets":[],"users":[],"cash":[],
+        "positions":[],"tracker":[],"tracked":[],"spot":[],"votes":votes}});
+    let r = e.seed_accounts(&serde_json::from_value(seed).unwrap());
+    assert!(r.unwrap_err().contains("one for each voter"));
 }

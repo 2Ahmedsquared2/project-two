@@ -14,12 +14,13 @@ use std::collections::HashMap;
 use hl_exec::account::UserId;
 use hl_exec::hook::Rules;
 use hl_exec::margin::{Change, Margin, MarkInput, Mode, Pos, Purse};
+use hl_exec::votes::{VoteInput, VoteSeed, Votes};
 use hl_exec::{Asset, Side};
 use serde_json::Value;
 
 use super::moves::Account;
 use super::{lots_of, parse_fixed, parse_user, AssetGrid, HlExecEngine};
-use crate::accounts::{MarginSeed, NativeFill};
+use crate::accounts::{MarginSeed, NativeFill, VotesSeed};
 use crate::checks::destination;
 use crate::engine::UserAction;
 use crate::replay::ReplayBlock;
@@ -92,6 +93,10 @@ pub(super) struct Driver {
     ran: bool,
     /// The hour of the last block's time.
     hour: Option<u64>,
+    /// Who votes on prices, by address in small letters.
+    voters: HashMap<String, usize>,
+    /// What they vote on: coin, asset, price decimals.
+    voted: Vec<(String, Asset, u32)>,
 }
 
 /// The dex of a perp asset index.
@@ -141,6 +146,13 @@ fn named<'a>(pairs: &'a Value, name: &str) -> Option<&'a str> {
     let hit = |p: &&Value| p.get(0).and_then(Value::as_str) == Some(name);
     let pair = pairs.as_array()?.iter().find(hit)?;
     pair.get(1)?.as_str()
+}
+
+/// The `[name, price]` pairs under `key`, by name.
+fn prices<'a>(v: &'a Value, key: &str) -> HashMap<&'a str, &'a str> {
+    let list = v.get(key).and_then(Value::as_array);
+    let pair = |p: &'a Value| Some((p.get(0)?.as_str()?, p.get(1)?.as_str()?));
+    list.into_iter().flatten().filter_map(pair).collect()
 }
 
 impl HlExecEngine {
@@ -244,12 +256,64 @@ impl HlExecEngine {
                 }
             }
         }
-        *self.inner.hook_mut() = Rules::with_margin(m);
-        self.margin = Driver {
+        let mut driver = Driver {
             dexes,
             ..Driver::default()
         };
+        if let Some(votes) = &seed.votes {
+            m.set_votes(self.read_votes(votes, &mut driver)?);
+        }
+        *self.inner.hook_mut() = Rules::with_margin(m);
+        self.margin = driver;
         Ok(())
+    }
+
+    fn read_votes(&self, seed: &VotesSeed, driver: &mut Driver) -> Result<Votes, String> {
+        let mut votes = Votes::new(seed.last_ms);
+        for (i, v) in seed.voters.iter().enumerate() {
+            parse_user(v).ok_or("a voter's address does not parse")?;
+            driver.voters.insert(v.to_ascii_lowercase(), i);
+        }
+        for a in &seed.assets {
+            if a.votes.len() != seed.voters.len() {
+                return Err(format!("votes on {}: not one for each voter", a.coin));
+            }
+            let Some(g) = self.perp_by_coin(&a.coin) else {
+                continue;
+            };
+            let of = VoteSeed {
+                sum: i128::from(a.sum) * 1_000,
+                weight: i128::from(a.weight),
+                taken: a.taken,
+                votes: a.votes.clone(),
+            };
+            votes.seed(g.asset, of);
+            driver.voted.push((a.coin.clone(), g.asset, g.px_decimals));
+        }
+        Ok(votes)
+    }
+
+    /// The prices of a `validatorL1UpdateReferenceOracle`. `None`: not a
+    /// voter we know, or no votes were loaded.
+    pub(super) fn price_votes(&self, a: &UserAction<'_>) -> Option<(usize, Vec<VoteInput>)> {
+        let who = a.user?.to_ascii_lowercase();
+        let voter = *self.margin.voters.get(&who)?;
+        let (spot, perp) = (
+            prices(a.action, "oraclePxs"),
+            prices(a.action, "externalPerpPxs"),
+        );
+        let given = self.margin.voted.iter().map(|(coin, asset, dec)| {
+            let px = |l: &HashMap<&str, &str>| {
+                let v = scaled(l.get(coin.as_str())?, dec.checked_add(BELOW_GRID)?)?;
+                u128::try_from(v).ok().filter(|v| *v > 0)
+            };
+            VoteInput {
+                asset: *asset,
+                spot: px(&spot),
+                perp: px(&perp),
+            }
+        });
+        Some((voter, given.collect()))
     }
 
     /// Before a block runs. A block that was not followed by
@@ -289,6 +353,7 @@ impl HlExecEngine {
             cands,
             n,
             main,
+            spot: 0,
         })
     }
 
@@ -304,7 +369,11 @@ impl HlExecEngine {
             let pair = v.get("pxs")?.get(usize::try_from(g.asset).ok()?)?;
             let first = pair.get(1)?.as_str()?;
             let more = ext.and_then(|e| named(e, &g.coin));
-            Self::mark_input(g, std::iter::once(first).chain(more), true)
+            let marks = Self::mark_input(g, std::iter::once(first).chain(more), true)?;
+            let spot = pair.get(0).and_then(Value::as_str);
+            let spot = spot.and_then(|s| scaled(s, g.px_decimals.checked_add(BELOW_GRID)?));
+            let spot = spot.and_then(|v| u128::try_from(v).ok()).unwrap_or(0);
+            Some(MarkInput { spot, ..marks })
         };
         perps.filter_map(one).collect()
     }
