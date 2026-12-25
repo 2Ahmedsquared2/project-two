@@ -228,17 +228,40 @@ systemctl daemon-reload
 systemctl enable p2-s1-sudoers-rm.service
 install -m 0440 /dev/null /etc/sudoers.d/90-session1
 echo '# removal test, grants nothing' > /etc/sudoers.d/90-session1
+```
+
+Then, as a command of its own, this must print `THERE` and the boot id. Without
+`THERE` do not reboot: the test would pass without having tested anything.
+
+```
+test -s /etc/sudoers.d/90-session1 && echo THERE && cat /proc/sys/kernel/random/boot_id
+```
+
+Then the reboot, again alone. The status that `send-command` gives for it may be
+wrong, so it proves nothing:
+
+```
 systemctl reboot
 ```
 
-After the reboot this must print `REMOVED`:
+After the reboot turn native's service off again (step 2 of "Start"). Then this must
+print `REMOVED` and another boot id than before:
 
 ```
-test ! -e /etc/sudoers.d/90-session1 && test -e /run/p2-s1-sudoers-rm.done && echo REMOVED
+test ! -e /etc/sudoers.d/90-session1 && test -e /run/p2-s1-sudoers-rm.done && echo REMOVED && cat /proc/sys/kernel/random/boot_id
 ```
 
 If it does not, do not write the real grant: remove the file by hand, stop the
-machine and report it. If it does, write the real grant now, under the same name.
+machine and report it. If it does, write the real grant now, under the same name and
+with mode 0440. It is checked before it is put in place, and the last command must
+print `GRANTED`:
+
+```
+echo '<NODE_USER> ALL=(ALL) NOPASSWD: ALL' > /root/90-session1
+visudo -cf /root/90-session1 && install -m 0440 /root/90-session1 /etc/sudoers.d/90-session1
+rm /root/90-session1
+sudo -u <NODE_USER> -H sudo -n true && echo GRANTED
+```
 
 After a refusal, a death in step 1 or an end without `upload.conf` the script does
 not take the grant away: the `aws` agent removes the file then, before it stops the
@@ -252,14 +275,33 @@ then under one mount, which hard links need. The old node data underneath is hid
 not changed and not deleted. Native starts from an empty folder; in the session of
 2026-12-19 it was at the tip after 6 minutes that way.
 
-As root, after the last reboot. `<DEVICE>` is the new volume in `lsblk`. The second
-command must print nothing for it; anything else means that the volume is not empty:
+The volume must be encrypted: create it with `--encrypted`. This must print `True`:
+
+```
+aws ec2 describe-volumes --volume-ids <VOLUME> --region <REGION> --query 'Volumes[].Encrypted' --output text
+```
+
+As root, after the last reboot. Look first, and read the answer before you go on.
+`<DEVICE>` is the disk whose `SERIAL` is the new volume's id without its dash.
+`blkid` must print nothing for it; anything else means that the volume is not empty:
 stop, because `mkfs` would erase it.
 
 ```
 lsblk -o NAME,SIZE,SERIAL,FSTYPE,MOUNTPOINTS
-blkid <DEVICE>
-mkfs.ext4 <DEVICE>
+blkid -p <DEVICE>
+```
+
+Then `mkfs`, sent alone. With `send-command` it does not ask before it erases, so the
+command checks both points itself. Exit 2 of `blkid -p` means that nothing was found
+on the disk. It must end with `FORMATTED`; if not, stop and mount nothing:
+
+```
+rc=0; blkid -p <DEVICE> || rc=$?; [ "$rc" = 2 ] && [ "$(lsblk -dno SERIAL <DEVICE>)" = "<VOLUME_ID_WITHOUT_DASH>" ] && mkfs.ext4 <DEVICE> && echo FORMATTED
+```
+
+Then the mounts:
+
+```
 mkdir -p /mnt/s1
 mount -o noatime <DEVICE> /mnt/s1
 install -d -o <NODE_USER> /mnt/s1/hl /mnt/s1/hl/session1
@@ -286,8 +328,17 @@ rm /mnt/s1/speed.tmp
 
 Then write `upload.conf` into `<SESSION_DIR>`, readable by `<NODE_USER>`.
 
-The mounts do not survive a boot. To look at the recording after one, mount the
-volume again (`mount <DEVICE> /mnt/s1`, then the bind mount), without `mkfs`.
+The mounts do not survive a boot, and `host/session1_post.sh` left native's service
+enabled, so native starts by itself at the next boot, in the old folder. To look at the
+recording after a boot, in this order: turn the service off, wait until `pgrep` prints
+nothing, then mount the volume again, without `mkfs`:
+
+```
+systemctl disable --now hl-visor.service
+pgrep -a 'hl-visor|hl-node'
+mount <DEVICE> /mnt/s1
+mount --bind /mnt/s1/hl <NODE_HOME>/hl
+```
 
 ### Watch it
 
@@ -529,8 +580,11 @@ Four other ends:
 - **Exit 4, `PACK FAILED`.** The bad archive is removed and the raw files stay.
   It is also the exit when the pack fails after a death in an earlier step. Fix
   the cause and run step 7 again. With an `upload.conf` the host powers off 2 minutes
-  later and the grant is gone, so that needs a new start, the volume mounted again
-  and the grant.
+  later and the grant is gone, so that needs a new start and then, in this order:
+  `systemctl disable --now hl-visor.service` before anything else, until
+  `pgrep -a 'hl-visor|hl-node'` prints nothing; the volume mounted again ("The
+  temporary volume"); the grant; step 7. That service is enabled after a session.
+  Left on, it would write into the recording that waits to be packed.
 - **Exit 5, `RECORDING INCOMPLETE`.** The pack is good and is uploaded like any
   other. The exit says that a must-have item is missing. After a stop condition
   the exit stays 3, and `RECORDING.txt` says the same.
@@ -661,7 +715,12 @@ session ran with `--upload-unchecked`) the same holds for the volume, and:
    **No file from `records.tgz` is committed as it is: it holds host names,
    addresses and peers, the machine's asset tag (on AWS that can be the instance
    id), and `upload.conf` with the bucket's name.** It goes to the private bucket
-   and to the Mac, nowhere else.
+   and to the Mac, nowhere else. Unpack it only into a folder named `session1/`:
+   the archive has no top folder, and git ignores that name but not the files:
+
+   ```
+   mkdir session1 && tar -xzf records.tgz -C session1
+   ```
 3. Stop the machine and confirm it. Never terminate it:
 
    ```
