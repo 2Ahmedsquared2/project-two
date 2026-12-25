@@ -58,7 +58,8 @@ impl KnownAddresses {
         })
     }
 
-    fn contains(&self, a: &Address) -> bool {
+    /// Whether native's state had the address or an action named it since.
+    pub(crate) fn contains(&self, a: &Address) -> bool {
         self.seeded(a) || self.named.contains(a)
     }
 

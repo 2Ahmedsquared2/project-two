@@ -276,7 +276,7 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
         // Recorded: 11 of 11 accounts that close a position and send in one
         // bundle what it freed could, with the closing order in this class.
         UserAction::Accounts { changes, .. } => {
-            let sends = |c: &Change| matches!(c, Change::Send(..));
+            let sends = |c: &Change| matches!(c, Change::Send(..) | Change::Create(..));
             u8::from(changes.iter().any(sends)) * 2
         }
         UserAction::ReferencePrices(..) | UserAction::Noop | UserAction::Unsupported(_) => 0,

@@ -129,6 +129,17 @@ impl Agents {
         }
     }
 
+    /// Whether the address is an account's agent.
+    #[must_use]
+    pub fn is_agent(&self, address: User) -> bool {
+        self.used.contains(&address)
+    }
+
+    /// An agent of an account whose list we do not know.
+    pub fn take(&mut self, agent: User) {
+        self.used.insert(agent);
+    }
+
     /// From now on the account's approvals have no answer.
     pub fn lose(&mut self, user: User) {
         self.lost.insert(user);

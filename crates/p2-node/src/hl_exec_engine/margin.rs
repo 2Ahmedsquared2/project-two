@@ -17,7 +17,7 @@ use hl_exec::margin::{Change, Margin, MarkInput, Mode, Pos, Purse};
 use hl_exec::{Asset, Side};
 use serde_json::Value;
 
-use super::moves::NEW_ACCOUNT;
+use super::moves::Account;
 use super::{lots_of, parse_fixed, parse_user, AssetGrid, HlExecEngine};
 use crate::accounts::{MarginSeed, NativeFill};
 use crate::engine::UserAction;
@@ -147,7 +147,7 @@ impl HlExecEngine {
         self.grid_by_coin(coin).filter(|g| g.is_perp())
     }
 
-    fn uid(&self, addr: &str) -> Option<u32> {
+    pub(super) fn uid(&self, addr: &str) -> Option<u32> {
         let user = parse_user(addr)?;
         self.inner.accounts().lookup(&user).map(|u| u.0)
     }
@@ -329,15 +329,18 @@ impl HlExecEngine {
     /// legs after it in its block.
     pub(super) fn margin_changes(&self, a: &UserAction<'_>) -> Vec<Change> {
         let mut out = Vec::new();
+        if self.inner.hook().margin().is_none() {
+            return out;
+        }
+        let who = a.vault_address.or(a.user);
         let mine = |u| self.owns_what_it_moves(a.action, u);
-        if self.inner.hook().margin().is_some() && Self::owner(a).is_none_or(mine) {
-            let who = a.vault_address.or(a.user);
+        let mine = Self::owner(a).is_none_or(mine);
+        if mine {
             self.action_ops(a.action_type, a.action, who, false, &mut out);
-            // That the sender is lost is for after the block: its answer
-            // needs what it had.
-            if matches!(out.first(), Some(Change::Send(..))) {
-                out.truncate(1);
-            }
+        }
+        // Whether it goes through is not known, or not to the last digit.
+        if !mine || super::moves::is_cut(a) {
+            out.extend(self.parties(a.action, who).into_iter().map(Change::Lose));
         }
         out
     }
@@ -367,6 +370,8 @@ impl HlExecEngine {
             self.fill_ops(f, &mut ops);
         }
         let acts = b.user_actions();
+        // Now it is known which transfer to a new account was the first.
+        self.rights.twice.clear();
         for (a, res) in acts.iter().zip(b.native_responses()) {
             if res.get("status").and_then(Value::as_str) == Some("ok") {
                 let who = a.vault_address.or(a.user);
@@ -427,7 +432,7 @@ impl HlExecEngine {
     }
 
     /// Whether an accepted change of an account's mode is to the one it has.
-    fn keeps_mode(&self, x: &Value, me: Option<u32>) -> bool {
+    pub(super) fn keeps_mode(&self, x: &Value, me: Option<u32>) -> bool {
         let named = text(x, "user").map_or(me, |a| self.uid(a));
         let margin = self.inner.hook().margin();
         let has = named.and_then(|u| margin?.mode(u));
@@ -551,13 +556,14 @@ impl HlExecEngine {
         // A new account costs its sender a dollar, out of the same purse: to
         // the micro-dollar for the 11 that one account paid from its perp
         // funds in blocks 1232430001..=1232440000. From a shared balance it
-        // was not measured.
-        let new = text(x, "destination").is_some_and(|d| !self.has_account(d));
+        // was not measured, and an account that may be there costs nothing.
+        let there = text(x, "destination").map_or(Account::There, |d| self.account(d));
         let send = |from: Option<(u32, Purse)>, dst, amt: i128| match from {
-            Some((u, purse)) if new => {
-                let all = Change::Send(from, None, amt.saturating_add(NEW_ACCOUNT));
-                let shared = matches!(purse, Purse::Spot(_)).then_some(Change::Lose(u));
-                std::iter::once(all).chain(shared).collect()
+            Some((u, purse)) if there != Account::There => {
+                let sure = there == Account::New && matches!(purse, Purse::Dex(_));
+                let lost = (!sure).then_some(Change::Lose(u));
+                let all = Change::Create(u, purse, amt);
+                std::iter::once(all).chain(lost).collect()
             }
             _ => vec![Change::Send(from, dst, amt)],
         };
