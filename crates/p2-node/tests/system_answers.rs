@@ -124,6 +124,7 @@ fn lev(asset: u32, cross: bool, leverage: u64) -> Value {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn leverage_answers() {
     // User 1 holds a position, user 2 an order, user 3 nothing.
     for (name, set, user, action, want) in [
@@ -293,7 +294,7 @@ fn a_position_that_moves_in_the_block_gives_no_answer() {
     let (one, set) = (u(1), lev(0, false, 20));
     let out = e.execute_block(T * 1_000_000, &[act(&one, &set), act(&one, &sell)]);
     assert_eq!(out.results[0], ActionResult::Unsupported);
-    assert!(!e.last_fills().is_empty());
+    assert_eq!(e.last_fills().len(), 1);
 }
 
 #[test]
