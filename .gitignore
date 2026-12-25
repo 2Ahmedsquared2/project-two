@@ -11,3 +11,4 @@
 credentials
 credentials.json
 .aws/credentials
+__pycache__/
