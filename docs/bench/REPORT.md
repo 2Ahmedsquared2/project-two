@@ -10,7 +10,7 @@ blocks" cannot be filled in yet:
 
 | row | our engine | native |
 |---|---|---|
-| median / p90 / p99 / worst / mean | not measured: the `hl-exec` adapter is wired (`p2-node replay --engine hl-exec`) but models the order book only, runs a block in file order instead of native's order, and starts from an empty book (no seed at height 1232430000) | see "Native timing" below (catch-up, not at tip) |
+| median / p90 / p99 / worst / mean | not measured: the `hl-exec` adapter runs a block in native's bundle order and can start from a native snapshot (`p2-node replay --engine hl-exec --seed-snapshot`), but it models the order book only, and no timed run of it is recorded here | see "Native timing" below (catch-up, not at tip) |
 | per-block outputs matched k/N; end state at H | not measured | n/a |
 
 **No speed comparison with native is claimed.** Although the adapter runs, the

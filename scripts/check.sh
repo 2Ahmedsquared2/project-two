@@ -27,10 +27,13 @@ cargo run -q -p book-check -- golden/l2.jsonl --candidate hl-exec
 # A check that compared no book must fail, not pass: strip the book records.
 nobooks="$(mktemp)"
 grep -v '"kind":"l[24]_book"' golden/basic.jsonl > "$nobooks"
-if cargo run -q -p book-check -- "$nobooks" 2> /dev/null; then
-  rm -f "$nobooks"; echo "book-check passed a dataset with no book records"; exit 1
-fi
+# Exit 1 with its own message, so that a crash does not count as caught.
+nobooks_exit=0
+nobooks_err="$(cargo run -q -p book-check -- "$nobooks" 2>&1 > /dev/null)" || nobooks_exit=$?
 rm -f "$nobooks"
+if [ "$nobooks_exit" != 1 ] || [[ "$nobooks_err" != *"FAIL: compared 0 books"* ]]; then
+  echo "book-check on a dataset with no book records: exit $nobooks_exit, not the expected failure: $nobooks_err"; exit 1
+fi
 for bad in golden/basic-corrupt-*.jsonl golden/l2-corrupt-*.jsonl; do
   if cargo run -q -p book-check -- "$bad"; then
     echo "golden corrupt vector $bad was NOT caught"; exit 1
