@@ -7,6 +7,9 @@
 //! - The first L1 block of each second makes a small EVM block of 3M gas; the
 //!   pool takes only the next 8 nonces of an address (Hyperliquid docs, "Dual-
 //!   block architecture"). A transaction sent in that L1 block is in time.
+//! - An account flagged for big blocks sends to those: one a minute, made by the
+//!   first L1 block of the minute (same page; the state file's big pool has a
+//!   bucket of 60,000 ms). Until then its transaction waits for certain.
 //! - A waiting transaction gives way to one with the same nonce when the cap
 //!   and the tip are each 10 % higher (reth, `is_underpriced`; go-ethereum has
 //!   the same bump, and the recorded answers do not tell them apart).
@@ -24,8 +27,29 @@
 //!   transaction from such an address would get a wrong answer here;
 //! - the `L1` before every refusal is part of the text (all 7,557).
 //!
-//! Not modelled, so without an answer: nonces past the next 8, transactions of
-//! accounts that use big blocks once a second has passed, other chains.
+//! **Read from the data, second round** (fitted on blocks 1232430001 to
+//! 1232435000, frozen, then checked once on the next 5,000: 1,267 more answers
+//! there, none wrong):
+//! - the ninth nonce: while eight of a small-block account wait at eight nonces
+//!   in a row and a block may have taken the first, the next nonce is accepted.
+//!   The sender sends it only once the first went (675 of 675 in the fit).
+//!   Native never refused a nonce past the window in the data, so what it says
+//!   then is not known; any other shape past the next 8 keeps having no answer;
+//! - an entry of the state file's pools that was there before its pool's last
+//!   block is stuck: all 4,469 were unchanged in the state file 10,000 L1
+//!   blocks later (706 small and 12 big blocks), while the 5 that had come in
+//!   since were gone. A stuck entry takes no gas. The seed names the others
+//!   (`fresh`) with their content.
+//!
+//! **What we do not know may run.** While a transaction of unknown content
+//! waits that is not stuck, no block takes anything for certain and the block
+//! counts as full: one that native answered in words we do not read, a stuck
+//! one after native took a lower nonce of its sender or behind a fresh one,
+//! every seeded one when the seed does not say which are fresh. An `evmRawTx` that does not decode
+//! and that native did not refuse does so for good.
+//!
+//! Not modelled, so without an answer: other nonces past the next 8, what a big
+//! block took, accounts that sent `evmUserModify`, other chains.
 
 use crate::accounts::EvmSeed;
 use crate::engine::UserAction;
@@ -95,6 +119,8 @@ struct Waiting {
     maybe_mined: bool,
     /// EVM blocks made before it came in.
     since: usize,
+    /// Seeded from before its pool's last block: it takes no gas.
+    stuck: bool,
 }
 
 #[derive(Debug, Default)]
@@ -114,7 +140,14 @@ type Row = (Option<EvmTx>, Option<Answer>);
 pub(crate) struct EvmPool {
     seeded: bool,
     counts: HashMap<Address, u64>,
+    /// Accounts the seed flags for big blocks.
     big: HashSet<Address>,
+    /// Accounts that sent `evmUserModify`: either kind of block may take theirs.
+    doubt: HashSet<Address>,
+    /// A transaction we could not read may wait, see the module's text.
+    blind: bool,
+    /// The last block held one that did not decode and was not refused.
+    unread: bool,
     senders: HashMap<Address, Sender>,
     /// Addresses that sent something which may still wait.
     live: HashSet<Address>,
@@ -149,7 +182,11 @@ fn outbids(new: &EvmTx, old: &EvmTx) -> bool {
 }
 
 fn read_tx(action: &Value) -> Option<EvmTx> {
-    let hex = action.get("data")?.as_str()?;
+    decode(action.get("data")?.as_str()?)
+}
+
+/// A signed `HyperEVM` transaction in hex.
+fn decode(hex: &str) -> Option<EvmTx> {
     let hex = hex.strip_prefix("0x").unwrap_or(hex).as_bytes();
     let digit = |b: u8| {
         char::from(b)
@@ -165,7 +202,8 @@ fn read_tx(action: &Value) -> Option<EvmTx> {
 
 impl EvmPool {
     /// # Errors
-    /// An address that does not parse; then part of `seed` was taken.
+    /// An address that does not parse or a fresh transaction that does not
+    /// decode; then part of `seed` was taken.
     pub(crate) fn seed(
         &mut self,
         seed: &EvmSeed,
@@ -184,17 +222,34 @@ impl EvmPool {
             self.big.insert(parse(a)?);
         }
         for (a, nonce) in &seed.pending {
-            self.put_unknown(parse(a)?, *nonce);
+            self.put_unknown(parse(a)?, *nonce, seed.fresh.is_some());
+        }
+        for raw in seed.fresh.iter().flatten() {
+            let tx = decode(raw).ok_or("a fresh EVM transaction does not decode")?;
+            let of = Waiting {
+                tx: Some(tx),
+                maybe_mined: false,
+                since: 0,
+                stuck: false,
+            };
+            let s = self.senders.entry(tx.sender).or_default();
+            // What waited behind it may run once it went.
+            s.waiting
+                .range_mut(tx.nonce..)
+                .for_each(|(_, w)| w.stuck = false);
+            s.waiting.insert(tx.nonce, of);
+            self.live.insert(tx.sender);
         }
         self.seeded = true;
         Ok(())
     }
 
-    fn put_unknown(&mut self, a: Address, nonce: u64) {
+    fn put_unknown(&mut self, a: Address, nonce: u64, stuck: bool) {
         let of = Waiting {
             tx: None,
             maybe_mined: true,
             since: 0,
+            stuck,
         };
         self.senders.entry(a).or_default().waiting.insert(nonce, of);
     }
@@ -223,6 +278,7 @@ impl EvmPool {
         });
         let texts = texts.collect();
         if self.seeded {
+            self.unread = rows.iter().flatten().any(|r| r.0.is_none());
             self.last = Some((now_ms / 1000, rows));
         }
         texts
@@ -237,18 +293,23 @@ impl EvmPool {
         }
         let of = a.action.pointer("/payload/multiSigUser");
         let who = [a.user, of.and_then(Value::as_str)];
-        self.big.extend(who.into_iter().flatten().filter_map(parse));
+        self.doubt
+            .extend(who.into_iter().flatten().filter_map(parse));
     }
 
     /// Native's own answers to the last block's actions, in place of ours. One
     /// that is missing leaves its transaction in doubt.
     pub(crate) fn correct(&mut self, native: &[Value]) {
         let rows = self.last.iter_mut().flat_map(|(_, r)| r).enumerate();
+        let mut unread = false;
         for (i, row) in rows {
-            if let Some((_, answer)) = row {
-                *answer = native.get(i).and_then(Answer::read);
+            if let Some((tx, answer)) = row {
+                let native = native.get(i);
+                *answer = native.and_then(Answer::read);
+                unread |= tx.is_none() && native.is_none_or(|n| n["status"] != "err");
             }
         }
+        self.unread = unread;
     }
 
     /// Answers a block's transactions in order, from what was known before it.
@@ -310,7 +371,7 @@ impl EvmPool {
         let known = s.nonce.is_some() || lowest.is_some() || s.at_least > 0;
         let from = s.nonce.unwrap_or(s.at_least.max(lowest.unwrap_or(0)));
         if known && tx.nonce >= from.saturating_add(WINDOW) {
-            return false;
+            return self.ninth(tx, s);
         }
         // Past one it had already, or at least its count; or an address of
         // which nothing is known, see the module's text.
@@ -319,19 +380,44 @@ impl EvmPool {
             || tx.nonce >= self.counts.get(&tx.sender).copied().unwrap_or(0)
     }
 
+    /// The ninth nonce while eight wait, see the module's text.
+    fn ninth(&self, tx: &EvmTx, s: &Sender) -> bool {
+        let Some((&low, first)) = s.waiting.iter().next() else {
+            return false;
+        };
+        let Some(ninth) = low.checked_add(WINDOW) else {
+            return false;
+        };
+        let small = !self.big.contains(&tx.sender) && !self.doubt.contains(&tx.sender);
+        let eight = (low..ninth).eq(s.waiting.keys().copied())
+            && s.waiting.values().all(|w| w.tx.is_some());
+        let can_go = first
+            .tx
+            .is_some_and(|t| t.max_fee >= MIN_BASE_FEE && t.gas <= BLOCK_GAS);
+        small
+            && eight
+            && first.maybe_mined
+            && can_go
+            && tx.nonce == ninth
+            && s.nonce.is_none_or(|n| n == low)
+            && s.at_least <= low
+    }
+
     /// Brings the last block in, then the EVM block it made, if any.
     fn settle(&mut self) {
         let Some((second, rows)) = self.last.take() else {
             return;
         };
+        self.blind |= std::mem::take(&mut self.unread);
         for (tx, answer) in rows.into_iter().flatten() {
             if let Some(tx) = tx {
                 self.learn(&tx, answer);
             }
         }
         if second != self.last_second {
+            let minute = second / 60 != self.last_second / 60;
             self.last_second = second;
-            self.make_block();
+            self.make_block(minute);
         }
     }
 
@@ -346,7 +432,10 @@ impl EvmPool {
                     tx: Some(*tx),
                     maybe_mined: false,
                     since: same.map_or(since, |w| w.since),
+                    stuck: false,
                 };
+                // What was stuck behind it may run now.
+                s.waiting.range_mut(n..).for_each(|(_, w)| w.stuck = false);
                 s.waiting.insert(n, of);
                 self.live.insert(a);
                 // Its nonce was one of the next 8.
@@ -364,7 +453,7 @@ impl EvmPool {
             }
             None => {
                 if n >= s.at_least {
-                    self.put_unknown(a, n);
+                    self.put_unknown(a, n, false);
                 }
                 return;
             }
@@ -375,7 +464,7 @@ impl EvmPool {
         }
         let still = s.waiting.split_off(&s.at_least);
         let mined = std::mem::replace(&mut s.waiting, still);
-        if !self.big.contains(&a) {
+        if !self.big.contains(&a) && !self.doubt.contains(&a) {
             for w in mined.values() {
                 self.bound_base_fee(w);
             }
@@ -397,8 +486,9 @@ impl EvmPool {
     }
 
     /// A small EVM block: takes out what it took for certain, and leaves the
-    /// rest as maybe taken.
-    fn make_block(&mut self) {
+    /// rest as maybe taken. With `minute` a big block was made too, which may
+    /// have taken what waits of a big-block account.
+    fn make_block(&mut self, minute: bool) {
         /// A transaction that can run now or after others of its sender.
         struct Ready {
             sender: Address,
@@ -410,14 +500,20 @@ impl EvmPool {
             /// It pays the highest base fee and goes to a small block.
             pays: bool,
         }
+        let unknown = |w: &Waiting| w.tx.is_none() && !w.stuck;
+        let senders = self.senders.values();
+        let blind = self.blind || senders.flat_map(|s| s.waiting.values()).any(unknown);
         let mut ready: Vec<Ready> = Vec::new();
         for a in &self.live {
             let Some(s) = self.senders.get(a) else {
                 continue;
             };
+            if self.big.contains(a) && !self.doubt.contains(a) {
+                continue;
+            }
             let mut next = s.nonce;
             let mut tips = (u128::MAX, u128::MAX);
-            let mut pays = !self.big.contains(a);
+            let mut pays = !self.doubt.contains(a);
             for (&nonce, w) in &s.waiting {
                 let Some(tx) = w.tx else { break };
                 let runs = next.is_none_or(|n| n == nonce);
@@ -455,15 +551,18 @@ impl EvmPool {
                 || self.senders[&r.sender].waiting.keys().next() == Some(&r.nonce),
                 |&last| last.checked_add(1) == Some(r.nonce),
             );
-            if r.pays && in_line && gas_from[first] <= BLOCK_GAS {
+            if !blind && r.pays && in_line && gas_from[first] <= BLOCK_GAS {
                 taken.insert(r.sender, r.nonce);
             }
         }
-        let senders = &mut self.senders;
+        let (senders, big, doubt) = (&mut self.senders, &self.big, &self.doubt);
         self.live.retain(|a| {
             let Some(s) = senders.get_mut(a) else {
                 return false;
             };
+            if big.contains(a) && !doubt.contains(a) && !minute {
+                return true;
+            }
             if let Some(next) = taken.get(a).map(|last| last.saturating_add(1)) {
                 s.waiting = s.waiting.split_off(&next);
                 s.nonce = Some(next);
@@ -472,7 +571,11 @@ impl EvmPool {
             s.waiting.values_mut().for_each(|w| w.maybe_mined = true);
             !s.waiting.is_empty()
         });
-        let used = gas_from[0].min(BLOCK_GAS);
+        let used = if blind {
+            BLOCK_GAS
+        } else {
+            gas_from[0].min(BLOCK_GAS)
+        };
         self.used.push(used);
         self.base_fee = next_base_fee(self.base_fee, used);
     }
@@ -540,7 +643,7 @@ mod tests {
     #[test]
     fn a_slot_of_unknown_content_keeps_having_no_answer() {
         let mut p = pool();
-        p.put_unknown([A; 20], 0);
+        p.put_unknown([A; 20], 0, false);
         corrected(&mut p, 100, &[(plain(A, 0), &Answer::Underpriced.json(0))]);
         assert_eq!(block(&mut p, 100, &[plain(A, 0)]), [None]);
     }
@@ -627,9 +730,9 @@ mod tests {
     }
 
     #[test]
-    fn too_much_gas_or_a_big_block_account_is_never_taken_for_certain() {
+    fn too_much_gas_or_an_account_in_doubt_is_never_taken_for_certain() {
         let mut p = pool();
-        p.big.insert([B; 20]);
+        p.doubt.insert([B; 20]);
         let large = tx(A, 0, 9_000_000_000, 1_000, BLOCK_GAS + 1);
         block(&mut p, 101, &[large, plain(B, 0)]);
         assert_eq!(block(&mut p, 101, &[large, plain(B, 0)]), [None, None]);
@@ -642,6 +745,220 @@ mod tests {
         let got = block(&mut p, 100, &all);
         assert_eq!(got[..8], [Some(Accepted); 8]);
         assert_eq!(got[8], None);
+    }
+
+    /// Eight wait and a block may have taken the first: the ninth is accepted.
+    #[test]
+    fn the_ninth_nonce_is_accepted_once_a_block_may_have_taken_the_first() {
+        let mut p = pool();
+        // No cap reaches this bound, so no block takes anything for certain.
+        p.base_fee = 50_000_000_000;
+        let eight: Vec<EvmTx> = (0..8).map(|n| plain(A, n)).collect();
+        assert_eq!(block(&mut p, 100, &eight), [Some(Accepted); 8]);
+        block(&mut p, 101, &[]);
+        assert_eq!(
+            block(&mut p, 101, &[plain(A, 9), plain(A, 8), plain(A, 8)]),
+            [None, Some(Accepted), Some(Known)]
+        );
+    }
+
+    /// No block since: the first still waits for certain.
+    #[test]
+    fn the_ninth_nonce_has_no_answer_before_a_block() {
+        let mut p = pool();
+        p.base_fee = 50_000_000_000;
+        let eight: Vec<EvmTx> = (0..8).map(|n| plain(A, n)).collect();
+        block(&mut p, 100, &eight);
+        assert_eq!(block(&mut p, 100, &[plain(A, 8)]), [None]);
+    }
+
+    /// Not a big-block account's, nor one's that sent `evmUserModify`.
+    #[test]
+    fn the_ninth_nonce_is_a_rule_of_small_block_accounts() {
+        for big in [true, false] {
+            let mut p = pool();
+            p.base_fee = 50_000_000_000;
+            let set = if big { &mut p.big } else { &mut p.doubt };
+            set.insert([A; 20]);
+            let eight: Vec<EvmTx> = (0..8).map(|n| plain(A, n)).collect();
+            block(&mut p, 100, &eight);
+            block(&mut p, 161, &[]);
+            assert_eq!(block(&mut p, 161, &[plain(A, 8)]), [None]);
+        }
+    }
+
+    #[test]
+    fn the_ninth_nonce_needs_all_eight_before_it() {
+        let seven: Vec<EvmTx> = (0..7).map(|n| plain(A, n)).collect();
+        let gap: Vec<EvmTx> = [0, 1, 2, 3, 4, 5, 6, 8].map(|n| plain(A, n)).into();
+        for (first, then) in [(seven, plain(A, 15)), (gap, plain(A, 9))] {
+            let mut p = pool();
+            p.base_fee = 50_000_000_000;
+            block(&mut p, 100, &first);
+            block(&mut p, 101, &[]);
+            assert_eq!(block(&mut p, 101, &[then]), [None]);
+        }
+    }
+
+    /// The first could never be in a small block, so it did not go.
+    #[test]
+    fn the_ninth_nonce_has_no_answer_when_the_first_cannot_go() {
+        for first in [
+            tx(A, 0, MIN_BASE_FEE - 1, 1, 21_000),
+            tx(A, 0, 1_000_000_000, 1, BLOCK_GAS + 1),
+        ] {
+            let mut p = pool();
+            p.base_fee = 50_000_000_000;
+            let mut eight: Vec<EvmTx> = (1..8).map(|n| plain(A, n)).collect();
+            eight.insert(0, first);
+            assert_eq!(block(&mut p, 100, &eight), [Some(Accepted); 8]);
+            block(&mut p, 101, &[]);
+            assert_eq!(block(&mut p, 101, &[plain(A, 8)]), [None]);
+        }
+    }
+
+    /// A big block comes once a minute; until then the transaction waits.
+    #[test]
+    fn a_big_block_account_waits_for_the_minute() {
+        let mut p = pool();
+        p.big.insert([B; 20]);
+        assert_eq!(block(&mut p, 101, &[plain(B, 0)]), [Some(Accepted)]);
+        // A small block was made in between, of the same minute.
+        assert_eq!(block(&mut p, 101, &[plain(B, 0)]), [Some(Known)]);
+        assert_eq!(block(&mut p, 120, &[plain(B, 0)]), [Some(Known)]);
+        // The block of second 120 began another minute.
+        assert_eq!(block(&mut p, 120, &[plain(B, 0)]), [None]);
+    }
+
+    /// Nonce 0, 21,000 gas, cap 0.2 gwei; made up (r = 1, s = 1).
+    const RAW: &str =
+        "0x02ea8203e7808203e8840bebc2008252089411111111111111111111111111111111111111118080c0800101";
+
+    fn name(s: &str) -> Option<Address> {
+        (s == "b").then_some([B; 20])
+    }
+
+    /// A pool seeded with one waiting transaction of `b`, at nonce 5.
+    fn seeded(fresh: Option<Vec<String>>) -> EvmPool {
+        let seed = EvmSeed {
+            base_fee: 100_000_000,
+            last_second: 100,
+            pending: vec![("b".into(), 5)],
+            fresh,
+            ..EvmSeed::default()
+        };
+        let mut p = EvmPool::default();
+        p.seed(&seed, name).unwrap();
+        p
+    }
+
+    /// Whether a block took `A`'s transaction for certain.
+    fn takes_for_certain(p: &mut EvmPool) -> bool {
+        block(p, 101, &[plain(A, 0)]);
+        block(p, 101, &[plain(A, 0)]) == [Some(TooLow(1))]
+    }
+
+    #[test]
+    fn a_stuck_seeded_entry_takes_no_gas() {
+        assert!(takes_for_certain(&mut seeded(Some(vec![]))));
+    }
+
+    /// The seed does not say which entries came in since the last block: any
+    /// of them may run, with gas we do not know.
+    #[test]
+    fn a_seed_that_names_no_fresh_entries_takes_nothing_for_certain() {
+        assert!(!takes_for_certain(&mut seeded(None)));
+    }
+
+    #[test]
+    fn a_stuck_entry_may_run_once_a_lower_nonce_of_its_sender_is_accepted() {
+        let mut p = seeded(Some(vec![]));
+        assert_eq!(block(&mut p, 100, &[plain(B, 4)]), [Some(Accepted)]);
+        assert!(!takes_for_certain(&mut p));
+        // The base fee bound counts a full block.
+        assert_eq!(p.used, [BLOCK_GAS]);
+    }
+
+    #[test]
+    fn a_fresh_seeded_entry_waits_with_its_content() {
+        let mut p = seeded(Some(vec![RAW.into()]));
+        let fresh = decode(RAW).unwrap();
+        assert_eq!(block(&mut p, 100, &[fresh]), [Some(Known)]);
+        // Its gas counts and a block takes it like any other.
+        assert_eq!(block(&mut p, 101, &[fresh]), [Some(Known)]);
+        assert_eq!(block(&mut p, 101, &[fresh]), [Some(TooLow(1))]);
+        assert_eq!(p.used, [21_000]);
+    }
+
+    /// The fresh one filled the gap the older entry waited behind.
+    #[test]
+    fn a_seeded_entry_behind_a_fresh_one_of_its_sender_is_not_stuck() {
+        let sender = decode(RAW).unwrap().sender;
+        let seed = EvmSeed {
+            base_fee: 100_000_000,
+            last_second: 100,
+            pending: vec![("s".into(), 0), ("s".into(), 1)],
+            fresh: Some(vec![RAW.into()]),
+            ..EvmSeed::default()
+        };
+        let mut p = EvmPool::default();
+        p.seed(&seed, |s| (s == "s").then_some(sender)).unwrap();
+        assert!(!takes_for_certain(&mut p));
+    }
+
+    #[test]
+    fn a_fresh_entry_that_does_not_decode_is_an_error() {
+        let seed = EvmSeed {
+            fresh: Some(vec!["0x02".into()]),
+            ..EvmSeed::default()
+        };
+        assert!(EvmPool::default().seed(&seed, name).is_err());
+    }
+
+    /// Native's answer in words we do not read: the transaction may wait.
+    #[test]
+    fn an_answer_we_do_not_read_takes_the_certainty_away_while_it_may_wait() {
+        let mut p = pool();
+        let other = json!({"status": "err", "response": "L1 eth api error: something new"});
+        corrected(&mut p, 100, &[(plain(B, 3), &other)]);
+        assert!(!takes_for_certain(&mut p));
+        // Native says `B` is past it: nothing unknown is left.
+        let mut p = pool();
+        corrected(&mut p, 100, &[(plain(B, 3), &other)]);
+        corrected(&mut p, 100, &[(plain(B, 3), &TooLow(4).json(3))]);
+        assert!(takes_for_certain(&mut p));
+    }
+
+    /// One `evmRawTx` of `data` in a block of its own, then native's answer.
+    fn sends(p: &mut EvmPool, data: &str, native: Option<&Value>) {
+        let action = json!({"type": "evmRawTx", "data": data});
+        let a = UserAction {
+            action_type: "evmRawTx",
+            action: &action,
+            nonce: 1,
+            user: None,
+            vault_address: None,
+            expires_after: None,
+            signature: None,
+        };
+        assert_eq!(p.run(100_000, [(&a, false)].into_iter(), name), [None]);
+        if let Some(native) = native {
+            p.correct(std::slice::from_ref(native));
+        }
+    }
+
+    #[test]
+    fn a_transaction_that_does_not_decode_blinds_the_pool_unless_native_refused_it() {
+        let refused = json!({"status": "err", "response": "L1 eth api error: something"});
+        for (native, sees) in [(None, false), (Some(ok()), false), (Some(refused), true)] {
+            let mut p = pool();
+            sends(&mut p, "0x00", native.as_ref());
+            assert_eq!(takes_for_certain(&mut p), sees, "{native:?}");
+            // And for good.
+            block(&mut p, 102, &[plain(A, 1)]);
+            let then = block(&mut p, 102, &[plain(A, 1)]);
+            assert_eq!(then == [Some(TooLow(2))], sees);
+        }
     }
 
     #[test]
@@ -660,7 +977,7 @@ mod tests {
     #[test]
     fn after_a_transaction_without_an_answer_its_nonce_has_none() {
         let mut p = pool();
-        p.put_unknown([A; 20], 3);
+        p.put_unknown([A; 20], 3, false);
         assert_eq!(
             block(&mut p, 100, &[plain(A, 3), plain(A, 3)]),
             [None, None]
@@ -672,7 +989,7 @@ mod tests {
     #[test]
     fn a_correction_counts_only_from_the_next_block_on() {
         let mut p = pool();
-        p.put_unknown([A; 20], 3);
+        p.put_unknown([A; 20], 3, false);
         corrected(&mut p, 100, &[(plain(A, 3), &TooLow(9).json(3))]);
         assert_eq!(
             block(&mut p, 100, &[plain(A, 3), plain(A, 9), plain(A, 9)]),
