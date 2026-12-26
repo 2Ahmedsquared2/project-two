@@ -124,7 +124,7 @@ counted once the snapshot is loaded. Pairs of stateless checks can be counted to
 | 2 | The user is known and may sign (blocker `shape:user-null`) | none | GUESS | GUESS. Not in tasks 3, 4, 5, 7 |
 | 3 | Abstraction limit: `Too many abstraction operations. ...` | R14, R14b, R14c | OBSERVED text, GUESS cause | whole action: OBSERVED (`M&L` section 3 counts these as whole actions). Before or after 4: GUESS; decided by the pair count on (3, 4) |
 | 4 | Payload checks: empty batch, TP/SL that is not reduce-only, price too far from the reference (step 4b), "some tick checks" | R37 | VERIFIED | VERIFIED that they come before the per-order checks (`D/for-developers/api/error-responses`, quoted in `M&L` R37) |
-| 4b | Price band: `Order price cannot be more than 95% away from the reference price` | R30, R31 | OBSERVED text and percent, GUESS reference | part of 4 by R37. OBSERVED before minimum value (R38: A 75, B 77) |
+| 4b | Price band: `Order price cannot be more than 95% away from the reference price`. Each leg's price is tested; one leg outside refuses the whole order, with one answer | R30, R30b, R31 | OBSERVED text, GUESS bounds and reference (see 5.3) | one answer for the order: OBSERVED (60 of 60 ungrouped orders with more than one leg, blocks 1232430001 to 1232440000). Before minimum value: OBSERVED (R38: A 75, B 77) |
 
 **B. Per leg, from the order alone (no oid is taken)**
 
@@ -600,9 +600,14 @@ inside the window.
 The docs' two other texts (price too aggressive at the cap; open interest rising too quickly) are
 in neither file (`M&L` R34): no slot.
 
-**Price band (step 4b, whole payload by R37).** Refuse when `|px - ref_px| * 100 > 95 * ref_px`
-(R30 OBSERVED: 95 in all 333 + 339 legs). `>` or `>=`: GUESS. Only a price below 5 % of the
-reference or above 195 % can fail, so most failures should be buys far below or sells far above.
+**Price band (step 4b).** Only the text is OBSERVED (R30: 95 in all 333 + 339 legs), not the bounds. The
+formula the text suggests, `|px - ref_px| * 100 > 95 * ref_px`, does not fit the recorded blocks: it
+refuses everything above 195 % of the reference, and there legs at up to 16.4 times the market were
+accepted. OBSERVED in blocks 1232430001 to 1232440000, against the best bid and ask as the block
+begins: every leg from 0.053 to 16.4 times the market was accepted, and all 169 legs below 0.023 or
+above 23.5 times were refused. Between those there is no leg to tell from. A band of 20 times either
+way fits (GUESS); the reference is not known (R31). The adapter must leave a leg in the gap
+Unsupported. The price of each leg is tested, and one leg outside refuses the whole order.
 Text has no `asset=`.
 
 ### 5.4 What the snapshot must hold
@@ -650,8 +655,9 @@ Text has no `asset=`.
 | asset at cap, position +2 | buy 1 | `Cannot increase position when open interest is at cap. asset=0` |
 | asset at cap, position +2 | sell 3 | `Cannot flip position when open interest is at cap. asset=0` |
 | asset at cap, position +2 | sell 2 | passes this check |
-| `ref_px` 100 | buy at 4.99 | action error `Order price cannot be more than 95% away from the reference price` |
-| `ref_px` 100 | buy at 5.01, sell at 194.99 | pass |
+| market 100 | buy at 2.2, or sell at 2,360 | action error `Order price cannot be more than 95% away from the reference price` |
+| market 100 | buy at 5.4, sell at 1,630 | pass |
+| market 100 | buy at 3, sell at 2,000 | Unsupported: no recorded answer |
 
 ### 5.6 Guesses of this task
 
@@ -660,7 +666,7 @@ Text has no `asset=`.
 | G7.1 An ordinary order is refused at `open_orders >= limit` (R29b), and what counts as open | replay with the L4 count: every refusal at `count >= limit`, none below |
 | G7.2 The abstraction text is the 50,000 daily limit (R14c), what counts, when it resets | test 1 of 5.5 today; then `abs_ops` in the state file |
 | G7.3 `userRateLimit.cumVlm` is the volume of the order limit | users with over 1,000 resting orders in L4: is `1000 + cumVlm / 5M` at least their count |
-| G7.4 The band's reference price (R31) | test 2 of 5.5, then the marks and oracles of 3.4: one of them puts all 672 legs outside 95 % and no accepted leg outside |
+| G7.4 The band's reference price (R31) | test 2 of 5.5, then the marks and oracles of 3.4: one of them, with one pair of bounds, puts all 672 legs outside and no accepted leg outside |
 | G7.5 OI cap: unit of the cap, when "at cap" is true, reductions allowed (R33b, R34) | test 3 of 5.5; then open interest and caps from the state file |
 | G7.6 Where each limit sits in the order of checks | pair counts on (3, 4), (9, 10), (9, 13), (11, 13) |
 | G7.7 Maker volume counts in `cum_vlm` | `cumVlm` of a user before and after a known maker fill |
