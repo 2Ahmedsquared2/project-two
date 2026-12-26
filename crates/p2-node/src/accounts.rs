@@ -40,6 +40,36 @@ pub struct AccountSeed {
     /// What the answers to actions that are not orders need.
     #[serde(default)]
     pub system: SystemSeed,
+    /// Margin facts; without them no leg is checked for margin and the node
+    /// answers as it did before.
+    #[serde(default)]
+    pub margin: Option<MarginSeed>,
+}
+
+/// What native's state says of the margin of the accounts we follow. Prices
+/// are integers on the asset's price grid, sizes lots, money millionths of a
+/// dollar, spot balances 1e-8.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MarginSeed {
+    /// Collateral token of each perp dex, by dex index.
+    pub dexes: Vec<u32>,
+    /// `(coin, mark, last trade price, default leverage, isolated only)`.
+    pub assets: Vec<(String, u64, u64, u32, bool)>,
+    /// `(user, mode)`: `i` standard, `u` unified, `p` portfolio margin.
+    pub users: Vec<(String, String)>,
+    /// `(user, dex, balance)`.
+    pub cash: Vec<(String, u32, i64)>,
+    /// `(user, coin, lots, leverage, isolated, isolated margin)`, also for
+    /// a leverage setting without a position.
+    pub positions: Vec<(String, String, i64, u32, bool, i64)>,
+    /// `(user, coin, bid notional, ask notional, bid lots, ask lots,
+    /// reserved)`: native's totals of the account's open orders.
+    pub tracker: Vec<(String, String, i64, i64, i64, i64, i64)>,
+    /// `(oid, lots)` of the resting orders the totals count with another
+    /// size than the one they rest with.
+    pub tracked: Vec<(u64, i64)>,
+    /// `(user, token, total, held)` of the collateral tokens.
+    pub spot: Vec<(String, u32, i64, i64)>,
 }
 
 /// What native's state says of the `HyperEVM` transaction pools.
@@ -71,6 +101,15 @@ pub struct NativeFill {
     pub side: String,
     /// Size.
     pub sz: String,
+    /// Price.
+    #[serde(default)]
+    pub px: String,
+    /// Fee, in the fee token.
+    #[serde(default)]
+    pub fee: Option<String>,
+    /// Set on a liquidation's fills.
+    #[serde(default)]
+    pub liquidation: Option<serde_json::Value>,
     /// The position before it, signed.
     pub start_position: String,
     /// The TWAP whose slice it is.

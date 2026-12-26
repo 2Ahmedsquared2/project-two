@@ -56,6 +56,7 @@
 //! block's oids then differ, which is a miss, never a false match.
 
 use crate::accounts::{AccountSeed, Accounts, NativeFill, TimerAnswer};
+use hl_exec::margin::MarkInput;
 use hl_exec::{
     Asset, CancelReq, Capacity, Cloid, DiffKind as XDiff, EngineConfig, MinValue, ModifyReq, Oid,
     OrderRef, OrderReq, OrderStatus, Px, RejectReason, RestingOrder, Side, Sz, Tif, Undecided,
@@ -201,7 +202,11 @@ pub struct HlExecEngine {
     forgotten: Option<Vec<((User, User), u64)>>,
     /// Who has an account or an API wallet, to know who has none.
     known: Option<KnownAddresses>,
+    /// For the margin rule.
+    margin: margin::Driver,
 }
+
+mod margin;
 
 /// Waiting trigger orders. Native's answer to one gives no oid, so all oids of
 /// its block are in doubt for its owner.
@@ -251,8 +256,10 @@ enum Plan {
     Cancel(User, Vec<CancelReq>, &'static str),
     /// `modify` (`false`) or `batchModify` (`true`).
     Modify(User, Vec<ModifyReq>, bool),
-    /// `SetGlobalAction`: the book uses its reference prices.
-    References(Vec<(Asset, Option<Sz>)>),
+    /// `SetGlobalAction`, or a `perpDeploy` that sets oracle prices: only
+    /// its reference prices and the prices marks are made of are used, and
+    /// the quotes its answer needs.
+    References(Vec<(Asset, Option<Sz>)>, Vec<MarkInput>, Quotes),
     /// An `order` with no answer for the reason named: its legs only spend
     /// their oids.
     OidsOnly {
@@ -296,7 +303,7 @@ impl Plan {
                 user: *u,
                 modifies: m,
             },
-            Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
+            Plan::References(l, m, _) => hl_exec::UserAction::ReferencePrices(l, m),
             Plan::Noop | Plan::NoUser | Plan::Evm | Plan::Timer(..) | Plan::System(_) => {
                 hl_exec::UserAction::Noop
             }
@@ -331,6 +338,7 @@ impl HlExecEngine {
             seed_height: None,
             forgotten: None,
             known: None,
+            margin: margin::Driver::default(),
         };
         e.set_rules();
         e
@@ -427,6 +435,9 @@ impl HlExecEngine {
         self.system = System::seed(&seed.system, &seed.users, seed.height, |coin| {
             perps.get(coin).copied()
         })?;
+        if let Some(m) = &seed.margin {
+            self.seed_margin(m)?;
+        }
         self.seed_twaps(&seed.twaps)
     }
 
@@ -764,12 +775,17 @@ impl HlExecEngine {
         let Some(pxs) = pxs.filter(|l| !l.is_empty()) else {
             return Plan::Unsupported;
         };
+        let marks = self.global_marks(v);
         let perps = self.grids.iter().filter(|g| g.asset < 10_000);
         let clear = |g: &AssetGrid| {
             let pair = pxs.get(usize::try_from(g.asset).ok()?)?;
             g.clear_size(pair.get(1)?.as_str()?)
         };
-        Plan::References(perps.map(|g| (g.asset, clear(g))).collect())
+        Plan::References(
+            perps.map(|g| (g.asset, clear(g))).collect(),
+            marks,
+            Quotes::new(),
+        )
     }
 
     /// Best prices of the dex whose prices a `setOracle` sends.
@@ -895,6 +911,17 @@ impl HlExecEngine {
         }
         if a.action_type == "noop" && a.user.is_none() {
             return Plan::NoUser;
+        }
+        // Whether native accepts it is not known yet: the prices are taken
+        // as set, which the recorded blocks do not contradict.
+        // The largest builder dex sends them through a multi-sig.
+        let deploy = match a.action_type {
+            "perpDeploy" => Some(a.action),
+            "multiSig" => a.action.pointer("/payload/action"),
+            _ => None,
+        };
+        if let Some(marks) = deploy.and_then(|d| self.oracle_marks(d)) {
+            return Plan::References(Vec::new(), marks, self.quotes(a.action));
         }
         // Its sender is in the transaction, not native's `user`.
         if a.action_type == "evmRawTx" {
@@ -1507,6 +1534,7 @@ impl HlExecEngine {
             accounts: Accounts::default(),
             evm: EvmPool::default(),
             system: System::default(),
+            margin: margin::Driver::default(),
             seed_height: Some(snap.height),
             forgotten: None,
             known: None,
@@ -1864,6 +1892,7 @@ impl HlExecEngine {
         let slices = self.slices(block_time_ns);
         let own = slices.len();
         let ms = block_time_ns / 1_000_000;
+        self.margin_begin(ms);
         let out = self.execute(ms, &slices, &plans, actions, bundle_lens);
         self.slices_sent(&slices, &out);
         for s in &out.statuses {
@@ -1911,8 +1940,7 @@ impl HlExecEngine {
                 Plan::Noop | Plan::NoUser => self.noop_json(&actions[i], ms),
                 Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
-                Plan::References(_) => self.system_answer(&actions[i], &Quotes::new(), ms),
-                Plan::System(quotes) => self.system_answer(&actions[i], quotes, ms),
+                Plan::References(_, _, quotes) | Plan::System(quotes) => self.system_answer(&actions[i], quotes, ms),
                 Plan::OidsOnly { .. } | Plan::Unsupported => None,
                 Plan::Group(_, legs) => self.group_json(legs, st),
                 Plan::Order(_, legs, ctx) => legs
@@ -2408,6 +2436,10 @@ fn static_refusal(r: RejectReason, asset: Asset) -> Option<String> {
         RejectReason::ReduceOnlyIncrease => Some(format!(
             "Reduce only order would increase position. asset={asset}"
         )),
+        // 51,519 legs of mainnet blocks 1232430001..=1232432000.
+        RejectReason::InsufficientMargin => {
+            Some(format!("Insufficient margin to place order. asset={asset}"))
+        }
         _ => None,
     }
 }
@@ -2456,6 +2488,10 @@ fn modify_refusal(g: &AssetGrid, r: RejectReason) -> Option<String> {
             "Error placing new order during modify: Post only order would have immediately matched, bbo was {}.",
             bbo_text(g, bid, ask)?
         )),
+        // 50 legs of mainnet blocks 1232430001..=1232432000.
+        RejectReason::InsufficientMargin => Some(
+            "Error placing new order during modify: Insufficient margin to place order.".into(),
+        ),
         _ => None,
     }
 }

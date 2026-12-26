@@ -19,6 +19,7 @@ pub mod book;
 pub mod decimal;
 pub mod engine;
 pub mod hook;
+pub mod margin;
 mod reduce_only;
 pub mod types;
 mod waiting;
