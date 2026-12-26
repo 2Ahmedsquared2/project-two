@@ -210,6 +210,9 @@ pub enum RejectReason {
     InvalidPrice,
     /// More decimals than `szDecimals`: native's "Order has invalid size."
     LotSize,
+    /// Native's "Order price cannot be more than 95% away from the reference
+    /// price": over 20 times it or under a 20th. It takes no oid.
+    PriceBand,
     /// ALO that would cross: native's "Post only order would have
     /// immediately matched, bbo was BID@ASK". The best bid and ask at that moment.
     AloWouldCross {

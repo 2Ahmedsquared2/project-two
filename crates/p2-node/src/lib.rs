@@ -7,6 +7,7 @@
 //! reproduced blocks only; everything else is coverage.
 
 pub mod accounts;
+pub mod auction;
 pub mod bins;
 pub mod checks;
 pub mod engine;

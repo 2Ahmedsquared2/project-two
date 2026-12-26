@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 255c110cd7976f207b6fef0fd461b77fb0f8c18113d532d7c5279c8f543ba6fd # shrinks to sz_decimals = 0, (px, px_scale) = (70, 3), (sz, sz_scale) = (143, 0), path = 2
+cc b43ed448bdce6aba84018f05a787e9330104719b4ac820f4d5691cf3c6941fae # shrinks to px_decimals = 0, sz_decimals = 0, steps = [(5, true, 18446744073709551595, 1, 0), (2, false, 1, 1, 0), (5, false, 18446744073709551615, 1, 0)]

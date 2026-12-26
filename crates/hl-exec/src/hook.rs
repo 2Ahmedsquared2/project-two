@@ -122,6 +122,18 @@ impl Rules {
         &self.abstained
     }
 
+    /// The order holds collateral that the account's free margin, where it is
+    /// known, does not cover.
+    fn short_of_margin(&self, leg: &StateLeg<'_>, accounts: &Accounts) -> bool {
+        let Some((token, need)) = accounts.checks().spot.holds_collateral(leg) else {
+            return false;
+        };
+        let margin = self.margin.as_ref();
+        let free = margin.and_then(|m| m.free_of(leg.uid.0, u32::from(token)));
+        // Spot wei of a collateral token are hundredths of a micro-dollar.
+        free.is_some_and(|f| f.saturating_mul(100) < need)
+    }
+
     /// The margin state, when loaded.
     #[must_use]
     pub fn margin(&self) -> Option<&Margin> {
@@ -189,7 +201,12 @@ impl AccountHook for Rules {
         let judged = match check {
             StateCheck::OpenOrders => checks.judge_open_orders(leg),
             StateCheck::OiCap => checks.cap.judge_leg(leg, accounts),
-            StateCheck::SpotBalance => checks.spot.judge(leg),
+            StateCheck::SpotBalance => match checks.spot.judge(leg) {
+                Ok(crate::checks::Verdict::Pass) if self.short_of_margin(leg, accounts) => {
+                    Err("spot: collateral that the margin may need")
+                }
+                judged => judged,
+            },
             StateCheck::ReduceOnly => return Ok(()),
             StateCheck::PerpMargin => return self.perp_margin(leg),
         };

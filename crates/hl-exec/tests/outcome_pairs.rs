@@ -252,7 +252,10 @@ fn partner_fills_are_written_first_then_own_fills() {
     ];
     let mut e = engine(&book);
     let st = place(&mut e, leg(YES, Side::Bid, 70, 7, Tif::Ioc));
-    assert_eq!(st, filled(NEXT, 7, 5 * 55 + 2 * 60, 0));
+    // What the partner book leaves goes to the own book with a second oid.
+    assert_eq!(st, filled(NEXT + 1, 7, 5 * 55 + 2 * 60, 0));
+    assert_eq!(e.next_oid(), Oid(NEXT + 2));
+    assert!(e.outcome().fills.iter().all(|f| f.taker == Oid(NEXT + 1)));
     assert_eq!(fills(&e), [(2, 2, 60, 40), (1, 5, 55, 55)]);
     let want = [
         (NO, 2, upd(5, 3)),
@@ -275,7 +278,7 @@ fn each_book_writes_its_updates_then_the_removes_of_what_filled_whole() {
     let st = place(&mut e, leg(YES, Side::Bid, 60, 7, Tif::Gtc));
     // 2 at 59 (partner), 2 and 1 at 60 (own asks first), nothing left for
     // the partner bid at 40.
-    assert_eq!(st, filled(NEXT, 5 + 2, 2 * 59 + 5 * 60, 0));
+    assert_eq!(st, filled(NEXT + 1, 5 + 2, 2 * 59 + 5 * 60, 0));
     assert_eq!(fills(&e), [(1, 2, 59, 41), (3, 2, 60, 60), (4, 3, 60, 60)]);
     let want = [
         (NO, 1, upd(2, 0)),
@@ -288,27 +291,49 @@ fn each_book_writes_its_updates_then_the_removes_of_what_filled_whole() {
 }
 
 #[test]
-fn what_a_gtc_order_does_not_fill_rests_under_the_same_oid() {
+fn what_a_gtc_order_does_not_fill_rests_under_the_oid_of_its_answer() {
     let book = [
         rest(1, M1, YES, Side::Ask, 55, 2),
         rest(2, M2, NO, Side::Bid, 40, 2),
     ];
     let mut e = engine(&book);
     let st = place(&mut e, leg(YES, Side::Bid, 60, 9, Tif::Gtc));
-    assert_eq!(st, filled(NEXT, 4, 2 * 55 + 2 * 60, 5));
+    assert_eq!(st, filled(NEXT + 1, 4, 2 * 55 + 2 * 60, 5));
     let want = [
         (NO, 2, upd(2, 0)),
         (NO, 2, DiffKind::Remove),
         (YES, 1, upd(2, 0)),
         (YES, 1, DiffKind::Remove),
-        (YES, NEXT, new(5)),
+        (YES, NEXT + 1, new(5)),
     ];
     assert_eq!(diffs(&e), want);
-    assert_eq!(e.next_oid(), Oid(NEXT + 1));
+    assert_eq!(e.next_oid(), Oid(NEXT + 2));
     // With nothing to match it rests whole; an IOC order is refused.
     let st = place(&mut e, leg(YES, Side::Bid, 30, 9, Tif::Gtc));
-    assert_eq!(st, filled(NEXT + 1, 0, 0, 9));
+    assert_eq!(st, filled(NEXT + 2, 0, 0, 9));
     assert!(e.check_invariants());
+}
+
+#[test]
+fn an_order_the_partner_book_fills_in_part_spends_a_second_oid() {
+    let book = [rest(1, M1, NO, Side::Bid, 40, 2)];
+    for (tif, sz, answer, next, rested) in [
+        // The own book adds nothing: the answer keeps the first.
+        (Tif::Ioc, 5, NEXT, NEXT + 2, 0),
+        (Tif::Gtc, 5, NEXT + 1, NEXT + 2, 3),
+        (Tif::Ioc, 2, NEXT, NEXT + 1, 0),
+    ] {
+        let mut e = engine(&book);
+        let st = place(&mut e, leg(YES, Side::Bid, 60, sz, tif));
+        assert_eq!(st, filled(answer, 2, 2 * 60, rested), "{tif:?} {sz}");
+        assert_eq!(e.next_oid(), Oid(next), "{tif:?} {sz}");
+        assert!(e.outcome().fills.iter().all(|f| f.taker == Oid(answer)));
+    }
+    // Its own book alone: one oid, filled whole or not.
+    let mut e = engine(&[rest(1, M1, YES, Side::Ask, 60, 2)]);
+    let st = place(&mut e, leg(YES, Side::Bid, 60, 5, Tif::Ioc));
+    assert_eq!(st, filled(NEXT, 2, 2 * 60, 0));
+    assert_eq!(e.next_oid(), Oid(NEXT + 1));
 }
 
 #[test]
@@ -550,7 +575,7 @@ fn a_correction_puts_both_books_and_both_balances_back() {
     let (mut e, [me, m1]) = with_balances(&book);
     let before = [cells(&e, me), cells(&e, m1)];
     let st = place(&mut e, leg(YES, Side::Bid, 60, 9, Tif::Gtc));
-    assert_eq!(st, filled(NEXT, 7, 2 * 55 + 5 * 60, 2));
+    assert_eq!(st, filled(NEXT + 1, 7, 2 * 55 + 5 * 60, 2));
     assert_eq!(e.book(NO).unwrap().order_count(), 0);
     let none: [BookDiff; 0] = [];
     e.resync(&none).unwrap();

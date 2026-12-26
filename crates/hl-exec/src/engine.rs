@@ -961,7 +961,13 @@ impl<H: AccountHook> Engine<H> {
     ///   each level's queue. The taker's price is `one - q` on the partner
     ///   book, the maker keeps its own.
     /// - fills and diffs name the partner book first, then the own book,
-    ///   each in priority order; one oid for the whole order.
+    ///   each in priority order.
+    /// - oids: what the partner book leaves of an order that filled there is
+    ///   placed on the own book with a second oid, which the answer and every
+    ///   fill then name, unless it is an IOC order that fills nothing there
+    ///   (blocks 1232430001..=1232440000, where a neighbour's oid shows it: 87
+    ///   of 87 orders with fills on both books, 11 of 11 IOC and 2 of 2 GTC
+    ///   orders the partner book filled in part, none of 434 others).
     /// - a post-only order that another user's order would fill is refused
     ///   and nothing changes. The text has no prices when the order's size,
     ///   walked in priority order, reaches the partner book; else it names the
@@ -975,10 +981,6 @@ impl<H: AccountHook> Engine<H> {
     /// one each way), a refusal that would print an empty side of the own
     /// book (2 legs), reduce-only, a price of `one` or more, a value under
     /// the pair's minimum.
-    ///
-    /// Not known: how many oids native spends after an order that filled
-    /// here (one or two, by no rule found). The engine spends one, as on
-    /// every book.
     fn place_paired(
         &mut self,
         who: Signer,
@@ -1102,7 +1104,7 @@ impl<H: AccountHook> Engine<H> {
     fn take_paired(
         &mut self,
         (b, p): (u32, u32),
-        new: NewOrder,
+        mut new: NewOrder,
         tag: OwnerTag,
         o: &OrderReq,
     ) -> OrderStatus {
@@ -1112,6 +1114,17 @@ impl<H: AccountHook> Engine<H> {
         let d0 = self.out.diffs.len();
         let f0 = self.out.fills.len();
         let asset = self.books[ix(b)].asset();
+        let taken = |partner: bool| {
+            let of = self.cands.iter().filter(|c| c.partner == partner);
+            of.fold(0u64, |sum, c| sum.saturating_add(c.take))
+        };
+        let (there, here) = (taken(true), taken(false));
+        if there > 0 && there < o.sz.0 {
+            let second = self.take_oid(None);
+            if here > 0 || o.tif == Tif::Gtc {
+                new.oid = second;
+            }
+        }
         let mut filled = 0u64;
         let mut notional = 0u128;
         for partner in [true, false] {

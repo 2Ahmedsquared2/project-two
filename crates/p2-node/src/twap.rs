@@ -193,6 +193,11 @@ pub(crate) struct Twaps {
     sent: Vec<(u64, u64)>,
     /// Those the last block ended with a refused slice.
     ended: Vec<Twap>,
+    /// The id native gives the next one, once it gave one.
+    pub(crate) next_id: Option<u64>,
+    /// The ids the last block started by our own answers, and `next_id`
+    /// before it.
+    ours: (Vec<u64>, Option<u64>),
     /// Slices not run because something about them is not known.
     pub(crate) in_doubt: u64,
 }
@@ -217,6 +222,30 @@ impl Twaps {
             ..seed
         };
         Twap::from_seed(&seed, user).is_some_and(|t| self.add(t))
+    }
+
+    /// What the last block started by our own answers. Every block says, also
+    /// one that started none.
+    pub(crate) fn answered(&mut self, started: Vec<(TwapSeed, User)>, now_ns: u64) {
+        self.ours = (Vec::new(), self.next_id);
+        for (seed, user) in started {
+            let id = seed.id;
+            self.next_id = self.next_id.max(id.checked_add(1));
+            if self.start(seed, user, now_ns) {
+                self.ours.0.push(id);
+            }
+        }
+    }
+
+    /// Undoes [`Twaps::answered`]: native's block takes the place of ours.
+    pub(crate) fn disown(&mut self) {
+        let (ids, next_id) = std::mem::take(&mut self.ours);
+        if !ids.is_empty() {
+            self.next_id = next_id;
+        }
+        for id in ids {
+            self.cancel(id);
+        }
     }
 
     pub(crate) fn cancel(&mut self, id: u64) {

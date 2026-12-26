@@ -193,6 +193,8 @@ pub struct HlExecEngine {
     masters: HashMap<User, User>,
     accounts: Accounts,
     twaps: Twaps,
+    /// Markets native said are halted, until one of them may trade again.
+    halted: HashSet<Asset>,
     evm: EvmPool,
     /// Actions that are not orders.
     system: System,
@@ -260,6 +262,8 @@ enum WaitingNews {
 
 /// Legs of orders whose builder fee no known approval covers.
 const BUILDER_UNKNOWN: &str = "builder-approval-unknown";
+/// Native's answer to a `twapOrder` on a market that does not trade.
+const HALTED: &str = "Trading is halted.";
 /// Legs of a take-profit and stop-loss group of a form not recorded.
 const UNMATCHED_GROUP: &str = "grouped-order";
 
@@ -295,6 +299,8 @@ enum Plan {
     /// No answer, but what it does to the margin of accounts.
     Moves(Vec<Change>),
     Noop,
+    /// `twapOrder`: its slices are orders of later blocks.
+    Twap,
     /// A `noop` native resolved no user for.
     NoUser,
     Unsupported,
@@ -333,7 +339,9 @@ impl Plan {
                 changes,
                 answered: false,
             },
-            Plan::Noop | Plan::NoUser | Plan::Evm | Plan::Timer(..) => hl_exec::UserAction::Noop,
+            Plan::Noop | Plan::NoUser | Plan::Evm | Plan::Timer(..) | Plan::Twap => {
+                hl_exec::UserAction::Noop
+            }
             Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
         }
     }
@@ -360,6 +368,7 @@ impl HlExecEngine {
             masters: HashMap::new(),
             accounts: Accounts::default(),
             twaps: Twaps::default(),
+            halted: HashSet::new(),
             evm: EvmPool::default(),
             system: System::default(),
             seed_height: None,
@@ -565,6 +574,7 @@ impl HlExecEngine {
 
     /// Takes over the TWAPs native started or stopped in `b`.
     fn note_twaps(&mut self, b: &ReplayBlock) {
+        self.twaps.disown();
         let mut started = Vec::new();
         for (a, r) in b.user_actions().iter().zip(b.native_responses()) {
             let status = r.pointer("/response/data/status");
@@ -574,27 +584,24 @@ impl HlExecEngine {
                         self.twaps.cancel(id);
                     }
                 }
+                "perpDeploy" | "multiSig" => {
+                    let deploy = a.action.pointer("/payload/action").unwrap_or(a.action);
+                    if deploy.get("haltTrading").is_some() {
+                        self.halted.clear();
+                    }
+                }
                 "twapOrder" => {
+                    let asset = a.action.pointer("/twap/a").and_then(Value::as_u64);
+                    if status.is_some_and(|s| s["error"] == HALTED) {
+                        let asset = asset.and_then(|a| u32::try_from(a).ok());
+                        self.halted.extend(asset);
+                    }
                     let id = status.and_then(|s| s.pointer("/running/twapId"));
-                    let seed = id.and_then(Value::as_u64).and_then(|id| {
-                        let t = a.action.get("twap")?;
-                        let asset = u32::try_from(t["a"].as_u64()?).ok()?;
-                        Some(TwapSeed {
-                            id,
-                            user: String::new(),
-                            asset,
-                            buy: t["b"].as_bool()?,
-                            lots: lots_of(t["s"].as_str()?, self.grid(asset)?)?,
-                            secs: t["m"].as_u64()?.checked_mul(60)?,
-                            reduce_only: t["r"].as_bool()?,
-                            randomize: t["t"].as_bool()?,
-                            // Not recorded in an order yet.
-                            stop: None,
-                            due_ns: 0,
-                            slice: 1,
-                            done: 0,
-                        })
-                    });
+                    if let Some(id) = id.and_then(Value::as_u64) {
+                        self.twaps.next_id = self.twaps.next_id.max(id.checked_add(1));
+                    }
+                    let id = id.and_then(Value::as_u64);
+                    let seed = id.and_then(|id| self.twap_seed(a.action, id));
                     started.extend(seed.zip(Self::owner(a)));
                 }
                 _ => {}
@@ -603,6 +610,72 @@ impl HlExecEngine {
         for (seed, user) in started {
             self.twaps.start(seed, user, b.block().time_ns);
         }
+    }
+
+    /// The TWAP a `twapOrder` starts as `id`.
+    fn twap_seed(&self, action: &Value, id: u64) -> Option<TwapSeed> {
+        let t = action.get("twap")?;
+        let asset = u32::try_from(t["a"].as_u64()?).ok()?;
+        Some(TwapSeed {
+            id,
+            user: String::new(),
+            asset,
+            buy: t["b"].as_bool()?,
+            lots: lots_of(t["s"].as_str()?, self.grid(asset)?)?,
+            secs: t["m"].as_u64()?.checked_mul(60)?,
+            reduce_only: t["r"].as_bool()?,
+            randomize: t["t"].as_bool()?,
+            // Not recorded in an order yet.
+            stop: None,
+            due_ns: 0,
+            slice: 1,
+            done: 0,
+        })
+    }
+
+    /// What native says of a `twapOrder`, and the TWAP it
+    /// starts; `before` were
+    /// started earlier in the block. In all 193 recorded in blocks
+    /// 1232430001..=1232440000 it gives the next id (137), or says that the
+    /// market is halted and takes none (56, all with an empty book). It asks
+    /// for no margin: 94 of the 137 were refused at their first slice.
+    ///
+    /// No answer for what was not recorded: under 5 minutes or over 10,080,
+    /// worth under 113 dollars, reduce-only, a book without two sides whose
+    /// market native did not call halted.
+    fn twap_json(&self, action: &Value, before: usize) -> Option<(Value, Option<TwapSeed>)> {
+        let t = action.get("twap")?;
+        let asset = u32::try_from(t["a"].as_u64()?).ok()?;
+        let g = self.grid(asset)?;
+        let lots = lots_of(t["s"].as_str()?, g)?;
+        t["b"].as_bool()?;
+        t["t"].as_bool()?;
+        let status = |s: Value| json!({"status": "ok", "response": {"type": "twapOrder", "data": {"status": s}}});
+        let book = self.inner.book(asset)?;
+        let (bid, ask) = (book.best(Side::Bid), book.best(Side::Ask));
+        if bid.is_none() && ask.is_none() && self.halted.contains(&asset) {
+            return Some((status(json!({"error": HALTED})), None));
+        }
+        let twice_mid = u128::from(bid?.0) + u128::from(ask?.0);
+        let recorded = (5..=10_080).contains(&t["m"].as_u64()?)
+            && !t["r"].as_bool()?
+            && twice_mid.checked_mul(u128::from(lots))? >= g.dollars(2 * 113);
+        let id = self.twaps.next_id?;
+        let id = id.checked_add(u64::try_from(before).ok()?)?;
+        let seed = Some(self.twap_seed(action, id).filter(|_| recorded)?);
+        Some((status(json!({"running": {"twapId": id}})), seed))
+    }
+
+    /// [`Self::twap_json`], adding a TWAP it starts to the block's `started`.
+    fn twap_answer(
+        &self,
+        a: &UserAction<'_>,
+        started: &mut Vec<(TwapSeed, User)>,
+    ) -> Option<Value> {
+        let user = Self::owner(a)?;
+        let (said, seed) = self.twap_json(a.action, started.len())?;
+        started.extend(seed.map(|s| (s, user)));
+        Some(said)
     }
 
     fn slice_fills(&self, fills: &[NativeFill]) -> Vec<(u64, u64)> {
@@ -903,11 +976,13 @@ impl HlExecEngine {
 
     fn system_answer(&mut self, a: &UserAction<'_>, quotes: &Quotes, ms: u64) -> Option<Value> {
         let user = Self::owner(a)?;
+        let room = self.room_left(user, a);
         // Taken out so that it can ask the engine.
         let mut system = std::mem::take(&mut self.system);
         let held = Holdings {
             position: &|asset| self.position_all_block(user, asset),
             resting: &|asset| self.has_order(user, asset),
+            room,
         };
         let answer = system.answer(a, user, ms, quotes, &held);
         self.system = system;
@@ -926,6 +1001,17 @@ impl HlExecEngine {
     }
 
     /// From the margin state at the action's place.
+    fn room_left(&mut self, user: User, a: &UserAction<'_>) -> Option<i128> {
+        if a.action_type != "updateLeverage" {
+            return None;
+        }
+        let uid = self.inner.accounts().lookup(&user)?.0;
+        let field = |k: &str| u32::try_from(a.action.get(k)?.as_u64()?).ok();
+        let (asset, lev) = (field("asset")?, field("leverage")?);
+        let margin = self.inner.hook_mut().margin_mut()?;
+        margin.lowered(uid, asset, lev)
+    }
+
     fn isolated_answer(&mut self, user: User, v: &Value) -> Option<Value> {
         let uid = self.inner.accounts().lookup(&user)?.0;
         let asset = u32::try_from(v.get("asset")?.as_u64()?).ok()?;
@@ -1032,6 +1118,7 @@ impl HlExecEngine {
         let v = a.action;
         match a.action_type {
             "noop" => Plan::Noop,
+            "twapOrder" => Plan::Twap,
             "scheduleCancel" => match v.get("time") {
                 None | Some(Value::Null) => Plan::Timer(user, None),
                 Some(t) => t
@@ -1173,6 +1260,12 @@ impl HlExecEngine {
         if reduce_only && pre_reject == Some(RejectReason::ZeroSize) {
             return None;
         }
+        let pre_reject = match (pre_reject, px.map(|p| self.band(g, p)), ctx) {
+            (None, Some(Band::Outside), Ctx::Order) => Some(RejectReason::PriceBand),
+            // On a modify it was never recorded.
+            (None, Some(Band::Outside | Band::Near), _) => return None,
+            (other, ..) => other,
+        };
         let (px, sz) = (px.unwrap_or(0), sz.unwrap_or(0));
         // Native would print it as a double that may stand for another size.
         if sz >= SIZE_LIMIT {
@@ -1200,6 +1293,29 @@ impl HlExecEngine {
         })
     }
 
+    /// Where a price lies in native's band of 20 times its reference price
+    /// either way. That price is not known, but the best bid and ask as the
+    /// block begins are close to it: in blocks 1232430001..=1232440000 every
+    /// leg from 0.053 to 16.4 times the market was accepted and all 169 below
+    /// 0.023 or above 23.5 were refused. Outcome markets have no band.
+    fn band(&self, g: &AssetGrid, px: u64) -> Band {
+        let book = self.inner.book(g.asset).filter(|_| g.asset < 100_000_000);
+        let Some(book) = book else {
+            return Band::Inside;
+        };
+        let best = |side| book.best(side).map(|p| p.0);
+        let (bid, ask) = (best(Side::Bid), best(Side::Ask));
+        let times = |a: u64, n: u64| a.saturating_mul(n);
+        if bid.is_some_and(|b| times(px, 22) < b) || ask.is_some_and(|a| px > times(a, 22)) {
+            return Band::Outside;
+        }
+        // Only a narrow book says where the edge is.
+        match bid.zip(ask).filter(|&(b, a)| a < times(b, 2)) {
+            Some((b, a)) if times(px, 18) < b || px > times(a, 18) => Band::Near,
+            _ => Band::Inside,
+        }
+    }
+
     /// A trigger leg, which waits, or a reduce-only leg we cannot read, which
     /// has no answer. Both spend their oid as native's do (460 of 461 recorded
     /// gaps with refused reduce-only legs, 358 of 362 with waiting triggers).
@@ -1221,7 +1337,8 @@ impl HlExecEngine {
             plain["s"] = "1".into();
         }
         let leg = self.leg(&plain, 0, Ctx::Order)?;
-        leg.pre_reject.is_none().then_some(OrderReq {
+        let banned = trigger && leg.pre_reject == Some(RejectReason::PriceBand);
+        (banned || leg.pre_reject.is_none()).then_some(OrderReq {
             reduce_only: o.get("r")?.as_bool()?,
             tif: if trigger { Tif::Trigger } else { Tif::Other },
             sz: if none { Sz(0) } else { leg.sz },
@@ -1638,6 +1755,7 @@ impl HlExecEngine {
             approvals: HashMap::new(),
             masters: HashMap::new(),
             twaps: Twaps::default(),
+            halted: HashSet::new(),
             accounts: Accounts::default(),
             evm: EvmPool::default(),
             system: System::default(),
@@ -1929,12 +2047,12 @@ impl Engine for HlExecEngine {
 
 impl HlExecEngine {
     /// Notes the block's first oid and reads its actions.
-    fn begin(&mut self, actions: &[UserAction<'_>]) -> Vec<Plan> {
+    fn begin(&mut self, block_time_ns: u64, actions: &[UserAction<'_>]) -> Vec<Plan> {
         self.block_start_oid = self.inner.next_oid().0;
         if self.accounts.begin() {
             self.inner.forget_positions();
         }
-        self.system.begin();
+        self.system.begin(block_time_ns);
         self.forgotten = Some(Vec::new());
         self.checks.note(&mut self.inner, actions);
         for a in actions {
@@ -2002,7 +2120,7 @@ impl HlExecEngine {
         actions: &[UserAction<'_>],
         bundle_lens: Option<&[u32]>,
     ) -> BlockOutcome {
-        let plans = self.begin(actions);
+        let plans = self.begin(block_time_ns, actions);
         let slices = self.slices(block_time_ns);
         let own = slices.len();
         let ms = block_time_ns / 1_000_000;
@@ -2019,6 +2137,7 @@ impl HlExecEngine {
         let sent = actions.iter().enumerate().map(|(i, a)| (a, expired(i)));
         let mut evm = self.evm.run(ms, sent, address);
         let mut results = Vec::with_capacity(actions.len());
+        let mut new_twaps = Vec::new();
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(own + i).copied().unwrap_or_default();
             let st = out.statuses_of(own + i);
@@ -2055,6 +2174,7 @@ impl HlExecEngine {
                 Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_, _, quotes) | Plan::System(quotes, _) => self.system_answer(&actions[i], quotes, ms),
+                Plan::Twap => self.twap_answer(&actions[i], &mut new_twaps),
                 Plan::OidsOnly { .. } | Plan::Moves(_) | Plan::Unsupported => None,
                 Plan::Group(_, legs) => self.group_json(legs, st),
                 Plan::Order(_, legs, ctx) => legs
@@ -2089,6 +2209,7 @@ impl HlExecEngine {
             };
             results.push(res.map_or(ActionResult::Unsupported, ActionResult::Response));
         }
+        self.twaps.answered(new_twaps, block_time_ns);
         for f in &out.fills {
             self.accounts.traded(f.taker_user);
             self.accounts.traded(f.maker_user);
@@ -2693,6 +2814,15 @@ fn grid_fault(g: &AssetGrid, px: Option<u64>, sz: Option<u64>) -> Fault {
     }
 }
 
+/// See [`HlExecEngine::band`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Band {
+    Inside,
+    /// Too close to the edge to tell.
+    Near,
+    Outside,
+}
+
 /// At most 5 significant figures, or a whole number.
 fn on_tick(px: u64, px_decimals: u32) -> bool {
     let whole = 10u64.checked_pow(px_decimals);
@@ -2717,6 +2847,9 @@ fn static_refusal(r: RejectReason, asset: Asset) -> Option<String> {
             "Price must be divisible by tick size. asset={asset}"
         )),
         RejectReason::ZeroSize => Some(ZERO_SIZE.into()),
+        RejectReason::PriceBand => {
+            Some("Order price cannot be more than 95% away from the reference price".into())
+        }
         RejectReason::ReduceOnlyIncrease => Some(format!(
             "Reduce only order would increase position. asset={asset}"
         )),

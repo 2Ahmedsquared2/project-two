@@ -427,6 +427,31 @@ fn a_refused_isolated_update_is_not_booked() {
     }
 }
 
+/// A cross leverage is lowered only while what is free covers the position
+/// at the new one.
+#[test]
+fn a_refused_lower_leverage_is_not_booked() {
+    // An equity of 1,000; 100 lots at 100 need all of it at 10x.
+    for (s, lev, room, booked) in [(100, 10, 0, 10), (100, 9, -111, 20), (0, 1, 1_000, 1)] {
+        let mut e = engine();
+        let uid = e.accounts_mut().user_id(POOR).unwrap().0;
+        let m = e.hook_mut().margin_mut().unwrap();
+        let long = Pos {
+            s,
+            lev: 20,
+            iso: false,
+            iu: 0,
+        };
+        m.set_position(uid, PERP, long);
+        // The dex's cash is net of what the position cost.
+        m.set_cash(uid, 0, 1_000 - i128::from(s) * 100);
+        m.act(&Change::Leverage(uid, PERP, lev, true));
+        assert_eq!(m.position(uid, PERP).unwrap().lev, booked, "{lev}");
+        assert_eq!(m.lowered(uid, PERP, lev), Some(room), "{lev}");
+        assert_eq!(m.lowered(uid, PERP, lev), None, "taken");
+    }
+}
+
 /// An order that matches at once counts at the mark, not at its limit or the
 /// price it fills at. Only the exact size of the position may be worth less.
 #[test]

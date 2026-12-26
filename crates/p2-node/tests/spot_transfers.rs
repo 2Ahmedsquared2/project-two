@@ -185,3 +185,74 @@ fn a_merge_pays_what_its_fills_say() {
         }
     }
 }
+
+/// `A` is unified and all it has is 100 dollars of spot; a perp at 1 dollar
+/// with 10x leverage.
+fn unified() -> HlExecEngine {
+    let grids: Vec<AssetGrid> = serde_json::from_value(json!([
+        {"asset": 0, "coin": "P", "szDecimals": 2, "pxDecimals": 4},
+        {"asset": 10_000, "coin": "@1", "szDecimals": 2, "pxDecimals": 6},
+    ]))
+    .unwrap();
+    let snap = L4Snapshot::from_json(r#"[10,[["P",[[],[]]],["@1",[[],[]]]]]"#).unwrap();
+    let (mut e, _) = HlExecEngine::from_snapshot(&grids, &snap, 10, &NextOid::given(1)).unwrap();
+    let hundred = 100 * DOLLAR;
+    let spot = json!({"tokens": [[0, "USDC", 8], [7, "TOK", 8]], "collateral": [0],
+        "markets": [["@1", 7, 0, 1_000_000, false]],
+        "balances": [[A, 0, hundred, 0], [B, 0, hundred, 0]], "modes": [[A, "u"]],
+        "perp_exposed": []});
+    let margin = json!({"dexes": [0], "assets": [["P", 10_000, 10_000, 10, false]],
+        "users": [[A, "u"], [B, "i"]], "cash": [], "positions": [], "tracker": [],
+        "tracked": [], "spot": [[A, 0, hundred, 0]]});
+    let seed: AccountSeed = serde_json::from_value(json!({"height": 10, "margin": margin,
+        "checks": {"users": [A, B], "spot": spot}}))
+    .unwrap();
+    e.seed_accounts(&seed).unwrap();
+    e
+}
+
+/// What we say of `A`'s order for a perp position of so many dollars, after
+/// native's block with `act`.
+fn perp_after(act: &Value, dollars: &str) -> Says {
+    let e = &mut unified();
+    let ok = json!({"status": "ok", "response": {"type": "default"}});
+    let b = block(11, A, act, &ok);
+    let out = e.execute_block(b.block().time_ns, &b.user_actions());
+    e.resync_block(&b, &out);
+    e.learn_fills(&[]);
+    e.learn_amounts(&[]);
+    e.learn_block(&b, Some(&[]), true);
+    let order = json!({"type": "order", "grouping": "na", "orders": [{"a": 0, "b": true,
+        "p": "1", "s": dollars, "r": false, "t": {"limit": {"tif": "Alo"}}}]});
+    let b = block(12, A, &order, &json!({"status": "err", "response": "x"}));
+    let out = e.execute_block(b.block().time_ns, &b.user_actions());
+    let ActionResult::Response(r) = &out.results[0] else {
+        return Says::Nothing;
+    };
+    let s = &r["response"]["data"]["statuses"][0];
+    if s.get("resting").is_some() {
+        return Says::Rests;
+    }
+    assert_eq!(s["error"], "Insufficient margin to place order. asset=0");
+    Says::Short
+}
+
+#[test]
+fn a_unified_accounts_margin_follows_its_spot_balance() {
+    let act = send(B, "spot", "spot", "30.5");
+    assert_eq!(perp_after(&act, "695"), Says::Rests);
+    assert_eq!(perp_after(&act, "695.1"), Says::Short);
+}
+
+/// 431 of the 454 mode changes native accepted in blocks
+/// 1232430001..=1232440000 set the mode the account had.
+#[test]
+fn a_vote_and_the_mode_an_account_has_change_nothing() {
+    let set = |m| json!({"type": "userSetAbstraction", "user": A, "abstraction": m});
+    let votes = ["voteL1Hash", "voteAbciDigest"].map(|t| json!({"type": t}));
+    for act in votes.iter().chain([&set("u")]) {
+        assert_eq!(perp_after(act, "1000"), Says::Rests, "{act}");
+        assert_eq!(perp_after(act, "1000.1"), Says::Short, "{act}");
+    }
+    assert_eq!(perp_after(&set("i"), "10"), Says::Nothing);
+}

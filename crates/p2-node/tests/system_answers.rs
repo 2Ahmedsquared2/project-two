@@ -54,7 +54,10 @@ fn engine(system: &Value) -> HlExecEngine {
     for (k, v) in system.as_object().unwrap() {
         s[k] = v.clone();
     }
-    let seed = json!({"height":10, "users":[u(1), u(2), u(3)], "positions":[[u(1), "BTC", 5]], "system":s});
+    // The margin seed is no part of the system's.
+    let margin = s.as_object_mut().unwrap().remove("margin");
+    let seed = json!({"height":10, "users":[u(1), u(2), u(3)], "positions":[[u(1), "BTC", 5]],
+        "system":s, "margin":margin});
     e.seed_accounts(&serde_json::from_value(seed).unwrap())
         .unwrap();
     e
@@ -99,6 +102,7 @@ fn corrected(e: &mut HlExecEngine, user: u8, action: &Value, native: &Value) -> 
     let out = e.execute_block(b.block().time_ns, &b.user_actions());
     e.resync_block(&b, &out);
     e.learn_fills(&[]);
+    e.learn_block(&b, Some(&[]), true);
     match &out.results[0] {
         ActionResult::Response(v) => Some(v.clone()),
         ActionResult::Unsupported => None,
@@ -239,6 +243,33 @@ fn leverage_answers() {
     ] {
         let mut e = engine(&json!({"leverage":set}));
         assert_eq!(ask(&mut e, user, &action), want, "{name}");
+    }
+}
+
+/// User 1 is long 5 lots at a mark of 1,000, with an equity of 1,000.
+#[test]
+fn lower_cross_leverage_needs_free_margin() {
+    let start = || {
+        engine(
+            &json!({"margin":{"dexes":[0,0],"assets":[["BTC",1000,1000,20,false]],
+            "users":[[u(1),"i"]],"cash":[[u(1),0,-4000]],
+            "positions":[[u(1),"BTC",5,20,false,0]],"tracker":[],"tracked":[],"spot":[]}}),
+        )
+    };
+    assert_eq!(ask(&mut start(), 1, &lev(0, true, 5)), ok());
+    let mut e = start();
+    let no = err("Cross position does not have sufficient margin available to decrease leverage. To decrease leverage, deposit more collateral.");
+    assert_eq!(ask(&mut e, 1, &lev(0, true, 4)), no);
+    // The refusal left it at 20.
+    assert_eq!(ask(&mut e, 1, &lev(0, true, 20)), ok());
+    // Lending takes spot funds, which are no part of a standard account's
+    // margin; a withdrawal takes perp funds and is not modelled.
+    let lend = json!({"type":"borrowLend","operation":"supply","token":0,"amount":"9.5"});
+    let leave = json!({"type":"withdraw3","destination":u(1),"amount":"1","time":1});
+    for (action, want) in [(lend, no), (leave, None)] {
+        let mut e = start();
+        corrected(&mut e, 1, &action, &ok().unwrap());
+        assert_eq!(ask(&mut e, 1, &lev(0, true, 4)), want, "{action}");
     }
 }
 
@@ -610,4 +641,42 @@ fn a_seed_that_does_not_fit_is_an_error() {
         let seed = serde_json::from_value(s).unwrap();
         assert!(e.seed_accounts(&seed).is_err(), "{key}");
     }
+}
+
+/// One second into round 9,762,720 the price has fallen by 1/180 of the way
+/// from 10.1 to 0.1 HYPE.
+#[test]
+fn gossip_bids_meet_a_falling_price() {
+    const PRICE: u64 = 1_004_444_444;
+    let bid = |slot: u64, max: u64| json!({"type":"gossipPriorityBid","slotId":slot,"ip":"192.0.2.1","maxGas":max});
+    let low = || err("Gas fee is greater than the maximum fee set by user");
+    let late = || err("Gas auction completed. Try again later.");
+    let auction = json!({"round":9_762_720,"round_ms":180_000,"start":1_010_000_000,
+        "end":null,"min":10_000_000,"ratio":10});
+    let mut e = engine(&json!({"gossip": [auction, auction]}));
+    let won = ok().unwrap();
+    assert_eq!(ask(&mut e, 3, &bid(0, PRICE - 1)), low());
+    // Who can pay is not known, nor a slot the state does not have.
+    assert_eq!(ask(&mut e, 3, &bid(0, PRICE)), None);
+    assert_eq!(ask(&mut e, 3, &bid(2, 1)), None);
+    // Half a millisecond before counts as the whole one.
+    let (who, high) = (u(3), bid(0, PRICE + 1));
+    let near = [act(&who, &high)];
+    let early = e.execute_block(T * 1_000_000 - 500_000, &near);
+    assert_eq!(early.results, [ActionResult::Unsupported]);
+    let earlier = e.execute_block(T * 1_000_000 - 500_001, &near);
+    assert_eq!(earlier.results, [ActionResult::Response(low().unwrap())]);
+    // Won at the price, not at the bid.
+    assert_eq!(corrected(&mut e, 3, &bid(0, PRICE + 9), &won), None);
+    assert_eq!(ask(&mut e, 3, &bid(0, u64::MAX)), late());
+    assert_eq!(ask(&mut e, 3, &bid(1, 1)), low());
+    // The next round starts at ten times that.
+    let next = T + 179_000;
+    let start = PRICE * 10;
+    for (max, want) in [(start - 1, low()), (start, None)] {
+        assert_eq!(at(&mut e, next, act(&u(3), &bid(0, max))), want);
+    }
+    // Nobody won: what the one after starts at was not recorded.
+    assert_eq!(at(&mut e, next + 180_000, act(&u(3), &bid(0, 1))), None);
+    assert_eq!(at(&mut e, next, act(&u(3), &bid(1, 1))), None);
 }
