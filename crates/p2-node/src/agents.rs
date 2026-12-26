@@ -58,6 +58,8 @@ pub struct Agents {
     /// By account and name; the empty name is the agent without one.
     by_account: HashMap<User, Vec<(String, User)>>,
     used: HashSet<User>,
+    /// Every address that was in `used`; nothing takes one out.
+    ever: HashSet<User>,
     /// When the account's last replaced agent has been listed long enough.
     listed: HashMap<User, u64>,
     /// When the first of the agents approved since the seed is no longer valid.
@@ -129,14 +131,15 @@ impl Agents {
         }
     }
 
-    /// Whether the address is an account's agent.
+    /// Whether the address is an account's agent, or was one.
     #[must_use]
-    pub fn is_agent(&self, address: User) -> bool {
-        self.used.contains(&address)
+    pub fn was_agent(&self, address: User) -> bool {
+        self.ever.contains(&address)
     }
 
     /// An agent of an account whose list we do not know.
     pub fn take(&mut self, agent: User) {
+        self.ever.insert(agent);
         self.used.insert(agent);
     }
 
@@ -166,6 +169,7 @@ impl Agents {
     }
 
     fn put(&mut self, user: User, name: &str, agent: User) {
+        self.ever.insert(agent);
         self.used.insert(agent);
         let list = self.by_account.entry(user).or_default();
         list.push((name.to_owned(), agent));

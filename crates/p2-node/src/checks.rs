@@ -282,7 +282,7 @@ fn paid(px: &str, lots: u64, px_decimals: u32) -> Option<u128> {
 }
 
 /// The address funds go to; some senders leave out the `0x`.
-fn destination(s: &str) -> Option<User> {
+pub(crate) fn destination(s: &str) -> Option<User> {
     if s.starts_with("0x") {
         return address(s);
     }

@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use super::margin::{scaled, text, MICRO};
 use super::{parse_fixed, parse_user, HlExecEngine};
 use crate::agents::AgentAnswer;
+use crate::checks::destination;
 use crate::engine::UserAction;
 use crate::replay::ReplayBlock;
 use crate::signer::KnownAddresses;
@@ -93,10 +94,10 @@ fn cut(amount: &str, dec: u32) -> Option<bool> {
     (some(amount) && !amount.starts_with('-')).then(|| some(past))
 }
 
-/// Whether a transfer's amount has digits past those we count.
-pub(super) fn is_cut(a: &UserAction<'_>) -> bool {
+/// Whether a transfer's amount has digits past those we count, or is none.
+pub(super) fn is_inexact(a: &UserAction<'_>) -> bool {
     let amount = text(a.action, "amount").filter(|_| handles(a.action_type));
-    amount.and_then(|x| cut(x, MICRO)) == Some(true)
+    amount.is_some_and(|x| cut(x, MICRO) != Some(false))
 }
 
 fn done() -> Value {
@@ -142,7 +143,7 @@ impl HlExecEngine {
             }
         }
         for a in actions.iter().filter(|a| handles(a.action_type)) {
-            if let Some(to) = text(a.action, "destination").and_then(parse_user) {
+            if let Some(to) = text(a.action, "destination").and_then(destination) {
                 let is = self.account_before(to, &out.made, actions);
                 if out.to.insert(to, is) == Some(Account::New) {
                     out.twice.insert(to);
@@ -151,7 +152,7 @@ impl HlExecEngine {
             if let Some(agent) = text(a.action, "agentAddress").and_then(parse_user) {
                 let seeded = |k: &KnownAddresses| k.seeded(&agent.0);
                 let there = out.made.contains(&agent) || self.known.as_ref().is_some_and(seeded);
-                if there && !self.agents.is_agent(agent) {
+                if there && !self.agents.was_agent(agent) {
                     out.no_agents.insert(agent);
                 }
             }
@@ -192,7 +193,8 @@ impl HlExecEngine {
         };
         // An account as an agent was not recorded.
         let tracked = |uid| self.inner.accounts().checks().spot.is_tracked(uid);
-        if self.rights.no_agents.contains(&agent) {
+        let paid = self.rights.to.contains_key(&agent);
+        if paid || self.rights.no_agents.contains(&agent) {
             return None;
         }
         if agent == user || self.inner.accounts().lookup(&agent).is_some_and(tracked) {
@@ -341,7 +343,7 @@ impl HlExecEngine {
 
     /// What the block began with at an address a transfer of it goes to.
     pub(super) fn account(&self, addr: &str) -> Account {
-        let to = parse_user(addr);
+        let to = destination(addr);
         let Some(user) = to.filter(|u| !self.rights.twice.contains(u)) else {
             return Account::Unsure;
         };
@@ -368,7 +370,7 @@ impl HlExecEngine {
         };
         if known.seeded(&user.0) {
             // The table also has the agents, which are no accounts.
-            return if self.agents.is_agent(user) {
+            return if self.agents.was_agent(user) {
                 Account::Unsure
             } else {
                 Account::There

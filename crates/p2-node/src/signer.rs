@@ -18,6 +18,7 @@ use std::collections::HashSet;
 use hl_order::{connection_id_of, recover_l1, Json, Signature, Source};
 use serde_json::Value;
 
+use crate::checks::destination;
 use crate::engine::UserAction;
 
 /// An account address.
@@ -76,6 +77,8 @@ impl KnownAddresses {
             "order" | "modify" | "batchModify" | "cancel" | "cancelByCloid" | "scheduleCancel"
         ) {
             self.note_in(a.action);
+            let to = a.action.get("destination").and_then(Value::as_str);
+            self.named.extend(to.and_then(destination).map(|u| u.0));
         }
     }
 
