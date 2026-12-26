@@ -61,7 +61,6 @@ use hl_exec::{
 use hl_node_convert::node::{BookDiff, DiffKind, NodeSide};
 use hl_node_convert::snapshot::{L4Snapshot, SnapshotOrder};
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 
 use serde_json::{json, Value};
 
@@ -898,12 +897,15 @@ fn first_difference(
 ) -> Option<String> {
     let show = |r: Option<&Row>| {
         r.map_or("none".to_owned(), |r| {
+            // Reports get passed on, so they show no whole address.
+            let user = fmt_user(r.2);
             format!(
-                "oid {} px {} sz {} user {}",
+                "oid {} px {} sz {} user {}..{}",
                 r.1,
                 fmt_fixed(r.0, g.px_decimals, false),
                 fmt_fixed(r.3, g.sz_decimals, false),
-                fmt_user(r.2)
+                &user[..6],
+                &user[38..]
             )
         })
     };
@@ -1262,11 +1264,15 @@ fn fixed(s: &str, dec: u32) -> Result<u64, BadNumber> {
     if f.len() > dec {
         return Err(BadNumber::TooFine);
     }
-    let mut frac = f.to_owned();
-    frac.extend(std::iter::repeat_n('0', dec - f.len()));
-    format!("{}{frac}", if w.is_empty() { "0" } else { w })
-        .parse()
-        .map_err(|_| BadNumber::Malformed)
+    // Digit by digit: this runs twice per order leg, so it builds no string.
+    let zeros = std::iter::repeat_n(b'0', dec - f.len());
+    w.bytes()
+        .chain(f.bytes())
+        .chain(zeros)
+        .try_fold(0u64, |v, d| {
+            v.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+        })
+        .ok_or(BadNumber::Malformed)
 }
 
 /// Inverse of [`parse_fixed`], trailing zeros trimmed; `whole_dot0` prints a
@@ -1274,15 +1280,20 @@ fn fixed(s: &str, dec: u32) -> Result<u64, BadNumber> {
 fn fmt_fixed(v: u64, dec: u32, whole_dot0: bool) -> String {
     let p = 10u64.pow(dec);
     let (w, f) = (v / p, v % p);
-    let f = format!("{f:0width$}", width = usize::try_from(dec).unwrap_or(0));
-    let f = f.trim_end_matches('0');
-    if !f.is_empty() {
-        format!("{w}.{f}")
-    } else if whole_dot0 {
-        format!("{w}.0")
-    } else {
-        w.to_string()
+    if f == 0 {
+        return if whole_dot0 {
+            format!("{w}.0")
+        } else {
+            w.to_string()
+        };
     }
+    // The fraction without its trailing zeros, padded to what is left of `dec`.
+    let (mut f, mut width) = (f, usize::try_from(dec).unwrap_or(0));
+    while f.is_multiple_of(10) {
+        f /= 10;
+        width -= 1;
+    }
+    format!("{w}.{f:0width$}")
 }
 
 fn parse_user(s: &str) -> Option<User> {
@@ -1298,9 +1309,14 @@ fn parse_user(s: &str) -> Option<User> {
 }
 
 fn fmt_user(u: User) -> String {
-    let mut s = String::from("0x");
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+    let mut s = String::with_capacity(42);
+    s.push_str("0x");
     for b in u.0 {
-        let _ = write!(s, "{b:02x}");
+        s.push(HEX[usize::from(b >> 4)]);
+        s.push(HEX[usize::from(b & 15)]);
     }
     s
 }
@@ -1313,8 +1329,9 @@ fn parse_cloid(s: &str) -> Option<Cloid> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{fmt_fixed, parse_fixed};
+    use super::{fixed, fmt_fixed, fmt_user, parse_fixed, BadNumber, User};
 
     #[test]
     fn fixed_round_trip() {
@@ -1325,5 +1342,103 @@ mod tests {
         assert_eq!(fmt_fixed(1000, 1, true), "100.0");
         assert_eq!(fmt_fixed(6, 3, false), "0.006");
         assert_eq!(fmt_fixed(10, 3, false), "0.01");
+    }
+
+    /// The plain way to write the three, with a string per step.
+    fn slow_fixed(s: &str, dec: usize) -> Result<u64, &'static str> {
+        let (w, f) = s.split_once('.').unwrap_or((s, ""));
+        let f = f.trim_end_matches('0');
+        if w.is_empty() && f.is_empty() || !w.bytes().chain(f.bytes()).all(|b| b.is_ascii_digit()) {
+            return Err("malformed");
+        }
+        if f.len() > dec {
+            return Err("too fine");
+        }
+        format!("0{w}{f:0<dec$}").parse().map_err(|_| "malformed")
+    }
+
+    fn slow_fmt(v: u64, dec: u32, whole_dot0: bool) -> String {
+        let p = 10u64.pow(dec);
+        let f = format!("{:0width$}", v % p, width = usize::try_from(dec).unwrap());
+        match (f.trim_end_matches('0'), whole_dot0) {
+            ("", true) => format!("{}.0", v / p),
+            ("", false) => (v / p).to_string(),
+            (f, _) => format!("{}.{f}", v / p),
+        }
+    }
+
+    #[test]
+    fn number_and_address_text_is_the_same_as_the_plain_way() {
+        let max = u64::MAX;
+        let mut texts: Vec<String> = [
+            "",
+            ".",
+            "0",
+            "00",
+            "007",
+            ".5",
+            "5.",
+            "5.0",
+            "0.10",
+            "1.2.3",
+            "+1",
+            "-1",
+            "1e3",
+            " 1",
+            "1,5",
+            "1.x",
+            "\u{0661}",
+            "18446744073709551616",
+            "99999999999999999999999",
+            "1844674407370955161.5",
+            "1844674407370955161.6",
+            "0.00000000000000000001",
+        ]
+        .map(String::from)
+        .into();
+        let numbers = [
+            0,
+            1,
+            9,
+            10,
+            99,
+            100,
+            101,
+            1000,
+            100_500,
+            123_456_789,
+            max / 10,
+            max - 5,
+            max,
+        ];
+        for dec in 0..=8u32 {
+            for v in numbers {
+                for dot0 in [false, true] {
+                    let t = fmt_fixed(v, dec, dot0);
+                    assert_eq!(t, slow_fmt(v, dec, dot0), "{v} {dec}");
+                    assert_eq!(parse_fixed(&t, dec), Some(v), "{t} {dec}");
+                    texts.push(t);
+                }
+            }
+        }
+        for t in &texts {
+            for dec in 0..=8u32 {
+                let got = fixed(t, dec).map_err(|e| match e {
+                    BadNumber::TooFine => "too fine",
+                    BadNumber::Malformed => "malformed",
+                });
+                assert_eq!(
+                    got,
+                    slow_fixed(t, usize::try_from(dec).unwrap()),
+                    "{t:?} {dec}"
+                );
+            }
+        }
+        for first in 0..=u8::MAX {
+            let mut a = [0u8; 20];
+            (a[0], a[19]) = (first, !first);
+            let want = format!("0x{first:02x}{}{:02x}", "00".repeat(18), !first);
+            assert_eq!(fmt_user(User(a)), want);
+        }
     }
 }
