@@ -96,6 +96,8 @@ impl Candidate for ExecCandidate {
     type Error = ExecError;
 
     fn apply(&mut self, op: &BookOp) -> Result<(), ExecError> {
+        // Nothing rolls back here: drop the undo record of the op before.
+        self.book.begin();
         match *op {
             BookOp::Insert(o) => self.rest(o, None),
             BookOp::InsertBefore { before, order } => self.rest(order, Some(before)),
@@ -134,5 +136,37 @@ impl Candidate for ExecCandidate {
             bids: side(Side::Bid),
             asks: side(Side::Ask),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use hl_book_ref::Order;
+
+    /// Nothing here undoes an op, so the book may hold the undo record of the
+    /// last op at most, however long the dataset.
+    #[test]
+    fn the_undo_journal_does_not_grow_with_the_dataset() {
+        let mut c = ExecCandidate::new(0);
+        for i in 0..100 {
+            let order = Order {
+                oid: Oid(i),
+                side: Side::Bid,
+                px: Px(100 + i),
+                sz: Lots(5),
+            };
+            c.apply(&BookOp::Insert(order)).unwrap();
+            let (oid, sz) = (Oid(i), Lots(3));
+            c.apply(&BookOp::Resize { oid, sz }).unwrap();
+        }
+        for i in 0..50 {
+            c.apply(&BookOp::Cancel { oid: Oid(i) }).unwrap();
+        }
+        // A rollback undoes all that is journaled: the last cancel only.
+        assert_eq!(c.book.levels(ExSide::Bid).count(), 50);
+        c.book.rollback(|_| ());
+        assert_eq!(c.book.levels(ExSide::Bid).count(), 51);
     }
 }
