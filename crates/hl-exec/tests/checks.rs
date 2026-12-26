@@ -6,8 +6,8 @@
 use hl_exec::account::UserId;
 use hl_exec::checks::{load_orders, Cell, Market, Mode};
 use hl_exec::{
-    BookDiff, CancelReq, Capacity, DiffKind, Engine, EngineConfig, ModifyReq, Oid, OrderRef,
-    OrderReq, OrderStatus, Px, RejectReason, Side, Sz, Tif, User, UserAction,
+    BookDiff, CancelReq, Capacity, DiffKind, Engine, EngineConfig, MinValue, ModifyReq, Oid,
+    OrderRef, OrderReq, OrderStatus, Px, RejectReason, Side, Sz, Tif, Undecided, User, UserAction,
 };
 
 const A: User = User([1; 20]);
@@ -467,4 +467,51 @@ fn with_every_rule_off_the_engine_answers_as_before() {
     let a = id(&mut e, A);
     assert_eq!(e.accounts().checks().open.resting(a), 0);
     assert_eq!(e.accounts().checks().spot.cell(a, 0), Cell::default());
+}
+
+/// 96 of 96 recorded sells under $10 whose seller had more of the coin were
+/// refused; the few that went through may have sold all there was.
+#[test]
+fn a_small_spot_sell_is_refused_when_some_of_the_coin_is_left() {
+    // 100 wei of the coin a lot; ten of it is worth 100, under the limit.
+    for (total, held_lots, want) in [
+        (1_100, 0, OrderStatus::Rejected(RejectReason::MinValue)),
+        (1_099, 0, OrderStatus::Undecided(Undecided::SpotSell)),
+        (2_099, 10, OrderStatus::Undecided(Undecided::SpotSell)),
+        (3_200, 21, OrderStatus::Rejected(RejectReason::MinValue)),
+    ] {
+        for tif in [Tif::Alo, Tif::Gtc] {
+            let mut e = engine();
+            let a = id(&mut e, A);
+            let spot = &mut e.accounts_mut().checks_mut().spot;
+            spot.enable();
+            let (base, quote, base_wei) = (5, 0, 100);
+            let outcome = false;
+            let market = Market::Pair {
+                base,
+                quote,
+                base_wei,
+                outcome,
+            };
+            spot.set_market(1, market);
+            spot.track(a, Mode::Standard);
+            spot.set_total(a, 5, total);
+            load_orders(&mut e);
+            if held_lots > 0 {
+                run(
+                    &mut e,
+                    &[order(A, &[req(SPOT, Side::Ask, 20, held_lots, Tif::Alo)])],
+                );
+            }
+            let rule = MinValue {
+                limit: 101,
+                limit_no_ref: 101,
+                undecided_buy: None,
+                undecided_sell: Some(Undecided::SpotSell),
+            };
+            e.set_min_value(SPOT, Some(rule));
+            let st = run(&mut e, &[order(A, &[req(SPOT, Side::Ask, 10, 10, tif)])]);
+            assert_eq!(st, [want], "{total} {held_lots} {tif:?}");
+        }
+    }
 }
