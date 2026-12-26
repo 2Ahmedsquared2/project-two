@@ -330,12 +330,18 @@ Then write `upload.conf` into `<SESSION_DIR>`, readable by `<NODE_USER>`.
 
 The mounts do not survive a boot, and `host/session1_post.sh` left native's service
 enabled, so native starts by itself at the next boot, in the old folder. To look at the
-recording after a boot, in this order: turn the service off, wait until `pgrep` prints
-nothing, then mount the volume again, without `mkfs`:
+recording after a boot, in this order: turn the service off and wait until `pgrep` prints
+nothing:
 
 ```
 systemctl disable --now hl-visor.service
 pgrep -a 'hl-visor|hl-node'
+```
+
+Only then, as a command of its own, mount the volume again, without `mkfs`. Sent
+together with the block above, it would mount even while a node still runs:
+
+```
 mount <DEVICE> /mnt/s1
 mount --bind /mnt/s1/hl <NODE_HOME>/hl
 ```
