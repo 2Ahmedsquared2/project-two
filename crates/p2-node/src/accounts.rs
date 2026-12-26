@@ -20,6 +20,29 @@ pub struct AccountSeed {
     /// `(user, all-time traded volume in cents)`: perps of every dex and spot.
     #[serde(default)]
     pub volume_cents: Vec<(String, u64)>,
+    /// Users whose perp positions are all in `positions`.
+    #[serde(default)]
+    pub users: Vec<String>,
+    /// `(user, coin, lots)`, long above 0.
+    #[serde(default)]
+    pub positions: Vec<(String, String, i64)>,
+}
+
+/// One side of a fill as native's fills file has it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeFill {
+    /// The account.
+    #[serde(skip)]
+    pub user: String,
+    /// Coin.
+    pub coin: String,
+    /// `B` or `A`.
+    pub side: String,
+    /// Size.
+    pub sz: String,
+    /// The position before it, signed.
+    pub start_position: String,
 }
 
 /// Volume `scheduleCancel` asks for, in cents.
@@ -78,10 +101,13 @@ impl Accounts {
     }
 
     /// Before a block: if nobody said who traded, it may have been anyone.
-    pub(crate) fn begin(&mut self) {
-        if std::mem::take(&mut self.traders_unknown) {
+    /// Returns whether that is so.
+    pub(crate) fn begin(&mut self) -> bool {
+        let unknown = std::mem::take(&mut self.traders_unknown);
+        if unknown {
             self.volume.values_mut().for_each(|v| v.exact = false);
         }
+        unknown
     }
 
     /// `time`: when the timer is due, `None` to remove it.

@@ -44,9 +44,10 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::account::{AccountCapacity, AccountRules, Accounts, UserId};
+use crate::account::{AccountCapacity, AccountRules, Accounts, AssetIx, UserId};
 use crate::book::{Book, BookError, NewOrder, OwnerTag, Restored, Taker};
 use crate::hook::{AccountHook, Rules, StateLeg};
+use crate::reduce_only::ReduceOnly;
 use crate::types::{
     ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, MinValue,
     ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, RejectReason, RestingOrder, Side, Sz, Tif,
@@ -186,6 +187,7 @@ pub struct Engine<H = Rules> {
     clear_sz: Vec<Option<Sz>>,
     /// Block state: journaled, undone by `resync` with the books.
     accounts: Accounts,
+    ro: ReduceOnly,
     hook: H,
     out: BlockOutcome,
     touched: Vec<u32>,
@@ -225,6 +227,7 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
         UserAction::Modify { modifies, .. } => {
             u8::from(modifies.iter().any(|m| taker(m.order.tif))) * 2
         }
+        UserAction::SpendOids { taker, .. } => u8::from(taker) * 2,
         UserAction::ReferencePrices(_) | UserAction::Noop | UserAction::Unsupported(_) => 0,
     }
 }
@@ -289,6 +292,9 @@ impl Engine {
                 )
                 .map_err(|err| LoadError::Book(o.oid, err))?;
             e.oids.insert(o.oid, (b, slot));
+            if o.reduce_only {
+                e.ro.add(uid, b, o.side, o.oid);
+            }
             e.priority_unknown += u64::from(o.prio.is_none());
             if let Some(c) = o.cloid {
                 // Several live orders may share a cloid; native's index
@@ -337,6 +343,7 @@ impl<H: AccountHook> Engine<H> {
             touched: Vec::with_capacity(books.len()),
             touched_mark: vec![false; books.len()],
             min_value: vec![None; books.len()],
+            ro: ReduceOnly::default(),
             clear_sz: vec![None; books.len()],
             // Sized on their own: users are not spread evenly over assets.
             accounts: Accounts::with_capacity(config.accounts, books.len(), cap.events_per_block),
@@ -520,6 +527,7 @@ impl<H: AccountHook> Engine<H> {
         self.touched.clear();
         self.cloid_journal.clear();
         self.accounts.begin();
+        self.ro.begin();
         self.block_start_oid = self.next_oid;
         self.out.clear(block_time_ms);
     }
@@ -546,6 +554,7 @@ impl<H: AccountHook> Engine<H> {
                     }
                 }
                 UserAction::Cancel { .. }
+                | UserAction::SpendOids { .. }
                 | UserAction::ReferencePrices(_)
                 | UserAction::Noop
                 | UserAction::Unsupported(_) => {}
@@ -586,6 +595,11 @@ impl<H: AccountHook> Engine<H> {
                             self.clear_sz[ix(b)] = clear;
                         }
                     }
+                    unsupported = true;
+                    self.out.has_unsupported = true;
+                }
+                UserAction::SpendOids { legs, .. } => {
+                    self.next_oid = self.next_oid.saturating_add(u64::from(legs));
                     unsupported = true;
                     self.out.has_unsupported = true;
                 }
@@ -638,7 +652,8 @@ impl<H: AccountHook> Engine<H> {
         if let Some(r) = o.pre_reject {
             return Err(NotAdmitted::Refused(r));
         }
-        if o.reduce_only || o.tif == Tif::Other {
+        // Reduce-only of size 0 was not recorded.
+        if o.tif == Tif::Other || o.reduce_only && o.sz.0 == 0 {
             return Err(NotAdmitted::Unsupported);
         }
         let Some(&b) = self.by_asset.get(&o.asset) else {
@@ -720,11 +735,21 @@ impl<H: AccountHook> Engine<H> {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
         let user = who.user;
+        let room = match who.uid.and_then(|uid| self.room(uid, b, o.side)) {
+            _ if !o.reduce_only => None,
+            None => return OrderStatus::Unsupported,
+            room => room,
+        };
         let tag = match self.admit_state(who, b, o) {
             Ok(t) => t,
             Err(s) => return s,
         };
-        let book = &self.books[ix(b)];
+        let whole = room.is_some_and(|r| o.sz.0 >= r);
+        let cut = OrderReq {
+            sz: Sz(room.map_or(o.sz.0, |r| r.min(o.sz.0))),
+            ..*o
+        };
+        let o = &cut;
         let new = NewOrder {
             oid,
             user,
@@ -736,14 +761,36 @@ impl<H: AccountHook> Engine<H> {
             prio: o.priority,
         };
         if o.tif == Tif::Alo {
-            return self.place_alo(b, new, tag, o, now);
+            let s = self.place_alo(b, new, tag, o, whole);
+            if o.reduce_only {
+                self.trim(tag.uid, b);
+            }
+            return s;
         }
+        self.place_taker(b, new, tag, o, whole)
+    }
+
+    /// A GTC or IOC order. `whole`: it is reduce-only and takes all there is
+    /// to reduce, so it has no minimum value when it rests.
+    fn place_taker(
+        &mut self,
+        b: u32,
+        new: NewOrder,
+        tag: OwnerTag,
+        o: &OrderReq,
+        whole: bool,
+    ) -> OrderStatus {
+        let NewOrder { oid, user, .. } = new;
+        let book = &self.books[ix(b)];
         let crosses = book.crossing(o.side, o.px).is_some();
+        if o.reduce_only && o.sz.0 == 0 && (crosses || o.tif == Tif::Gtc) {
+            return OrderStatus::Rejected(RejectReason::ReduceOnlyIncrease);
+        }
         if crosses {
             if let Some(u) = self.too_small_to_take(b, o) {
                 return OrderStatus::Undecided(u);
             }
-        } else if o.tif == Tif::Gtc {
+        } else if o.tif == Tif::Gtc && !whole {
             if let Some(s) = self.too_small_to_rest(b, o) {
                 return s;
             }
@@ -766,6 +813,7 @@ impl<H: AccountHook> Engine<H> {
             &mut self.out.diffs,
             &mut self.out.fills,
         );
+        let moved = self.move_positions(b, f0);
         self.settle_makers(d0, f0);
         let book = &mut self.books[ix(b)];
         let mut rested = Sz(0);
@@ -793,12 +841,160 @@ impl<H: AccountHook> Engine<H> {
         if o.tif == Tif::Ioc && m.filled == 0 {
             return OrderStatus::Rejected(RejectReason::IocNoMatch);
         }
+        self.trim_after(b, f0, tag.uid);
+        if !moved {
+            return OrderStatus::Unsupported;
+        }
         OrderStatus::Placed {
             oid,
             filled: Sz(m.filled),
             notional: m.notional,
             rested,
         }
+    }
+
+    /// How much a reduce-only order on `side` can take off the position;
+    /// `None` when the account's positions are not known.
+    fn room(&self, uid: UserId, b: u32, side: Side) -> Option<u64> {
+        if !self.ro.knows(uid) {
+            return None;
+        }
+        let asset = AssetIx(u16::try_from(b).ok()?);
+        let slot = self.accounts.position_slot(uid, asset);
+        let szi = slot.and_then(|s| self.accounts.position(s));
+        let szi = szi.map_or(0, |p| p.szi);
+        Some(match side {
+            Side::Bid if szi < 0 => szi.unsigned_abs(),
+            Side::Ask if szi > 0 => szi.unsigned_abs(),
+            _ => 0,
+        })
+    }
+
+    /// Moves the known positions by the fills from `f0` on. `false` when a
+    /// resting reduce-only order filled for more than its owner's position
+    /// (native does something else then, not understood), or a number does
+    /// not fit.
+    fn move_positions(&mut self, b: u32, f0: usize) -> bool {
+        if self.ro.idle() {
+            return true;
+        }
+        let mut ok = true;
+        for i in f0..self.out.fills.len() {
+            let f = self.out.fills[i];
+            let maker_side = match f.taker_side {
+                Side::Bid => Side::Ask,
+                Side::Ask => Side::Bid,
+            };
+            for (user, side, oid) in [
+                (f.taker_user, f.taker_side, f.taker),
+                (f.maker_user, maker_side, f.maker),
+            ] {
+                let Some(uid) = self.accounts.lookup(&user) else {
+                    continue;
+                };
+                let Some(room) = self.room(uid, b, side) else {
+                    continue;
+                };
+                ok &= room >= f.sz.0 || !self.ro.contains(uid, b, side, oid);
+                ok &= self.add_position(uid, b, side, f.sz.0).is_some();
+            }
+        }
+        ok
+    }
+
+    fn add_position(&mut self, uid: UserId, b: u32, side: Side, lots: u64) -> Option<()> {
+        let lots = i64::try_from(lots).ok()?;
+        let asset = AssetIx(u16::try_from(b).ok()?);
+        let slot = self.accounts.open_position(uid, asset).ok()?;
+        let delta = if side == Side::Bid { lots } else { -lots };
+        self.accounts.add_szi(slot, delta).ok()?;
+        self.accounts.release_position(slot);
+        Some(())
+    }
+
+    /// Trims the accounts whose positions the fills from `f0` on moved: the
+    /// makers in the order they were hit, then the taker.
+    fn trim_after(&mut self, b: u32, f0: usize, taker: UserId) {
+        if self.ro.idle() {
+            return;
+        }
+        for i in f0..self.out.fills.len() {
+            if let Some(uid) = self.accounts.lookup(&self.out.fills[i].maker_user) {
+                self.trim(uid, b);
+            }
+        }
+        self.trim(taker, b);
+    }
+
+    /// Takes the account's oldest reduce-only orders off the book until the
+    /// rest fits its position.
+    fn trim(&mut self, uid: UserId, b: u32) {
+        for side in [Side::Bid, Side::Ask] {
+            if self.ro.of(uid, b, side).next().is_none() {
+                continue;
+            }
+            let Some(mut room) = self.room(uid, b, side) else {
+                return;
+            };
+            let mut partly = None;
+            let mut gone = Vec::new();
+            for oid in self.ro.of(uid, b, side).rev() {
+                let Some(&(_, slot)) = self.oids.get(&oid) else {
+                    continue;
+                };
+                let sz = self.books[ix(b)].raw_node(slot).sz.0;
+                if room == 0 {
+                    gone.push(slot);
+                } else if sz > room {
+                    partly = Some((slot, Sz(sz), Sz(room)));
+                }
+                room = room.saturating_sub(sz);
+            }
+            if let Some((slot, orig, new)) = partly {
+                self.touch(b);
+                let book = &mut self.books[ix(b)];
+                let d = book.diff_of(slot, DiffKind::Update { orig, new });
+                if book.resize(slot, new).is_ok() {
+                    self.out.diffs.push(d);
+                }
+            }
+            for slot in gone.into_iter().rev() {
+                self.remove_resting(b, slot);
+            }
+        }
+    }
+
+    /// Sets an account's position on `asset`, in lots; long above 0. Between
+    /// blocks, after a `resync` if there was one. `false` when the asset is
+    /// not in the table or a table is full.
+    pub fn set_position(&mut self, user: User, asset: Asset, lots: i64) -> bool {
+        self.try_set_position(user, asset, lots).is_some()
+    }
+
+    fn try_set_position(&mut self, user: User, asset: Asset, lots: i64) -> Option<()> {
+        let book = AssetIx(u16::try_from(*self.by_asset.get(&asset)?).ok()?);
+        let uid = self.accounts.user_id(user).ok()?;
+        let slot = self.accounts.open_position(uid, book).ok()?;
+        self.accounts.position_mut(slot)?.szi = lots;
+        self.accounts.release_position(slot);
+        Some(())
+    }
+
+    /// Says that every position of `user` is as set, all others being 0, so
+    /// its reduce-only orders have an answer; or that this is not so any more.
+    pub fn set_positions_known(&mut self, user: User, known: bool) {
+        if let Ok(uid) = self.accounts.user_id(user) {
+            if known {
+                self.ro.know(uid);
+            } else {
+                self.ro.forget(uid);
+            }
+        }
+    }
+
+    /// No account's positions are known any more.
+    pub fn forget_positions(&mut self) {
+        self.ro.forget_all();
     }
 
     /// After a taker's run: its diffs start at `d0`, its fills at `f0`.
@@ -821,7 +1017,7 @@ impl<H: AccountHook> Engine<H> {
         new: NewOrder,
         tag: OwnerTag,
         o: &OrderReq,
-        now: u64,
+        whole: bool,
     ) -> OrderStatus {
         let oid = new.oid;
         let book = &self.books[ix(b)];
@@ -831,7 +1027,10 @@ impl<H: AccountHook> Engine<H> {
                 ask: book.best(Side::Ask),
             });
         }
-        if let Some(s) = self.too_small_to_rest(b, o) {
+        if o.reduce_only && o.sz.0 == 0 {
+            return OrderStatus::Rejected(RejectReason::ReduceOnlyIncrease);
+        }
+        if let Some(s) = self.too_small_to_rest(b, o).filter(|_| !whole) {
             return s;
         }
         let book = &mut self.books[ix(b)];
@@ -839,7 +1038,7 @@ impl<H: AccountHook> Engine<H> {
             o.side,
             o.px,
             o.priority,
-            now,
+            new.t_ms,
             self.config.alo_priority_window_ms,
         );
         match book.rest_tagged(new, tag, anchor) {
@@ -866,6 +1065,10 @@ impl<H: AccountHook> Engine<H> {
 
     fn index_rest(&mut self, b: u32, slot: u32, user: User, cloid: Option<Cloid>, oid: Oid) {
         self.oids.insert(oid, (b, slot));
+        let n = self.books[ix(b)].raw_node(slot);
+        if n.reduce_only {
+            self.ro.add(n.uid, b, n.side, oid);
+        }
         if let Some(c) = cloid {
             let k = (b, user, c);
             let old = self.cloids.insert(k, oid);
@@ -876,6 +1079,9 @@ impl<H: AccountHook> Engine<H> {
     fn unindex(&mut self, oid: Oid, user: User) {
         if let Some((b, slot)) = self.oids.remove(&oid) {
             let n = self.books[ix(b)].raw_node(slot);
+            if n.reduce_only {
+                self.ro.remove(n.uid, b, n.side, oid);
+            }
             if let Some(c) = n.cloid {
                 let k = (b, user, c);
                 if self.cloids.get(&k) == Some(&oid) {
@@ -1028,6 +1234,7 @@ impl<H: AccountHook> Engine<H> {
             };
         }
         self.accounts.undo();
+        self.ro.undo();
         self.next_oid = self.block_start_oid;
     }
 
@@ -1176,6 +1383,8 @@ impl<H: AccountHook> Engine<H> {
     pub fn set_reduce_only(&mut self, oid: Oid) {
         if let Some(&(b, slot)) = self.oids.get(&oid) {
             self.books[ix(b)].set_reduce_only(slot, true);
+            let n = self.books[ix(b)].raw_node(slot);
+            self.ro.add(n.uid, b, n.side, oid);
         }
     }
 
@@ -1193,6 +1402,13 @@ impl<H: AccountHook> Engine<H> {
         }
         let live: usize = self.books.iter().map(Book::order_count).sum();
         if live != self.oids.len() {
+            return false;
+        }
+        let flagged = self.oids.values().filter(|&&(b, slot)| {
+            let n = self.books[ix(b)].raw_node(slot);
+            n.reduce_only && self.ro.contains(n.uid, b, n.side, n.oid)
+        });
+        if flagged.count() != self.ro.len() {
             return false;
         }
         self.oids.iter().all(|(oid, &(b, slot))| {
