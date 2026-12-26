@@ -13,7 +13,9 @@
 //! - an address that already is the account's named agent is refused (1).
 //!
 //! What was not recorded gets no answer: an address that is another account's
-//! agent, and one name more for an account that has three.
+//! agent, one name more for an account that has three, a name of more than 16
+//! letters, and an account with an agent whose time ran out. The seed does not
+//! say until when its agents are valid.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,6 +27,10 @@ const LISTED_MS: u64 = 6_000;
 /// An account may have this many named agents; more depends on its
 /// sub-accounts (Hyperliquid docs, API wallets).
 const NAMED: usize = 3;
+/// Removes an agent instead of adding one.
+const NOBODY: User = User([0; 20]);
+/// The longest name recorded.
+const NAME: usize = 16;
 
 /// Native's agents, addresses as text.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -54,10 +60,80 @@ pub struct Agents {
     used: HashSet<User>,
     /// When the account's last replaced agent has been listed long enough.
     listed: HashMap<User, u64>,
+    /// When the first of the agents approved since the seed is no longer valid.
+    ends: HashMap<User, u64>,
+    /// Accounts whose agents are not known any more.
+    lost: HashSet<User>,
+    /// What [`Agents::undo`] puts back, by account, since the block began.
+    before: Vec<(User, Before)>,
     on: bool,
 }
 
+/// An account as the block began.
+#[derive(Debug)]
+struct Before {
+    list: Vec<(String, User)>,
+    listed: Option<u64>,
+    ends: Option<u64>,
+}
+
 impl Agents {
+    /// Before a block's actions.
+    pub fn begin(&mut self) {
+        self.before.clear();
+    }
+
+    /// Takes back every answer since [`Agents::begin`].
+    pub fn undo(&mut self) {
+        let before = std::mem::take(&mut self.before);
+        for (user, _) in &before {
+            for (_, agent) in self.by_account.remove(user).unwrap_or_default() {
+                self.used.remove(&agent);
+            }
+        }
+        for (user, b) in before {
+            self.used.extend(b.list.iter().map(|x| x.1));
+            self.by_account.insert(user, b.list);
+            match b.listed {
+                Some(t) => self.listed.insert(user, t),
+                None => self.listed.remove(&user),
+            };
+            match b.ends {
+                Some(t) => self.ends.insert(user, t),
+                None => self.ends.remove(&user),
+            };
+        }
+    }
+
+    fn keep(&mut self, user: User) {
+        if self.before.iter().any(|x| x.0 == user) {
+            return;
+        }
+        let b = Before {
+            list: self.by_account.get(&user).cloned().unwrap_or_default(),
+            listed: self.listed.get(&user).copied(),
+            ends: self.ends.get(&user).copied(),
+        };
+        self.before.push((user, b));
+    }
+
+    /// Native's answer in a block that was corrected, after [`Agents::undo`]:
+    /// whether it accepted the approval. An account it answers against our
+    /// rule has something we do not know.
+    pub fn learn(&mut self, user: User, name: &str, agent: User, now_ms: u64, accepted: bool) {
+        let ours = self.approve(user, name, agent, now_ms);
+        if accepted && ours != Some(AgentAnswer::Ok) {
+            self.book(user, name, agent, now_ms);
+        } else if !accepted && ours == Some(AgentAnswer::Ok) {
+            self.lose(user);
+        }
+    }
+
+    /// From now on the account's approvals have no answer.
+    pub fn lose(&mut self, user: User) {
+        self.lost.insert(user);
+    }
+
     /// # Errors
     /// An address that does not parse.
     pub fn seed(seed: &AgentSeed, address: fn(&str) -> Option<User>) -> Result<Self, String> {
@@ -93,40 +169,61 @@ impl Agents {
         agent: User,
         now_ms: u64,
     ) -> Option<AgentAnswer> {
-        if !self.on {
+        let ended = self.ends.get(&user).is_some_and(|&t| t <= now_ms);
+        if !self.on || ended || self.lost.contains(&user) {
             return None;
         }
         if let Some(&until) = self.listed.get(&user) {
             if now_ms - now_ms % 1_000 < until {
                 return Some(AgentAnswer::Pending);
             }
-            self.listed.remove(&user);
         }
-        let name = name.split(" valid_until").next().unwrap_or(name);
+        let (short, valid) = name_of(name);
         let list = self.by_account.get(&user).map_or(&[][..], Vec::as_slice);
-        let old = list.iter().position(|x| x.0 == name);
-        let same = old.is_some_and(|i| list[i].1 == agent);
+        let old = list.iter().find(|x| x.0 == short);
+        let same = old.is_some_and(|x| x.1 == agent);
         let named = list.iter().filter(|x| !x.0.is_empty()).count();
-        let removes = agent.0 == [0; 20];
         if self.used.contains(&agent) {
-            return match (same, name.is_empty()) {
+            return match (same, short.is_empty()) {
                 (true, true) => Some(AgentAnswer::Ok),
                 (true, false) => Some(AgentAnswer::Used),
                 _ => None,
             };
         }
-        if old.is_none() && (removes || (!name.is_empty() && named >= NAMED)) {
+        let more = old.is_none() && (agent == NOBODY || (!short.is_empty() && named >= NAMED));
+        if more || short.len() > NAME || valid.is_some_and(|t| t <= now_ms) {
             return None;
         }
-        if let (Some(i), Some(list)) = (old, self.by_account.get_mut(&user)) {
+        self.book(user, name, agent, now_ms);
+        Some(AgentAnswer::Ok)
+    }
+
+    /// The agent takes the place of the one with its name.
+    fn book(&mut self, user: User, name: &str, agent: User, now_ms: u64) {
+        self.keep(user);
+        let (name, valid) = name_of(name);
+        let list = self.by_account.entry(user).or_default();
+        if let Some(i) = list.iter().position(|x| x.0 == name) {
             let (_, gone) = list.remove(i);
             self.used.remove(&gone);
             self.listed.insert(user, now_ms.saturating_add(LISTED_MS));
         }
-        if !removes {
+        if agent != NOBODY {
             self.put(user, name, agent);
+            if let Some(t) = valid {
+                let end = self.ends.entry(user).or_insert(t);
+                *end = t.min(*end);
+            }
         }
-        Some(AgentAnswer::Ok)
+    }
+}
+
+/// The name and the time an agent is valid until, of a name as sent.
+fn name_of(name: &str) -> (&str, Option<u64>) {
+    match name.split_once(" valid_until ") {
+        // A time that does not read has ended.
+        Some((name, t)) => (name, Some(t.trim().parse().unwrap_or(0))),
+        None => (name, None),
     }
 }
 
@@ -169,7 +266,7 @@ mod tests {
     fn the_zero_address_removes_and_the_address_is_free_again() {
         let mut a = agents();
         assert_eq!(a.approve(U, "bot", NONE, 0), Some(Done));
-        let late = "bot valid_until 99";
+        let late = "bot valid_until 9000";
         assert_eq!(a.approve(U, late, agent(11), 6_000), Some(Done));
         assert_eq!(a.approve(U, late, agent(11), 6_100), Some(Used));
         assert_eq!(a.approve(U, "nobody", NONE, 6_200), None);
@@ -181,6 +278,28 @@ mod tests {
         assert_eq!(a.approve(U, "", agent(10), 0), Some(Done));
         assert_eq!(a.approve(U, "", agent(15), 1), Some(Done));
         assert_eq!(a.approve(U, "", agent(16), 2), Some(Pending));
+    }
+
+    #[test]
+    fn a_block_is_taken_back() {
+        let mut a = agents();
+        a.begin();
+        assert_eq!(a.approve(U, "bot", agent(12), 0), Some(Done));
+        assert_eq!(a.approve(OTHER, "x", agent(11), 0), Some(Done));
+        a.undo();
+        // 12 is free and 11 is the bot again; nothing waits.
+        assert_eq!(a.approve(U, "bot", agent(11), 1), Some(Used));
+        assert_eq!(a.approve(OTHER, "x", agent(12), 1), Some(Done));
+    }
+
+    #[test]
+    fn an_agent_past_its_time_leaves_no_answer() {
+        let mut a = agents();
+        assert_eq!(a.approve(U, "b valid_until 50", agent(12), 60), None);
+        let late = "b valid_until 50";
+        assert_eq!(a.approve(U, late, agent(12), 10), Some(Done));
+        assert_eq!(a.approve(U, late, agent(12), 49), Some(Used));
+        assert_eq!(a.approve(U, late, agent(12), 50), None);
     }
 
     #[test]

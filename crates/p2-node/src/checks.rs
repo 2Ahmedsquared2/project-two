@@ -215,6 +215,21 @@ fn addresses(text: &str) -> Vec<User> {
     out
 }
 
+/// Every account whose funds the action may move.
+pub(crate) fn who_may_move(a: &UserAction<'_>) -> Vec<User> {
+    let (who, ty, body) = unwrapped(a);
+    if APPLIED.contains(&a.action_type) || HARMLESS.contains(&ty) {
+        return Vec::new();
+    }
+    let signer = a.user.and_then(address);
+    let vault = a.vault_address.and_then(address);
+    let some = [who, signer, vault].into_iter().flatten();
+    let mut all: Vec<User> = some.chain(addresses(&body.to_string())).collect();
+    all.sort_unstable_by_key(|u| u.0);
+    all.dedup();
+    all
+}
+
 /// A decimal number as an integer of `dec` decimals, cut toward zero.
 fn scaled(s: &str, dec: u32) -> Option<i128> {
     let (neg, s) = match s.strip_prefix('-') {

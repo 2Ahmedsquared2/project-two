@@ -107,15 +107,12 @@ fn a_post_only_leg_that_crosses_is_refused_for_crossing_first() {
 fn a_leg_that_matches_at_once_is_measured_as_one_lot() {
     let mut e = engine();
     run(&mut e, RICH, &[req(Side::Ask, 100, 500, Tif::Alo)]);
-    // All 250 lots would need 1,250 of the 1,000: not refused, but cut.
+    // All 250 lots would need 1,250 of the 1,000: not refused, but cut, to a
+    // size that is not sure.
     let st = run(&mut e, POOR, &[req(Side::Bid, 100, 250, Tif::Ioc)]);
-    assert!(matches!(
-        st[0],
-        OrderStatus::Placed {
-            filled: Sz(200),
-            ..
-        }
-    ));
+    assert_eq!(st[0], OrderStatus::Unsupported);
+    let st = run(&mut e, POOR, &[req(Side::Bid, 100, 200, Tif::Ioc)]);
+    assert!(matches!(st[0], OrderStatus::Placed { .. }));
 }
 
 /// 200 lots need 1,000 at leverage 20 and 2,000 at 10.
@@ -124,7 +121,10 @@ fn what_an_action_does_to_an_account_counts_from_its_place_in_the_block() {
     for (change, fits) in [
         (Change::Leverage(0, PERP, 10, true), false),
         (Change::Send(Some((0, Purse::Dex(0))), None, 1), false),
-        (Change::Send(None, Some((0, Purse::Dex(0))), 1), true),
+        (
+            Change::Send(Some((1, Purse::Dex(0))), Some((0, Purse::Dex(0))), 1),
+            true,
+        ),
     ] {
         let mut e = engine();
         assert_eq!(e.accounts().lookup(&POOR).unwrap().0, 0);
@@ -165,7 +165,8 @@ fn a_transfer_runs_with_the_orders_that_take() {
     // The resting order goes first and reserves 250 more.
     e.execute_block_bundled(2, &acts, &[None; 3], &[3]);
     let margin = e.hook_mut().margin_mut().unwrap();
-    assert_eq!(margin.sent(0, Purse::Dex(0), 600), Some(250));
+    // At least 250 less, for a tenth of the position.
+    assert_eq!(margin.sent(0, Purse::Dex(0), 600), Some((-250, 250)));
 }
 
 #[test]
@@ -340,36 +341,132 @@ fn an_order_under_the_minimum_value_is_refused_for_that_first() {
 /// An order that matches at once passes the check with one lot, and is then
 /// filled as far as the margin goes. The rest is dropped, also of a GTC order.
 #[test]
-fn a_taker_is_cut_to_what_its_margin_covers() {
+fn a_taker_past_what_its_margin_covers_has_no_answer() {
     // 5 of margin a lot at the mark of 100, and what a price past it loses.
-    for (asks, tif, sz, filled) in [
-        (vec![(100, 500)], Tif::Ioc, 300, 200),
-        (vec![(100, 500)], Tif::Gtc, 300, 200),
-        (vec![(100, 500)], Tif::Gtc, 200, 200),
+    for (asks, tif, covered) in [
+        (vec![(100, 500)], Tif::Ioc, 200),
+        (vec![(100, 500)], Tif::Gtc, 200),
         // 100 lots for 500, then 7 a lot.
-        (vec![(100, 100), (102, 500)], Tif::Ioc, 300, 171),
+        (vec![(100, 100), (102, 500)], Tif::Ioc, 171),
         // Below the mark there is no gain.
-        (vec![(99, 500)], Tif::Ioc, 300, 200),
+        (vec![(99, 500)], Tif::Ioc, 200),
     ] {
-        let mut e = engine();
-        let legs: Vec<_> = asks
-            .iter()
-            .map(|&(px, sz)| req(Side::Ask, px, sz, Tif::Gtc))
-            .collect();
-        run(&mut e, RICH, &legs);
-        let before = e.order_count();
-        let st = run(&mut e, POOR, &[req(Side::Bid, 102, sz, tif)]);
-        let OrderStatus::Placed {
-            filled: got,
-            rested,
-            ..
-        } = st[0]
-        else {
-            panic!("{:?}", st[0]);
-        };
-        assert_eq!((got, rested), (Sz(filled), Sz(0)), "{asks:?} {tif:?} {sz}");
-        assert!(e.order_count() <= before);
+        for (sz, answered) in [(covered, true), (covered + 1, false)] {
+            let mut e = engine();
+            let legs: Vec<_> = asks
+                .iter()
+                .map(|&(px, sz)| req(Side::Ask, px, sz, Tif::Gtc))
+                .collect();
+            run(&mut e, RICH, &legs);
+            let st = run(&mut e, POOR, &[req(Side::Bid, 102, sz, tif)])[0];
+            if answered {
+                let OrderStatus::Placed { filled, rested, .. } = st else {
+                    panic!("{st:?}");
+                };
+                assert_eq!((filled, rested), (Sz(sz), Sz(0)), "{asks:?} {tif:?}");
+            } else {
+                assert_eq!(st, OrderStatus::Unsupported, "{asks:?} {tif:?}");
+            }
+        }
     }
+}
+
+/// The limit of a crossing order is not known where it stands against own
+/// orders or an own position, or the account has portfolio margin.
+#[test]
+fn a_taker_whose_limit_is_not_known_has_no_answer() {
+    let sell = |sz| [req(Side::Ask, 100, sz, Tif::Ioc)];
+    let deep = [req(Side::Bid, 100, 1_000_000, Tif::Gtc)];
+    let rich = || {
+        let mut e = engine();
+        let margin = e.hook_mut().margin_mut().unwrap();
+        margin.set_cash(1, 0, 1_000_000_000);
+        run(&mut e, RICH, &deep);
+        e
+    };
+    let bids = |e: &mut Engine| {
+        run(e, POOR, &[req(Side::Bid, 90, 200, Tif::Alo)]);
+    };
+    let long = |e: &mut Engine| {
+        let one = Pos {
+            s: 50,
+            lev: 20,
+            iso: false,
+            iu: -5_000,
+        };
+        e.hook_mut()
+            .margin_mut()
+            .unwrap()
+            .set_position(0, PERP, one);
+    };
+    let portfolio = |e: &mut Engine| {
+        let margin = e.hook_mut().margin_mut().unwrap();
+        margin.add_user(0, Mode::Portfolio);
+        margin.set_cash(0, 0, 1_000);
+    };
+    let with: [&dyn Fn(&mut Engine); 3] = [&bids, &long, &portfolio];
+    for (i, set) in with.into_iter().enumerate() {
+        let mut e = rich();
+        set(&mut e);
+        let st = run(&mut e, POOR, &sell(100_000));
+        assert_eq!(st[0], OrderStatus::Unsupported, "{i}");
+        let mut e = rich();
+        set(&mut e);
+        let st = run(&mut e, POOR, &sell(50));
+        assert!(matches!(st[0], OrderStatus::Placed { .. }), "{i} {st:?}");
+    }
+}
+
+/// Its limit is far, but what it meets it can pay: 30 at 100, not at 60.
+#[test]
+fn a_taker_is_measured_at_the_prices_it_meets() {
+    let mut e = engine();
+    run(&mut e, RICH, &[req(Side::Bid, 100, 30, Tif::Gtc)]);
+    run(&mut e, POOR, &[req(Side::Bid, 90, 200, Tif::Alo)]);
+    let st = run(&mut e, POOR, &[req(Side::Ask, 60, 500, Tif::Ioc)]);
+    let filled = |s: &OrderStatus| matches!(s, OrderStatus::Placed { filled: Sz(30), .. });
+    assert!(filled(&st[0]), "{st:?}");
+}
+
+/// Whether the money came is not known, so neither is what the order may use.
+#[test]
+fn a_transfer_that_may_not_go_through_leaves_no_answer_behind_it() {
+    let rest = [req(Side::Bid, 100, 300, Tif::Gtc)];
+    let to = Some((0, Purse::Dex(0)));
+    let order = UserAction::Order {
+        user: POOR,
+        orders: &rest,
+    };
+    for from in [None, Some((1, Purse::Spot(0))), Some((9, Purse::Dex(0)))] {
+        let mut e = engine();
+        let send = [Change::Send(from, to, 1_000)];
+        let moved = UserAction::Accounts {
+            changes: &send,
+            answered: true,
+        };
+        let out = e.execute_block_bundled(2, &[moved, order], &[None; 2], &[1, 1]);
+        assert_eq!(out.statuses[0], OrderStatus::Unsupported, "{from:?}");
+        e.resync(&[]).unwrap();
+        assert_eq!(run(&mut e, POOR, &rest)[0], REFUSED);
+    }
+}
+
+/// The docs keep back a tenth of the positions; no recorded transfer shows it.
+#[test]
+fn a_transfer_out_of_a_tenth_of_the_position_is_in_doubt() {
+    let mut e = engine();
+    let margin = e.hook_mut().margin_mut().unwrap();
+    let pos = Pos {
+        s: 60,
+        lev: 20,
+        iso: false,
+        iu: -6_000,
+    };
+    margin.set_position(0, PERP, pos);
+    margin.act(&Change::Send(Some((0, Purse::Dex(0))), None, 1));
+    let room = margin.sent(0, Purse::Dex(0), 1);
+    // 1,000 less 300 of margin, and less 600.
+    assert_eq!(room.map(|(least, most)| most - least), Some(300));
 }
 
 /// When the book runs out first, the rest of a GTC order rests as before.

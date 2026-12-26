@@ -23,8 +23,9 @@
 //! builder's fee ("Builder fee has not been approved.", 61 and 62 legs in the
 //! two recorded files of 10,000 blocks). Such an order runs only when a seeded
 //! approval ([`HlExecEngine::approve_builder`]) covers its fee; otherwise it is
-//! Unsupported and counted as `builder-approval-unknown`. Approval actions are
-//! not decoded: one only makes its user's approvals unknown again.
+//! Unsupported and counted as `builder-approval-unknown`. An approval makes its
+//! user's approvals unknown for the rest of its block; after the block native's
+//! answer says what they are.
 //!
 //! Blocks run in native's in-block order: [`Engine::execute_block_bundled`]
 //! gets the bundle lengths and the engine runs three passes per bundle (ALO
@@ -191,6 +192,8 @@ pub struct HlExecEngine {
     approvals: HashMap<(User, User), u64>,
     /// The value of builders' perp accounts at the seed, in millionths.
     builders: HashMap<User, u64>,
+    /// Who approves a builder or sends in the block.
+    rights: moves::Rights,
     agents: crate::agents::Agents,
     /// Of the seeded sub-accounts.
     masters: HashMap<User, User>,
@@ -374,6 +377,7 @@ impl HlExecEngine {
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
             builders: HashMap::new(),
+            rights: moves::Rights::default(),
             funds: HashMap::new(),
             agents: crate::agents::Agents::default(),
             masters: HashMap::new(),
@@ -1335,7 +1339,8 @@ impl HlExecEngine {
     /// either way. That price is not known, but the best bid and ask as the
     /// block begins are close to it: in blocks 1232430001..=1232440000 every
     /// leg from 0.053 to 16.4 times the market was accepted and all 169 below
-    /// 0.023 or above 23.5 were refused. Outcome markets have no band.
+    /// 0.023 or above 23.5 were refused; between, there is no answer. Outcome
+    /// markets have no band.
     fn band(&self, g: &AssetGrid, px: u64) -> Band {
         let book = self.inner.book(g.asset).filter(|_| g.asset < 100_000_000);
         let Some(book) = book else {
@@ -1343,15 +1348,16 @@ impl HlExecEngine {
         };
         let best = |side| book.best(side).map(|p| p.0);
         let (bid, ask) = (best(Side::Bid), best(Side::Ask));
-        let times = |a: u64, n: u64| a.saturating_mul(n);
-        if bid.is_some_and(|b| times(px, 22) < b) || ask.is_some_and(|a| px > times(a, 22)) {
+        // In thousandths of the best bid, or of the best ask.
+        let under = |n: u128| bid.is_some_and(|b| u128::from(px) * 1_000 < u128::from(b) * n);
+        let over = |n: u128| ask.is_some_and(|a| u128::from(px) * 1_000 > u128::from(a) * n);
+        if under(23) || over(23_500) {
             return Band::Outside;
         }
-        // Only a narrow book says where the edge is.
-        match bid.zip(ask).filter(|&(b, a)| a < times(b, 2)) {
-            Some((b, a)) if times(px, 18) < b || px > times(a, 18) => Band::Near,
-            _ => Band::Inside,
+        if under(53) || over(16_400) {
+            return Band::Near;
         }
+        Band::Inside
     }
 
     /// A trigger leg, which waits, or a reduce-only leg we cannot read, which
@@ -1792,6 +1798,7 @@ impl HlExecEngine {
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
             builders: HashMap::new(),
+            rights: moves::Rights::default(),
             funds: HashMap::new(),
             agents: crate::agents::Agents::default(),
             masters: HashMap::new(),
@@ -2054,6 +2061,7 @@ impl Engine for HlExecEngine {
         let next = self.native_next_oid(b, out, &placed);
         let waiting = self.note_waiting(b, out);
         self.learn_approvals(b);
+        self.learn_rights(b, true);
         self.note_twaps(b);
         let both = b.user_actions().into_iter().zip(b.native_responses());
         let of = both.filter_map(|(a, native)| Some((Self::owner(&a)?, a.action, native)));
@@ -2095,6 +2103,8 @@ impl HlExecEngine {
         }
         self.system.begin(block_time_ns);
         self.forgotten = Some(Vec::new());
+        self.agents.begin();
+        self.read_rights(actions);
         // First: noting them puts every balance they name in doubt.
         self.funds = self.read_funds(actions);
         self.checks.note(&mut self.inner, actions);

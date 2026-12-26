@@ -130,11 +130,11 @@ fn a_price_twenty_times_off_refuses_the_order_and_takes_no_oid() {
         run(e, Some(B), &two);
     };
     let text = "Order price cannot be more than 95% away from the reference price";
-    let trigger = json!({"a":0,"b":true,"p":"900000","s":"0.01","r":true,
+    let trigger = json!({"a":0,"b":true,"p":"950000","s":"0.01","r":true,
         "t":{"trigger":{"isMarket":true,"triggerPx":"890000","tpsl":"sl"}}});
     for (far, rests) in [
-        (leg(0, true, "1000", "0.001", "Ioc"), false),
-        (leg(0, false, "900000", "0.01", "Alo"), false),
+        (leg(0, true, "900", "0.001", "Ioc"), false),
+        (leg(0, false, "950000", "0.01", "Alo"), false),
         (trigger, false),
         (leg(0, true, "2300", "0.01", "Gtc"), true),
         (leg(0, false, "650000", "0.01", "Gtc"), true),
@@ -159,9 +159,11 @@ fn a_price_twenty_times_off_refuses_the_order_and_takes_no_oid() {
     // Too close to the edge to tell, and never recorded on a modify.
     let mut e = engine();
     book(&mut e);
-    let near = order(&[leg(0, true, "2000", "0.01", "Gtc")]);
-    assert_eq!(run(&mut e, Some(A), &near).0, ActionResult::Unsupported);
-    let far = batch(0, &leg(0, true, "1000", "0.01", "Gtc"));
+    for (buy, px) in [(true, "2000"), (true, "1000"), (false, "900000")] {
+        let near = order(&[leg(0, buy, px, "0.01", "Gtc")]);
+        assert_eq!(run(&mut e, Some(A), &near).0, ActionResult::Unsupported);
+    }
+    let far = batch(0, &leg(0, true, "900", "0.01", "Gtc"));
     assert_eq!(run(&mut e, Some(B), &far).0, ActionResult::Unsupported);
     // Without a book there is no price to be far from.
     let o = order(&[leg(1, true, "1", "20", "Gtc")]);

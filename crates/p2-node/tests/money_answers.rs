@@ -5,6 +5,7 @@
 use hl_node_convert::snapshot::L4Snapshot;
 use p2_node::engine::{ActionResult, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
+use p2_node::replay::ReplayBlock;
 use serde_json::{json, Value};
 
 const T: u64 = 1_700_000_000_000;
@@ -33,7 +34,7 @@ fn engine() -> HlExecEngine {
     let users = [u(1), u(2), u(3)];
     let modes = json!([[u(1), "i"], [u(2), "u"], [u(3), "p"]]);
     let full: Vec<_> = (100..111).map(|b| json!([u(2), u(b), 10])).collect();
-    let seed = json!({"height": 10, "users": users, "approvals": full,
+    let seed = json!({"height": 10, "masters": [[u(2), u(3)]], "users": users, "approvals": full,
         "builders": [[u(21), 100 * MICRO], [u(22), 100 * MICRO - 10_000], [u(100), 100 * MICRO]],
         "agents": {"main": [[u(1), u(11)]], "extra": []},
         "margin": {"dexes": [0], "assets": [["P", 100, 100, 10, false]], "users": modes,
@@ -167,4 +168,117 @@ fn a_builder_needs_a_hundred_dollars() {
     // Eleven are approved: one of them may change, a twelfth may not come.
     assert_eq!(ask(2, approve(100)), ok());
     assert_eq!(ask(2, approve(21)), None);
+}
+
+/// What the block does to a balance beside a transfer is not followed.
+#[test]
+fn a_spot_transfer_beside_another_move_has_no_answer() {
+    let class = |to_perp: bool| json!({"type": "usdClassTransfer", "amount": "20", "toPerp": to_perp, "nonce": 1});
+    for (first, amount) in [(class(false), "30"), (class(true), "20")] {
+        let got = ask_at(&mut engine(), T, 1, &[first, send("spot", 2, amount)]);
+        assert_eq!(got[1], None, "{amount}");
+    }
+}
+
+#[test]
+fn only_a_master_sends_for_its_sub_account() {
+    let from = |sub: u8| {
+        let mut x = send("spot", 1, "1");
+        x["fromSubAccount"] = u(sub).into();
+        x
+    };
+    assert_eq!(ask(3, from(2)), ok());
+    assert_eq!(ask(1, from(2)), None);
+    let sub =
+        json!({"type": "subAccountTransfer", "subAccountUser": u(2), "isDeposit": true, "usd": 1});
+    assert_eq!(ask(1, sub), None);
+}
+
+/// Measured to the micro-dollar for 11 new accounts of one sender.
+#[test]
+fn the_dollar_for_a_new_account_is_gone_and_paid_once() {
+    let short = err("Insufficient balance for withdrawal.");
+    let two = [send("", 99, "49"), send("", 2, "0.01")];
+    let got = ask_at(&mut engine(), T, 1, &two);
+    assert_eq!(got, [ok(), short.clone()]);
+    // 50 less 10 and the dollar; the account is there now.
+    let after = |act: Value| {
+        let mut e = engine();
+        corrected(&mut e, 1, &send("", 99, "10"), &ok().unwrap());
+        ask_at(&mut e, T, 1, &[act]).remove(0)
+    };
+    assert_eq!(after(send("", 99, "39")), ok());
+    assert_eq!(after(send("", 99, "39.01")), short);
+}
+
+#[test]
+fn an_amount_is_not_cut_before_it_is_compared() {
+    for (user, from, amount, want) in [
+        (2, "spot", "30.0000001", None),
+        (2, "spot", "29.0000001", ok()),
+        (1, "", "50.0000001", None),
+        (1, "", "50.000000", ok()),
+        (1, "spot", "20.000000001", None),
+        (1, "", "0", None),
+        (1, "spot", "0", None),
+    ] {
+        let got = ask(user, send(from, 1 + user % 2, amount));
+        assert_eq!(got, want, "{user} {from} {amount}");
+    }
+}
+
+/// Recorded: 0% to 1%.
+#[test]
+fn a_builder_fee_above_one_percent_or_a_second_approval_has_no_answer() {
+    let approve = |rate: &str, builder: u8| json!({"type": "approveBuilderFee", "builder": u(builder), "maxFeeRate": rate, "nonce": 1});
+    assert_eq!(ask(1, approve("1%", 21)), ok());
+    assert_eq!(ask(1, approve("1.001%", 21)), None);
+    let two = [approve("1%", 21), approve("1%", 100)];
+    assert_eq!(ask_at(&mut engine(), T, 1, &two), [None, None]);
+}
+
+#[test]
+fn an_agent_that_is_an_account_has_no_answer() {
+    let approve = |agent: u8, name: &str| json!({"type": "approveAgent", "agentAddress": u(agent), "agentName": name, "nonce": 1});
+    assert_eq!(ask(1, approve(1, "a")), None);
+    assert_eq!(ask(1, approve(2, "a")), None);
+    assert_eq!(ask(1, approve(50, "sixteen letters!")), ok());
+    assert_eq!(ask(1, approve(50, "seventeen letters")), None);
+}
+
+/// Native answers `act` with `native`, and its block corrects ours; at [`T`].
+fn corrected(e: &mut HlExecEngine, user: u8, act: &Value, native: &Value) {
+    let addr = u(7);
+    let signed = json!({"signature": {"r": "0x1", "s": "0x1", "v": 27}, "action": act, "nonce": 1});
+    let line = json!({
+        "abci_block": {"time": "2023-11-14T22:13:20", "round": 11, "parent_round": 10,
+            "proposer": addr, "hardfork": {"version": 57, "round": 1},
+            "signed_action_bundles": [["0xb1", {"signed_actions": [signed],
+                "broadcaster": addr, "broadcaster_nonce": 1}]]},
+        "resps": {"Full": [["0xb1", [{"user": u(user), "res": native}]]]}});
+    let b = ReplayBlock::new(11, hl_block::decode_block(&line.to_string()).unwrap(), None).unwrap();
+    let out = e.execute_block(b.block().time_ns, &b.user_actions());
+    e.resync_block(&b, &out);
+    e.learn_fills(&[]);
+    e.learn_amounts(&[]);
+    e.learn_block(&b, Some(&[]), true);
+}
+
+/// Our own answer is taken back where native's block says otherwise.
+#[test]
+fn the_agents_are_native_s_after_a_correction() {
+    let approve = |agent: u8| json!({"type": "approveAgent", "agentAddress": u(agent), "agentName": null, "nonce": 1});
+    let no = err("Some other reason").unwrap();
+    // Native refused what we accepted: something about them is not known.
+    let mut e = engine();
+    corrected(&mut e, 1, &approve(12), &no);
+    assert_eq!(ask_at(&mut e, T + 9_000, 1, &[approve(13)]), [None]);
+    // Native accepted what had no answer: 2's agent is 1 now.
+    let mut e = engine();
+    corrected(&mut e, 2, &approve(1), &ok().unwrap());
+    assert_eq!(ask_at(&mut e, T + 100, 2, &[approve(13)]), [ok()]);
+    let mut e = engine();
+    corrected(&mut e, 1, &approve(2), &ok().unwrap());
+    let pending = err("User has pending agent removal");
+    assert_eq!(ask_at(&mut e, T + 100, 1, &[approve(13)]), [pending]);
 }
