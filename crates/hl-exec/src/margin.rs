@@ -8,8 +8,8 @@
 //!
 //! - an account that is not followed (not loaded, portfolio margin, or one
 //!   that did something whose effect on its balances is not modelled);
-//! - a leg priced past the mark that adds reservation and comes within a
-//!   twentieth of [`Figures::charge`] of the limit;
+//! - a leg priced past the mark that comes within a twentieth of
+//!   [`Figures::charge`] of the limit;
 //! - every account with a position once funding was settled (not recorded).
 //!
 //! Units are integers: prices on the asset's grid, sizes in lots, money in
@@ -45,14 +45,14 @@ pub fn red(nt: i128, s: i128, off: i128, p: i128) -> i128 {
     after.min(rest).max(0)
 }
 
-/// Notional the open orders of one asset must be covered for, given the
-/// position `pos` (lots, long above 0) and the mark.
+/// Notional the open bids and asks of one asset must be covered for, each
+/// side alone, given the position `pos` (lots, long above 0) and the mark.
 ///
 /// A side without lots needs 0, except that the side the position does not
 /// offset counts its notional as it stands (the tested code; they differ only
 /// for a start entry whose notional has no order).
 #[must_use]
-pub fn need(ntl: [i128; 2], sz: [i128; 2], pos: i128, mark: i128) -> i128 {
+pub fn needs(ntl: [i128; 2], sz: [i128; 2], pos: i128, mark: i128) -> [i128; 2] {
     let bids = if pos > 0 {
         ntl[0]
     } else if sz[0] != 0 {
@@ -67,6 +67,13 @@ pub fn need(ntl: [i128; 2], sz: [i128; 2], pos: i128, mark: i128) -> i128 {
     } else {
         0
     };
+    [bids, asks]
+}
+
+/// What the open orders of one asset reserve: the larger of [`needs`].
+#[must_use]
+pub fn need(ntl: [i128; 2], sz: [i128; 2], pos: i128, mark: i128) -> i128 {
+    let [bids, asks] = needs(ntl, sz, pos, mark);
     bids.max(asks)
 }
 
@@ -79,9 +86,14 @@ fn loss(buy: bool, px: i128, mark: i128, sz: i128) -> i128 {
 /// The numbers the refusal is decided from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Figures {
-    /// The leg adds reservation.
+    /// The leg's own side needs margin with the leg; else it only reduces.
     pub gate: bool,
-    /// Free margin after the leg's reservation and the losses past the mark.
+    /// The leg adds reservation: its side becomes the larger one.
+    pub adds: bool,
+    /// Free margin after what the leg's own side needs with it and the losses
+    /// past the mark. The other side does not count, also when it is larger:
+    /// so in 489 of the 494 legs on the smaller side in blocks
+    /// 1232430001..=1232440000 with little or nothing free.
     pub room: i128,
     /// The leg's own loss past the mark.
     pub own_loss: i128,
@@ -262,8 +274,9 @@ pub enum Change {
     Leverage(u32, Asset, u32, bool),
     /// [`Margin::isolated_margin`].
     Isolated(u32, Asset, i128),
-    /// [`Margin::pay`].
-    Pay(u32, Purse, i128),
+    /// Millionths from one purse to another. A side that is not followed is
+    /// `None`.
+    Send(Option<(u32, Purse)>, Option<(u32, Purse)>, i128),
     /// Child vaults whose positions were netted on these assets.
     Netting(Vec<u32>, Vec<Asset>),
 }
@@ -387,6 +400,8 @@ pub struct Margin {
     asked: Vec<((u32, Asset, i128), Option<IsoFigures>)>,
     /// What was free at the block's updates to a lower cross leverage.
     lowered: Vec<((u32, Asset, u32), Option<i128>)>,
+    /// What the sender could send at the block's transfers.
+    sent: Vec<((u32, Purse, i128), Option<i128>)>,
     /// Accounts that may wait for [`Margin::settle_spot`].
     open: Vec<u32>,
     epoch: u32,
@@ -592,6 +607,7 @@ impl Margin {
         self.last_journal.clear();
         self.asked.clear();
         self.lowered.clear();
+        self.sent.clear();
         self.on = true;
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -923,7 +939,36 @@ impl Margin {
                 }
             }
         }
+        if let Change::Send(Some((uid, purse)), _, micro) = *change {
+            let room = self.sendable(uid, purse);
+            self.sent.push(((uid, purse, micro), room));
+            if room.is_some_and(|r| r < micro) {
+                return;
+            }
+        }
         self.apply(change);
+    }
+
+    /// What was there for the block's next transfer like this.
+    pub fn sent(&mut self, uid: u32, purse: Purse, micro: i128) -> Option<i128> {
+        let key = (uid, purse, micro);
+        let at = self.sent.iter().position(|x| x.0 == key)?;
+        self.sent.remove(at).1
+    }
+
+    /// What an account can send from a purse: what is free there. `None` for
+    /// the spot balance of a standard account, which is no margin, and for a
+    /// dex of a unified one: none was recorded.
+    fn sendable(&self, uid: u32, purse: Purse) -> Option<i128> {
+        let acct = self.known(uid).filter(|_| !self.blind)?;
+        if self.funding && acct.pos.iter().any(|x| x.1.s != 0) {
+            return None;
+        }
+        match (acct.mode, purse) {
+            (Mode::Standard, Purse::Dex(dex)) => Some(self.free_and_held(acct, dex, 0)?.0),
+            (Mode::Unified, Purse::Spot(token)) => self.free_of(uid, token),
+            _ => None,
+        }
     }
 
     /// What was free at the block's next update to a lower cross leverage
@@ -982,7 +1027,14 @@ impl Margin {
             Change::LoseShared(uid) => self.spot_moved(uid),
             Change::Leverage(uid, asset, lev, cross) => self.leverage(uid, asset, lev, cross),
             Change::Isolated(uid, asset, ntli) => self.isolated_margin(uid, asset, ntli),
-            Change::Pay(uid, purse, micro) => self.pay(uid, purse, micro),
+            Change::Send(from, to, micro) => {
+                if let Some((uid, purse)) = from {
+                    self.pay(uid, purse, micro.saturating_neg());
+                }
+                if let Some((uid, purse)) = to {
+                    self.pay(uid, purse, micro);
+                }
+            }
             Change::Netting(ref kids, ref assets) => {
                 // Netting itself was never seen to change a position.
                 let sign = |k: u32, a: Asset| self.position(k, a).map_or(0, |p| p.s.signum());
@@ -1176,7 +1228,7 @@ impl Margin {
         let (mut ntl, mut lots) = (entry.ntl, entry.sz);
         ntl[ask] = ntl[ask].saturating_add(mul(px.min(mark), measured));
         lots[ask] = lots[ask].saturating_add(measured);
-        let after = fdiv(need(ntl, lots, pos, mark), lev);
+        let after = fdiv(needs(ntl, lots, pos, mark)[ask], lev);
         let (free, held) = self.free_and_held(acct, am.dex, entry.reserved)?;
         let own_loss = loss(buy, px, mark, measured);
         let charge = if one_lot {
@@ -1190,7 +1242,8 @@ impl Margin {
             sum.saturating_add(loss(buy, i128::from(r.px), mark, r.tracked))
         });
         Some(Figures {
-            gate: after > before,
+            gate: after > 0,
+            adds: after > before,
             room: free.saturating_sub(after).saturating_sub(losses),
             own_loss,
             charge,
@@ -1237,7 +1290,7 @@ impl Margin {
         let own = own.unwrap_or(self.default_pos(asset));
         let buy = side == Side::Bid;
         let reduces = own.s != 0 && (own.s > 0) != buy;
-        if !one.gate || reduces || (own.iso && own.s != 0) {
+        if !one.adds || reduces || (own.iso && own.s != 0) {
             return None;
         }
         let (mark, lev) = (i128::from(mark), i128::from(own.lev.max(1)));
@@ -1486,10 +1539,25 @@ mod tests {
         assert_eq!(m.check(U, BTC, Side::Bid, 102, 1, true), Verdict::Pass);
     }
 
+    /// A leg is measured against its own side, not the larger other one.
+    #[test]
+    fn a_leg_on_the_smaller_side_is_refused_for_its_own_side() {
+        let mut m = state(Mode::Standard, 1_000);
+        // Bids for 200 reserve all 1,000; asks reserve nothing more.
+        m.rested(U, BTC, 1, Side::Bid, 100, 200);
+        assert_eq!(m.check(U, BTC, Side::Ask, 100, 200, false), Verdict::Pass);
+        // With 600 left for the asset, asks for 120 fit.
+        m.set_cash(U, 0, 600);
+        assert_eq!(m.check(U, BTC, Side::Ask, 100, 120, false), Verdict::Pass);
+        let more = m.check(U, BTC, Side::Ask, 100, 121, false);
+        assert_eq!(more, Verdict::Refuse);
+    }
+
     #[test]
     fn abstains_when_a_leg_past_the_mark_comes_near_the_limit() {
         let f = |room, charge| Figures {
             gate: true,
+            adds: true,
             room,
             own_loss: 1,
             charge,

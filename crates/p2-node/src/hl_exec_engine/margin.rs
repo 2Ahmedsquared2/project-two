@@ -102,7 +102,7 @@ fn dex_of(asset: Asset) -> Option<u32> {
 }
 
 /// A plain decimal times `10^dec`; digits past that are dropped.
-fn scaled(s: &str, dec: u32) -> Option<i128> {
+pub(super) fn scaled(s: &str, dec: u32) -> Option<i128> {
     let (neg, s) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s),
@@ -130,7 +130,7 @@ fn mode_of(s: &str) -> Option<Mode> {
     }
 }
 
-fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
@@ -340,6 +340,11 @@ impl HlExecEngine {
     /// `fills`: native's, in order; without them nothing can be answered
     /// from here on.
     pub fn learn_block(&mut self, b: &ReplayBlock, fills: Option<&[NativeFill]>, corrected: bool) {
+        if !corrected {
+            self.learn_approvals(b);
+            self.checks
+                .settle_equal(&mut self.inner, &b.user_actions(), b.native_responses());
+        }
         if self.inner.hook().margin().is_none() {
             return;
         }
@@ -526,7 +531,7 @@ impl HlExecEngine {
 
     /// The ops of a transfer whose effect is modelled; `None` when it does
     /// not read as one.
-    fn transfer(&self, ty: &str, x: &Value, who: u32) -> Option<Vec<Change>> {
+    pub(super) fn transfer(&self, ty: &str, x: &Value, who: u32) -> Option<Vec<Change>> {
         let amount = || scaled(x.get("amount")?.as_str()?, MICRO).filter(|a| *a >= 0);
         let to = |key: &str| text(x, key).and_then(|a| self.uid(a));
         let main = Purse::Dex(0);
@@ -542,41 +547,30 @@ impl HlExecEngine {
                 let src = self.purse(x.get("sourceDex")?.as_str()?)?;
                 let into = self.purse(x.get("destinationDex")?.as_str()?)?;
                 let amt = amount()?;
-                let out = from.map(|u| Change::Pay(u, src, -amt));
-                out.into_iter()
-                    .chain(dst.map(|u| Change::Pay(u, into, amt)))
-                    .collect()
+                let (from, dst) = (from.map(|u| (u, src)), dst.map(|u| (u, into)));
+                vec![Change::Send(from, dst, amt)]
             }
             "usdSend" => {
-                let amt = amount()?;
-                let dst = to("destination").map(|u| Change::Pay(u, main, amt));
-                std::iter::once(Change::Pay(who, main, -amt))
-                    .chain(dst)
-                    .collect()
+                let dst = to("destination").map(|u| (u, main));
+                vec![Change::Send(Some((who, main)), dst, amount()?)]
             }
             "usdClassTransfer" => {
-                let amt = amount()?;
-                let amt = if x.get("toPerp")?.as_bool()? {
-                    amt
+                let (perp, spot) = (Some((who, main)), Some((who, Purse::Spot(USDC))));
+                vec![if x.get("toPerp")?.as_bool()? {
+                    Change::Send(spot, perp, amount()?)
                 } else {
-                    -amt
-                };
-                vec![
-                    Change::Pay(who, main, amt),
-                    Change::Pay(who, Purse::Spot(USDC), -amt),
-                ]
+                    Change::Send(perp, spot, amount()?)
+                }]
             }
             "subAccountTransfer" => {
                 let amt = i128::from(x.get("usd")?.as_u64()?);
-                let amt = if x.get("isDeposit")?.as_bool()? {
-                    amt
+                let me = Some((who, main));
+                let sub = to("subAccountUser").map(|u| (u, main));
+                vec![if x.get("isDeposit")?.as_bool()? {
+                    Change::Send(me, sub, amt)
                 } else {
-                    -amt
-                };
-                let sub = to("subAccountUser").map(|u| Change::Pay(u, main, amt));
-                std::iter::once(Change::Pay(who, main, -amt))
-                    .chain(sub)
-                    .collect()
+                    Change::Send(sub, me, amt)
+                }]
             }
             "NetChildVaultPositionsAction" => {
                 let kids = x.get("childVaultAddresses")?.as_array()?;

@@ -35,6 +35,13 @@ pub struct AccountSeed {
     /// other.
     #[serde(default)]
     pub siblings: Vec<Vec<String>>,
+    /// API wallets; without them no `approveAgent` gets an answer.
+    #[serde(default)]
+    pub agents: Option<crate::agents::AgentSeed>,
+    /// `(builder, value of its perp account in millionths)`, of builders
+    /// someone approved and that have no position.
+    #[serde(default)]
+    pub builders: Vec<(String, i64)>,
     /// Running TWAPs.
     #[serde(default)]
     pub twaps: Vec<crate::twap::TwapSeed>,

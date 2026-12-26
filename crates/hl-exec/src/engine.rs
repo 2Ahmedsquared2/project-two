@@ -57,6 +57,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use crate::account::{AccountCapacity, AccountRules, Accounts, AssetIx, StateCheck, UserId};
 use crate::book::{crosses, Book, BookError, NewOrder, OwnerTag, Restored, Taker};
 use crate::hook::{AccountHook, Rested, Rules, StateLeg};
+use crate::margin::Change;
 use crate::margin::MarkInput;
 use crate::reduce_only::ReduceOnly;
 use crate::types::{
@@ -258,7 +259,7 @@ fn ix(b: u32) -> usize {
 }
 
 /// Native in-block class of an action: 0 sends no GTC/IOC leg, 1 cancel,
-/// 2 sends a GTC, IOC or other (trigger) leg.
+/// 2 sends a GTC, IOC or other (trigger) leg, or money.
 fn exec_class(a: &UserAction<'_>) -> u8 {
     let taker = |t: Tif| !matches!(t, Tif::Alo);
     match *a {
@@ -271,10 +272,13 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
             u8::from(modifies.iter().any(|m| taker(m.order.tif))) * 2
         }
         UserAction::SpendOids { taker, .. } => u8::from(taker) * 2,
-        UserAction::ReferencePrices(..)
-        | UserAction::Accounts { .. }
-        | UserAction::Noop
-        | UserAction::Unsupported(_) => 0,
+        // Recorded: 11 of 11 accounts that close a position and send in one
+        // bundle what it freed could, with the closing order in this class.
+        UserAction::Accounts { changes, .. } => {
+            let sends = |c: &Change| matches!(c, Change::Send(..));
+            u8::from(changes.iter().any(sends)) * 2
+        }
+        UserAction::ReferencePrices(..) | UserAction::Noop | UserAction::Unsupported(_) => 0,
     }
 }
 

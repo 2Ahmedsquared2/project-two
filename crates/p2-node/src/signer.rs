@@ -59,7 +59,12 @@ impl KnownAddresses {
     }
 
     fn contains(&self, a: &Address) -> bool {
-        self.seeded.binary_search(a).is_ok() || self.named.contains(a)
+        self.seeded(a) || self.named.contains(a)
+    }
+
+    /// Whether native's state had the address, as whatever it stands for.
+    pub(crate) fn seeded(&self, a: &Address) -> bool {
+        self.seeded.binary_search(a).is_ok()
     }
 
     /// Takes every address `a` names as known from now on. The kinds that fill
