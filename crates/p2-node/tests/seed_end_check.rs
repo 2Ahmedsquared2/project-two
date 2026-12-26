@@ -337,12 +337,132 @@ fn orders_the_engine_cannot_hold_are_counted_and_block_the_label() {
         seeded: true,
         seed_skipped: rep.skipped(),
         end_state: Some((true, H + 2)),
-        resynced: 0,
-        unsupported_blocks: 0,
+        ..LabelFacts::default()
     };
     let l = verdict_label(2, 2, &facts);
     assert!(!l.starts_with("like-for-like"), "{l}");
     assert!(l.contains("2 seed orders the engine cannot hold"), "{l}");
+}
+
+/// `text` with one more book that holds `n` asks.
+fn with_book(text: &str, coin: &str, n: u64) -> String {
+    let asks: Vec<String> = (0..n)
+        .map(|i| snap_order(&(9, 100 + i, None), "A", "5.0", "1.0", ("", false)))
+        .collect();
+    let asks = asks.join(",").replace("BTC", coin);
+    format!(
+        r#"{},["{coin}",[[],[{asks}]]]]]"#,
+        text.strip_suffix("]]").unwrap()
+    )
+}
+
+fn eth_grid() -> AssetGrid {
+    AssetGrid {
+        asset: 1,
+        coin: "ETH".into(),
+        ..grid()
+    }
+}
+
+/// A builder perp with a grid is compared like any other book.
+#[test]
+fn a_builder_perp_with_a_grid_is_compared() {
+    let abc = AssetGrid {
+        asset: 110_000,
+        coin: "test:ABC".into(),
+        ..grid()
+    };
+    let seed = L4Snapshot::from_json(&with_book(&seed_book("1.0"), "test:ABC", 2)).unwrap();
+    let (e, rep) =
+        HlExecEngine::from_snapshot(&[grid(), abc], &seed, H, &NextOid::given(500)).unwrap();
+    assert_eq!((rep.loaded, rep.skipped()), (6, 0));
+    let c = e.end_check(&seed, Some(H));
+    assert!(c.passed(), "{c:?}");
+    assert_eq!((c.books, c.orders), (2, 6));
+    let fewer = with_book(&seed_book("1.0"), "test:ABC", 1);
+    let c = e.end_check(&L4Snapshot::from_json(&fewer).unwrap(), Some(H));
+    assert!(c.difference.unwrap().contains("test:ABC ask position 1"));
+}
+
+/// A coin with a grid that native's end snapshot does not list cannot be
+/// compared, so the check fails and names it, whether or not we hold orders
+/// of it. The other books are still compared.
+#[test]
+fn a_coin_missing_from_natives_snapshot_is_a_named_difference() {
+    let native_end = L4Snapshot::from_json(&seed_book("1.0")).unwrap();
+    for ours in [0, 2] {
+        let seed = L4Snapshot::from_json(&with_book(&seed_book("1.0"), "ETH", ours)).unwrap();
+        let (e, rep) =
+            HlExecEngine::from_snapshot(&[eth_grid(), grid()], &seed, H, &NextOid::given(500))
+                .unwrap();
+        assert_eq!(rep.loaded, 4 + ours);
+        let c = e.end_check(&native_end, Some(H));
+        assert!(!c.passed(), "{c:?}");
+        assert!(c.difference.as_deref().unwrap().contains("ETH"), "{c:?}");
+        assert_eq!((c.books, c.orders), (1, 4), "BTC was still compared");
+        assert!(c.to_text().contains("FAILED"), "{}", c.to_text());
+    }
+}
+
+#[test]
+fn all_coins_missing_from_natives_snapshot_compares_nothing_and_fails() {
+    let s = L4Snapshot::from_json(&format!("[{H},[]]")).unwrap();
+    let c = HlExecEngine::new(&[grid(), eth_grid()]).end_check(&s, Some(H));
+    assert_eq!(c.books, 0);
+    assert!(!c.passed(), "{c:?}");
+}
+
+#[test]
+fn label_says_what_was_compared() {
+    let facts = LabelFacts {
+        seeded: true,
+        end_state: Some((true, 12)),
+        compared: (7, 90),
+        ..LabelFacts::default()
+    };
+    let l = verdict_label(5, 5, &facts);
+    assert!(l.starts_with("like-for-like: per-block"), "{l}");
+    assert!(l.contains("(7 books, 90 orders compared)"), "{l}");
+}
+
+/// Books that are in no grid, in one of the snapshots or in both, and a coin
+/// native's end snapshot does not list: never like-for-like.
+#[test]
+fn cli_never_labels_a_run_with_books_it_did_not_compare_like_for_like() {
+    let btc = r#"[{"asset":0,"coin":"BTC","pxDecimals":1,"szDecimals":3}]"#;
+    let two = r#"[{"asset":1,"coin":"ETH","pxDecimals":1,"szDecimals":3},{"asset":0,"coin":"BTC","pxDecimals":1,"szDecimals":3}]"#;
+    let more = |text: &str| with_book(&with_book(text, "test:ABC", 2), "#10", 1);
+    let (seed, end) = (seed_book("1.0"), end_book("1.0"));
+    for (grids, seed, end, code, want) in [
+        (btc, more(&seed), more(&end), 1, "test:ABC: 2 native orders"),
+        (
+            btc,
+            seed.clone(),
+            more(&end),
+            1,
+            "test:ABC: 2 native orders",
+        ),
+        (
+            btc,
+            more(&seed),
+            end.clone(),
+            0,
+            "3 seed orders the engine cannot hold",
+        ),
+        (
+            two,
+            seed.clone(),
+            end.clone(),
+            1,
+            "ETH: the snapshot has no book",
+        ),
+    ] {
+        let o = cli_grids(grids, Some(&seed), Some(&end), "10");
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(code), "{out}");
+        assert!(out.contains(want), "{want}: {out}");
+        assert!(out.contains("NOT like-for-like"), "{out}");
+    }
 }
 
 #[test]
@@ -361,8 +481,7 @@ fn label_names_the_failed_condition() {
         seeded: true,
         seed_skipped: 0,
         end_state: Some((true, 12)),
-        resynced: 0,
-        unsupported_blocks: 0,
+        ..LabelFacts::default()
     };
     let l = verdict_label(5, 5, &ok);
     assert!(l.starts_with("like-for-like"), "{l}");
@@ -405,6 +524,16 @@ fn label_names_the_failed_condition() {
 }
 
 fn cli(seed: Option<&str>, end_snap: Option<&str>, seed_height: &str) -> std::process::Output {
+    let btc = r#"[{"asset":0,"coin":"BTC","pxDecimals":1,"szDecimals":3}]"#;
+    cli_grids(btc, seed, end_snap, seed_height)
+}
+
+fn cli_grids(
+    grids: &str,
+    seed: Option<&str>,
+    end_snap: Option<&str>,
+    seed_height: &str,
+) -> std::process::Output {
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "p2n-seed-{}-{}",
@@ -418,10 +547,7 @@ fn cli(seed: Option<&str>, end_snap: Option<&str>, seed_height: &str) -> std::pr
         std::fs::write(&p, t).unwrap();
         p.to_str().unwrap().to_owned()
     };
-    let grids = w(
-        "g.json",
-        r#"[{"asset":0,"coin":"BTC","pxDecimals":1,"szDecimals":3}]"#,
-    );
+    let grids = w("g.json", grids);
     let mut args = vec![
         "replay".to_owned(),
         "--blocks".into(),
@@ -466,6 +592,7 @@ fn cli_prints_like_for_like_only_after_seed_and_end_check() {
         out.contains("like-for-like: per-block outputs matched 2/2"),
         "{out}"
     );
+    assert!(out.contains("(1 books, 3 orders compared)"), "{out}");
     assert!(out.contains("next oid 5 (derived"), "{out}");
     assert!(
         out.contains("end check: 1 books, 3 orders compared"),

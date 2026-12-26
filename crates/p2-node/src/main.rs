@@ -496,6 +496,7 @@ fn replay(a: &Args) -> ExitCode {
                 Ok(snap) => {
                     let c = e.end_check(&snap, first.last_height);
                     first.end_state = Some(c.passed());
+                    first.compared = (c.books, c.orders);
                     end_failed = !c.passed();
                     end_text = c.to_text();
                 }
