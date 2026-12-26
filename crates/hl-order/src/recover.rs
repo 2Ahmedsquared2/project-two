@@ -5,6 +5,9 @@
 //! [`crate::Signer`] takes, still has testnet alone. The digest is computed here
 //! and not shared with the signing code, so that code is as it was; a test holds
 //! the two equal.
+//!
+//! Decided by the project owner on 2026-12-25: mainnet is named here for reading
+//! only. Signing for mainnet would need their approval first.
 
 use std::sync::OnceLock;
 

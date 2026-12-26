@@ -98,7 +98,7 @@ pub struct FillAmounts {
 
 /// Actions that change no balance and no order (the node applies their
 /// effect, or they have none on spot funds).
-const HARMLESS: [&str; 27] = [
+const HARMLESS: [&str; 29] = [
     "updateLeverage",
     "updateIsolatedMargin",
     "topUpIsolatedOnlyMargin",
@@ -126,7 +126,33 @@ const HARMLESS: [&str; 27] = [
     "validatorL1UpdateReferenceOracle",
     "validatorL1Status",
     "trailingStop",
+    // Its slices are orders, their fills are native's.
+    "twapOrder",
+    "twapCancel",
 ];
+
+/// Native's own addresses: funds sent there leave for the `HyperEVM`.
+const SYSTEM: u8 = 0x20;
+/// Decimals a price is read with; native prints at most 8.
+const PX_DECIMALS: u32 = 12;
+
+/// What an action native let through does to spot balances. Read from the
+/// state files at both ends of blocks 1232430001..=1232440000: with these, the
+/// balances of the accounts that sent to and got from others, merged and
+/// split come out as native's, to under 1,000 wei where a merge of a question
+/// pays a cut price.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Effect {
+    /// Token and wei.
+    Got(User, u16, i128),
+    /// Token and wei.
+    Gave(User, u16, i128),
+    /// It may have lost up to so much: a fee, or a move that took the funds
+    /// from the perp side or from here.
+    MayHaveLost(User, u16, i128),
+    /// Funds may reach it that no action shows.
+    MayGain(User),
+}
 
 /// Actions the engine applies itself, or that do nothing.
 const APPLIED: [&str; 8] = [
@@ -146,6 +172,8 @@ pub(crate) struct Driver {
     on: bool,
     /// Index and wei decimals by token name.
     tokens: HashMap<String, (u16, u32)>,
+    /// Of the corrected block, until its fills are given.
+    effects: Vec<Effect>,
 }
 
 fn address(s: &str) -> Option<User> {
@@ -206,6 +234,22 @@ fn exact(s: &str, dec: u32) -> Option<u64> {
     scaled(s, dec)
         .filter(|_| on_grid)
         .and_then(|v| u64::try_from(v).ok())
+}
+
+/// Price times size in ticks times lots, cut to a whole one: the price of a
+/// merge of a question need not be on the grid.
+fn paid(px: &str, lots: u64, px_decimals: u32) -> Option<u128> {
+    let px = u128::from(exact(px, PX_DECIMALS)?);
+    let per_tick = 10u128.checked_pow(PX_DECIMALS.checked_sub(px_decimals)?)?;
+    Some(px.checked_mul(u128::from(lots))? / per_tick)
+}
+
+/// The address funds go to; some senders leave out the `0x`.
+fn destination(s: &str) -> Option<User> {
+    if s.starts_with("0x") {
+        return address(s);
+    }
+    address(&format!("0x{s}"))
 }
 
 /// Who an action acts for, its type and its body: a `multiSig` is the action
@@ -328,6 +372,7 @@ impl Driver {
         let mut driver = Self {
             on: true,
             tokens: HashMap::new(),
+            effects: Vec::new(),
         };
         if let Some(o) = &seed.open_orders {
             Self::seed_open(engine, grids, &books, &seed.users, o)?;
@@ -429,13 +474,126 @@ impl Driver {
 
     /// In a correction, before native's book is applied: of the marks of
     /// this block only those of actions native let through stay.
-    pub(crate) fn settle(&self, engine: &mut Exec, actions: &[UserAction<'_>], native: &[Value]) {
+    /// Those whose effect is known leave no mark: the effect is applied with
+    /// the block's fills.
+    pub(crate) fn settle(
+        &mut self,
+        engine: &mut Exec,
+        actions: &[UserAction<'_>],
+        native: &[Value],
+    ) {
         if !self.on {
             return;
         }
         engine.accounts_mut().checks_mut().spot.undo_marks();
-        let ok = |i: usize| native.get(i).is_none_or(|r| r["status"] == "ok");
-        Self::mark_moves(engine, actions, ok);
+        let mut effects = Vec::new();
+        let known: Vec<bool> = actions
+            .iter()
+            .zip(native)
+            .map(|(a, r)| {
+                let ok = r["status"] == "ok";
+                let e = if ok { self.effects_of(engine, a) } else { None };
+                effects.extend(e.iter().flatten().copied());
+                e.is_some()
+            })
+            .collect();
+        self.effects = effects;
+        let unknown = |i: usize| {
+            let ok = native.get(i).is_none_or(|r| r["status"] == "ok");
+            ok && known.get(i) != Some(&true)
+        };
+        Self::mark_moves(engine, actions, unknown);
+    }
+
+    /// What `a` did to spot balances, native having let it through; `None`
+    /// when that is not established.
+    fn effects_of(&self, engine: &mut Exec, a: &UserAction<'_>) -> Option<Vec<Effect>> {
+        let (who, ty, x) = unwrapped(a);
+        let who = who?;
+        let dollars = |cents: i128| {
+            let &(token, wei) = self.tokens.get("USDC")?;
+            Some((token, 10i128.checked_pow(wei)?.checked_mul(cents)? / 100))
+        };
+        let (from, into) = match ty {
+            "claimRewards" => return Some(vec![Effect::MayGain(who)]),
+            // Its legs are fills of native's. The price of a question's may be
+            // cut: 961 wei is the most seen at the end, over several actions.
+            "userOutcome" => {
+                let (usdc, _) = dollars(0)?;
+                return Some(vec![Effect::MayHaveLost(who, usdc, 1_000)]);
+            }
+            "spotSend" => ("spot", "spot"),
+            "sendAsset" | "agentSendAsset" => {
+                (x["sourceDex"].as_str()?, x["destinationDex"].as_str()?)
+            }
+            _ => return None,
+        };
+        let source = match x.get("fromSubAccount").and_then(Value::as_str) {
+            None | Some("") => who,
+            Some(sub) => address(sub)?,
+        };
+        let to = destination(x["destination"].as_str()?)?;
+        let name = x["token"].as_str()?.split(':').next()?;
+        let amount = x["amount"].as_str()?;
+        // A token of no market we answer for moves nothing we look at.
+        let moved = match self.tokens.get(name) {
+            Some(&(token, wei)) => Some((token, scaled(amount, wei).filter(|w| *w >= 0)?)),
+            None => None,
+        };
+        let mut out = Vec::new();
+        if let Some((token, wei)) = moved {
+            out.push(match from {
+                "spot" => Effect::Gave(source, token, wei),
+                // A unified account pays it from here.
+                _ => Effect::MayHaveLost(source, token, wei),
+            });
+        }
+        if to.0[0] == SYSTEM && to.0[1..12].iter().all(|b| *b == 0) {
+            // It has an account on the EVM side, from where funds come back
+            // unseen. Gas is paid in HYPE: 0.001 for 40 sends, 0.1 is left out.
+            out.push(Effect::MayGain(source));
+            if let Some(&(hype, wei)) = self.tokens.get("HYPE") {
+                let tenth = 10i128.checked_pow(wei.checked_sub(1)?)?;
+                out.push(Effect::MayHaveLost(source, hype, tenth));
+            }
+            return Some(out);
+        }
+        let uid = engine.accounts_mut().user_id(to).ok()?;
+        if !engine.accounts_mut().checks_mut().spot.is_tracked(uid) {
+            // Perhaps a new account, which costs the sender a dollar.
+            let (usdc, wei) = dollars(100)?;
+            out.push(Effect::MayHaveLost(source, usdc, wei));
+        }
+        match (into, moved) {
+            ("spot", Some((token, wei))) => out.push(Effect::Got(to, token, wei)),
+            ("spot", None) => {}
+            // A unified account gets it here.
+            _ => out.push(Effect::MayGain(to)),
+        }
+        Some(out)
+    }
+
+    /// Applies the block's credits (`true`) or its debits.
+    fn apply(&self, engine: &mut Exec, credits: bool) {
+        for e in &self.effects {
+            let (Effect::Got(user, ..)
+            | Effect::Gave(user, ..)
+            | Effect::MayHaveLost(user, ..)
+            | Effect::MayGain(user)) = *e;
+            let Ok(uid) = engine.accounts_mut().user_id(user) else {
+                continue;
+            };
+            let spot = &mut engine.accounts_mut().checks_mut().spot;
+            match *e {
+                Effect::Got(_, token, wei) if credits => spot.moved_by(uid, token, wei),
+                Effect::MayGain(_) if credits => spot.may_have_gained(uid),
+                Effect::Gave(_, token, wei) if !credits => spot.moved_by(uid, token, -wei),
+                Effect::MayHaveLost(_, token, wei) if !credits => {
+                    spot.may_have_lost(uid, token, wei);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// [`Driver::mark`] without counting trigger orders.
@@ -453,7 +611,8 @@ impl Driver {
             let signer = a.user.and_then(address);
             let vault = a.vault_address.and_then(address);
             let named = addresses(&body.to_string());
-            for user in [who, signer, vault].into_iter().flatten().chain(named) {
+            let to = body["destination"].as_str().and_then(destination);
+            for user in [who, signer, vault, to].into_iter().flatten().chain(named) {
                 if let Ok(id) = engine.accounts_mut().user_id(user) {
                     engine.accounts_mut().checks_mut().spot.mark_moved(id);
                 }
@@ -492,10 +651,13 @@ impl Driver {
     }
 
     /// Native's fills of the corrected block, every side of every fill.
-    pub(crate) fn learn(&self, engine: &mut Exec, grids: &[AssetGrid], fills: &[FillAmounts]) {
+    /// Credits go first and debits last, so that no total falls below zero
+    /// only because we do not know where in the block they stood.
+    pub(crate) fn learn(&mut self, engine: &mut Exec, grids: &[AssetGrid], fills: &[FillAmounts]) {
         if !self.on {
             return;
         }
+        self.apply(engine, true);
         for f in fills {
             let Some(user) = address(&f.user) else {
                 // Whose balance moved is not known: the fills stay owed.
@@ -505,11 +667,11 @@ impl Driver {
                 return;
             };
             let read = grids.iter().find(|g| g.coin == f.coin).and_then(|g| {
-                let px = exact(&f.px, g.px_decimals)?;
-                Some((g.asset, px, exact(&f.sz, g.sz_decimals)?))
+                let lots = exact(&f.sz, g.sz_decimals)?;
+                Some((g.asset, paid(&f.px, lots, g.px_decimals)?, lots))
             });
             // A fill that cannot be read is one on an unknown market.
-            let (asset, px, lots) = read.unwrap_or((Asset::MAX, 0, 0));
+            let (asset, paid, lots) = read.unwrap_or((Asset::MAX, 0, 0));
             let side = if f.side == "B" { Side::Bid } else { Side::Ask };
             let fee = self
                 .tokens
@@ -517,8 +679,10 @@ impl Driver {
                 .and_then(|&(token, wei)| Some((token, scaled(&f.fee, wei)?)));
             let liquidation = f.liquidation.is_some();
             let checks = engine.accounts_mut().checks_mut();
-            checks.native_fill(uid, asset, side, px, lots, fee, liquidation);
+            checks.native_fill(uid, asset, side, paid, lots, fee, liquidation);
         }
+        self.apply(engine, false);
+        self.effects.clear();
         engine.accounts_mut().checks_mut().fills_learned();
     }
 }
