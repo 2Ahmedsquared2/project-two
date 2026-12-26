@@ -131,14 +131,15 @@ counted once the snapshot is loaded. Pairs of stateless checks can be counted to
 | # | Check | Rule | Label of the rule | Label of the position |
 |---|---|---|---|---|
 | 5 | `Invalid TP/SL price.` | R39 | OBSERVED | before 6: OBSERVED (A 109, B 147 off-tick legs got this text) |
-| 6 | **TICK slot.** `Price must be divisible by tick size.` (over 5 significant figures) and `Order has invalid price.` (too many decimals, price 0) | R22, R23 | VERIFIED rule, OBSERVED fit | before 7: OBSERVED with 3 legs against (R39: A 94, B 92 for; A 1, B 2 against). Before every state check (9 to 16): OBSERVED only through the oid: a tick refusal takes no oid (gap 0) and state refusals take one (`engine.rs` header and `place_admitted`, counted on earlier blocks of our own node, not on A or B). GUESS for A and B until the pair count on (6, each of 9 to 16) |
-| 7 | **LOT slot.** `Order has invalid size.` | R24 | VERIFIED rule | before the state checks: GUESS. No count. Same kind of check as 6, so placed with it. Decided by: does a lot refusal take an oid (`margin_scan.py oids`, C4, split by refusal text, which C4 does not do today) |
-| 8 | Zero size: `Order has zero size.` Not for trigger orders (R25). A reduce-only leg of size 0 can be accepted (R25c) | R25, R25b, R25c, R25d | OBSERVED, R25d GUESS | GUESS. If size 0 means "the whole position" (R25d), this check needs the position and belongs after 10. Decided by: the 14 (A) and 19 (B) accepted legs of R25c, replayed with positions |
+| 6 | `Order has invalid price.` (too many decimals, price 0) | R22, R23 | VERIFIED rule, OBSERVED fit | before 7: OBSERVED (R39: A 94, B 92 legs of a bad size got this text). Before every state check (9 to 16): OBSERVED only through the oid: a tick refusal takes no oid (gap 0) and state refusals take one (`engine.rs` header and `place_admitted`, counted on earlier blocks of our own node, not on A or B). GUESS for A and B until the pair count on (6, each of 9 to 16) |
+| 7 | **LOT slot.** `Order has invalid size.` | R24 | VERIFIED rule | before 7b: OBSERVED with 3 legs (R39: A 1, B 2 off-tick legs got this text). Before the state checks: GUESS. No count. Same kind of check as 6, so placed with it. Decided by: does a lot refusal take an oid (`margin_scan.py oids`, C4, split by refusal text, which C4 does not do today) |
+| 7b | **TICK slot.** `Price must be divisible by tick size.` (over 5 significant figures) | R22, R23 | VERIFIED rule, OBSERVED fit | after 5 and 7: OBSERVED (R39). Before the state checks: as 6 |
+| 8 | Zero size: `Order has zero size.` Not for trigger orders (R25). A reduce-only leg of size 0 can be accepted (R25c) | R25, R25b, R25c, R25d | OBSERVED, R25d GUESS | Against 7b: not recorded, a leg that is off the tick and of size 0 has no known answer. The rest: GUESS. If size 0 means "the whole position" (R25d), this check needs the position and belongs after 10. Decided by: the 14 (A) and 19 (B) accepted legs of R25c, replayed with positions |
 
-The engine's adapter does not produce steps 6 and 7 today: a leg off the grid is Unsupported
-(blockers `ref:tick` on 2,740 / 3,344 blocks and `ref:lot` on 46 / 49 blocks of A / B, lead's count
-with `scripts/block_count.py count`, not rerun). They are not part of tasks 3, 4, 5, 7. Their slots
-are fixed here so that the account checks are built after them.
+The engine's adapter answers steps 6, 7, 7b and 8 in this order (`grid_fault` in
+`crates/p2-node/src/hl_exec_engine.rs`), on `order` legs; on modify legs only zero size in a
+`batchModify` has a recorded answer. A leg that is both off the tick and of size 0 is Unsupported. The
+account checks are built after these steps.
 
 **C. The oid is taken here.** OBSERVED that some refusals use an oid (R41); which ones is a GUESS
 (R41b). The engine's rule today: every leg past B takes one.
@@ -232,7 +233,7 @@ At the fill (step 17): a reduce-only maker never fills more than `|p|` at that m
 | `szi` per (user, perp asset), every dex | GUESS yes: a node restarts from `periodic_abci_states`, so the file must hold positions. Its layout is not in the docs | `clearinghouseState` `assetPositions[].position.szi` (VERIFIED field; **per user and per dex only**, no request for all users) | `node_fills` `startPosition` (named in `M&L` section 4) gives the position before each fill: every user is known from their first fill in the window on. Legs before that first fill are Unsupported |
 | `entry_ntl` | GUESS yes | `entryPx` (a rounded decimal string: not exact) | start at 0 and take `closedPnl` from `node_fills` on trust until the position has been flat once |
 | resting reduce-only orders with size | L4 snapshot, field `reduceOnly` (exists in `snapshot.rs`) | `frontendOpenOrders` (per user) | n/a, the L4 file has it |
-| trigger orders | L4 snapshot **only when asked with `includeTriggerOrders: true`**; session 1 asks with `false` (`snapshot.rs` header) | `frontendOpenOrders` (per user) | task 3 can start without; task 7's count cannot be exact |
+| trigger orders | L4 snapshot **only when asked with `includeTriggerOrders: true`**; session 1 takes one, `triggers`, right after the first snapshot (SESSION1.md). Its other snapshots leave them out | `frontendOpenOrders` (per user) | task 3 can start without; task 7's count cannot be exact |
 
 Missing `szi`: task 3 still starts, on the `startPosition` fallback, and the pass line of 2.5 is then
 counted only over legs after the user's first fill. Missing L4 `reduceOnly`: nothing to fall back on,
@@ -290,7 +291,7 @@ Per user (`UserAcct`, dense):
 
 | Field | Type | Unit | Bound |
 |---|---|---|---|
-| `perp_usdc` | `i64` | micro-USDC; the cross balance (docs field `crossMarginSummary.totalRawUsd`, 6 decimals in the example, VERIFIED) | 0.1 |
+| `perp_usdc` | `i64` | micro-USDC; the cross balance before the profit of open positions. It moves by `pnl`, fees and funding only, never by the notional of a position (3.2). The docs field `crossMarginSummary.totalRawUsd` (6 decimals in the example, VERIFIED) may be another number, see the note in 3.3 | 0.1 |
 | `mode` | `u8` | `Standard`, `Unified`, `PortfolioMargin`, `DexAbstraction`, `Unknown` | n/a |
 | `positions_head` | `u32` | slab index | 0.3 |
 | `fee_taker_ppm`, `fee_maker_ppm` | `i32` each | parts per million of notional; a maker rate can be negative | a rate is far below 100 % = 10^6 |
@@ -301,7 +302,7 @@ Per (user, perp asset), added to `Position`:
 |---|---|---|---|
 | `leverage` | `u8` | 1 to the asset's maximum (an integer, VERIFIED `D/trading/margining`) | the docs' example maximum is 50; `u8` holds 255, asserted at load |
 | `is_cross` | `bool` | | |
-| `iso_usdc` | `i64` | micro-USDC of isolated margin (docs field `leverage.rawUsd`, VERIFIED field, meaning GUESS) | 0.1 |
+| `iso_usdc` | `i64` | micro-USDC of isolated margin (docs field `leverage.rawUsd`, VERIFIED field, meaning GUESS: it may have the entry notional taken off already, see the note in 3.3) | 0.1 |
 | `open_bid`, `open_ask` | `u64` each | lots of resting orders that are not reduce-only, per side | the book's level totals are `u64` |
 | `open_bid_ntl`, `open_ask_ntl` | `u128` each | ticks x lots of the same orders | a sum of at most 2^20 orders (`Capacity.orders`) of below `2^127`... see note |
 
@@ -353,6 +354,14 @@ from 3.1, as `AccountRules.margin_model`:
   is checked again at each match, which would make a reservation unnecessary).
 - **M4**: as M1 plus the taker fee of the order.
 
+UNVERIFIED, possible double subtraction: `value` takes `entry_ntl` off, which is right only when
+`perp_usdc` does not have it taken off already. If `totalRawUsd` (or `leverage.rawUsd`) is a balance
+from which the notional of open positions was paid, a cell seeded from it already lacks `entry_ntl`,
+and M1 would subtract it twice. No document in this repository settles it. Test before the fit: for a user with an
+open position, is `accountValue` equal to `totalRawUsd + sum(szi * mark)` (then it was taken off: seed
+`perp_usdc = totalRawUsd + sum(entry_ntl)`), or to `totalRawUsd + sum(szi * mark - entry_ntl)`? The
+same test decides what the state file's balance is.
+
 Isolated: the same comparison with `perp_usdc` alone on the left (the new margin must be moved out of
 the cross balance) and only this asset on the right. Unrealised profit of cross positions counts as
 margin (VERIFIED: "automatically be available as initial margin for new positions").
@@ -372,7 +381,7 @@ re-read) and the taker goes on to the next order.
 
 | Field | In the node's state file | In a public info answer | If nowhere |
 |---|---|---|---|
-| `perp_usdc` per user, per dex | GUESS yes | `clearinghouseState` `crossMarginSummary.totalRawUsd` (per user, per dex) | **nothing replaces it. Task 4 cannot start.** A ledger roll-forward needs a start |
+| `perp_usdc` per user, per dex | GUESS yes | `clearinghouseState` `crossMarginSummary.totalRawUsd` (per user, per dex; UNVERIFIED that it is this number, see the note in 3.3) | **nothing replaces it. Task 4 cannot start.** A ledger roll-forward needs a start |
 | `leverage`, `is_cross`, `iso_usdc` per (user, asset), also for assets with no position | GUESS yes | with a position: `clearinghouseState` `position.leverage{type,value,rawUsd}`. Without: `activeAssetData` (per user **and per coin**) | the asset default (GUESS), then learned from each `updateLeverage` in the window. Users with an order before their first `updateLeverage` and no position are wrong by an unknown amount |
 | `mode` per user | GUESS yes | `userAbstraction` (per user) | `Unknown`; learned at the user's `userSetAbstraction`. Until then the user's legs are Unsupported |
 | fee rates per user | GUESS yes | `userFees` (per user) | derive from the first fill of each user in `node_fills` (`fee / notional`), GUESS that the rate is constant in the window |
@@ -496,7 +505,7 @@ Guesses inside it, each a value in `AccountRules`:
 | `total` per (user, token) | GUESS yes | `spotClearinghouseState` `balances[].total` (per user; a decimal string, so exact only if printed with all `weiDecimals` digits: GUESS) | **nothing replaces it. Task 5 cannot start.** |
 | `hold` per (user, token) | GUESS yes | same answer, `hold` | recomputed from the L4 snapshot's resting spot orders with 4.2. The comparison of that sum with the file's `hold` is the first test of R13 and costs no replay |
 | resting spot orders with user | L4 snapshot (exists) | | n/a |
-| `spotMeta` (tokens, pairs, decimals) at the window start | maybe | `spotMeta` (no user) | n/a; session 1 must save it next to `meta` (check that it does: SESSION1.md names only `meta`) |
+| `spotMeta` (tokens, pairs, decimals) at the window start | maybe | `spotMeta` (no user) | n/a; session 1 must save it next to `meta` (SESSION1.md names both) |
 | spot fee rates per user | GUESS yes | `userFees` | from the first fill, as 3.4 |
 
 ### 4.5 Tests from recorded data
@@ -592,9 +601,9 @@ and B today (5.5); if it holds, the counter itself is only needed for users who 
 inside the window.
 
 **Open-interest cap (step 11).** With `p` the position and the leg's signed size `d`:
-- the asset is at cap and `|p + d| > |p|` with the same sign: `Cannot increase position when open
-  interest is at cap. asset=<asset>`;
-- at cap and the sign changes: `Cannot flip position when open interest is at cap. asset=<asset>`;
+- the asset is at cap and `|p + d| > |p|` with the same sign, or the position is flat (`p == 0`, so
+  any order opens; GUESS): `Cannot increase position when open interest is at cap. asset=<asset>`;
+- at cap, `p != 0` and the sign changes: `Cannot flip position when open interest is at cap. asset=<asset>`;
 - a reduction is allowed (R34 GUESS). Whether "at cap" is tested before the leg or with the leg's
   size added, and whether resting orders count: GUESS.
 The docs' two other texts (price too aggressive at the cap; open interest rising too quickly) are
@@ -615,7 +624,7 @@ Text has no `asset=`.
 | Field | In the node's state file | In a public info answer | If nowhere |
 |---|---|---|---|
 | `open_orders` per user | not needed: counted from the L4 snapshot | | n/a |
-| `open_triggers` per user | L4 snapshot with `includeTriggerOrders: true` (session 1 asks `false`) | `frontendOpenOrders` (`isTrigger`, per user) | the limit is exact only if triggers do not count. Ask session 1 for one more snapshot with triggers; it is one request |
+| `open_triggers` per user | L4 snapshot with `includeTriggerOrders: true` (session 1 takes one, `triggers`) | `frontendOpenOrders` (`isTrigger`, per user) | the limit is exact only if triggers do not count |
 | `cum_vlm` per user | GUESS yes | `userRateLimit` `cumVlm` (per user; GUESS that it is the same volume the order limit uses) | assume `limit = 1000` for every user, and list users whose `open_orders` in L4 exceeds 1000: for them the limit is at least that count |
 | `abs_ops`, `abs_day` per user | GUESS yes | none found | the fallback of 5.3 |
 | `mode` per user | GUESS yes | `userAbstraction` (per user) | 3.4 |
@@ -625,8 +634,8 @@ Text has no `asset=`.
 
 ### 5.5 Tests from recorded data
 
-- **Today, no snapshot** (each is one small function added to `scripts/margin_scan.py`, with a test on
-  made-up blocks):
+- **Today, no snapshot** (the four counts are in `scripts/margin_scan.py`: `counts`, or `sticky`, `band`,
+  `oicap`, `openorders` alone, with tests on made-up blocks. They were not run for this page):
   1. Abstraction stickiness: per user, after the first `Too many abstraction operations`, how many
      later order and batchModify actions got another answer. Pass line for the fallback: none in A and none in B.
   2. Band direction: of the 333 + 339 band legs, how many are buys and how many sells; and for each
