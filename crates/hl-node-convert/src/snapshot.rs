@@ -35,6 +35,12 @@ pub struct SnapshotOrder {
     pub oid: u64,
     /// Trigger orders are listed after the resting orders and are not on the book.
     pub is_trigger: bool,
+    /// Client order id as printed (`0x` and 32 hex digits), when the order has one.
+    pub cloid: Option<String>,
+    /// Placement time in ms (`timestamp`), when present.
+    pub timestamp_ms: Option<u64>,
+    /// Reduce-only flag (`reduceOnly`).
+    pub reduce_only: bool,
 }
 
 /// One coin's book: bids and asks, each in the node's order.
@@ -115,6 +121,12 @@ struct RawOrder {
     oid: u64,
     #[serde(default)]
     is_trigger: bool,
+    #[serde(default)]
+    cloid: Option<String>,
+    #[serde(default, rename = "timestamp")]
+    timestamp_ms: Option<u64>,
+    #[serde(default)]
+    reduce_only: bool,
 }
 
 type RawFile = (u64, Vec<(String, [Vec<(String, RawOrder)>; 2])>);
@@ -134,6 +146,9 @@ impl L4Snapshot {
                     sz: o.sz,
                     oid: o.oid,
                     is_trigger: o.is_trigger,
+                    cloid: o.cloid,
+                    timestamp_ms: o.timestamp_ms,
+                    reduce_only: o.reduce_only,
                 })
                 .collect()
         };

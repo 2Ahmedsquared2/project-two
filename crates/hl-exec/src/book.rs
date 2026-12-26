@@ -16,6 +16,7 @@
 //! 3. the book is not crossed: best bid < best ask;
 //! 4. every resting order has a non-zero size.
 
+use crate::account::UserId;
 use crate::types::{Asset, BookDiff, Cloid, DiffKind, Fill, Oid, Px, Side, Sz, User};
 
 /// "No slot".
@@ -40,6 +41,10 @@ pub struct Node {
     pub t_ms: u64,
     /// Order-priority fee rate of the action that placed it (0 = none).
     pub prio: u64,
+    /// The owner's account id; [`UserId::NONE`] in a book used on its own.
+    pub uid: UserId,
+    /// Reduce-only order.
+    pub reduce_only: bool,
     level: u32,
     prev: u32,
     next: u32,
@@ -98,6 +103,24 @@ pub struct NewOrder {
     pub t_ms: u64,
     /// Priority fee rate (0 = none).
     pub prio: u64,
+}
+
+/// What the engine knows about an order beyond [`NewOrder`], kept with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerTag {
+    /// The owner's account id.
+    pub uid: UserId,
+    /// Reduce-only order.
+    pub reduce_only: bool,
+}
+
+impl Default for OwnerTag {
+    fn default() -> Self {
+        Self {
+            uid: UserId::NONE,
+            reduce_only: false,
+        }
+    }
 }
 
 /// What [`Book::match_taker`] did.
@@ -457,6 +480,16 @@ impl Book {
     /// live order in slot `before` (same side and price). Checks, in this
     /// order: anchor, zero size, crossing, level overflow. Returns its slot.
     pub fn rest(&mut self, o: NewOrder, before: Option<u32>) -> Result<u32, BookError> {
+        self.rest_tagged(o, OwnerTag::default(), before)
+    }
+
+    /// [`Book::rest`] for an order whose owner has an account.
+    pub fn rest_tagged(
+        &mut self,
+        o: NewOrder,
+        tag: OwnerTag,
+        before: Option<u32>,
+    ) -> Result<u32, BookError> {
         let NewOrder {
             oid,
             user,
@@ -497,6 +530,8 @@ impl Book {
             side,
             t_ms,
             prio,
+            uid: tag.uid,
+            reduce_only: tag.reduce_only,
             level: NIL,
             prev: NIL,
             next: NIL,
@@ -627,6 +662,10 @@ impl Book {
             kind,
             cloid: match kind {
                 DiffKind::New { .. } => n.cloid,
+                _ => None,
+            },
+            prio: match kind {
+                DiffKind::New { .. } => Some(n.prio),
                 _ => None,
             },
         }

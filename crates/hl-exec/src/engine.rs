@@ -4,10 +4,12 @@
 //! Rules applied, and where each comes from (nothing here is from the
 //! hl-node binary):
 //!
-//! - actions run in the given order; legs of an action in array order. Our
-//!   200-block public sample (heights 1232390001..=1232390200) shows native
-//!   oids strictly increasing in file order (0 violations), so the driver
-//!   passes actions in file order.
+//! - `execute_block` runs actions in the order given, legs of an action in
+//!   array order. Native does not run a block in file order: inside each
+//!   signed-action bundle it runs actions that send no GTC/IOC leg first, then
+//!   cancels, then the rest (`execute_block_bundled`; `ACTION_ORDERING` 1 and
+//!   2.2). A replay of a real block must use `execute_block_bundled`; file
+//!   order is right only for a block whose bundles already sit in that order.
 //! - every order leg that reaches the book logic takes the next oid, also
 //!   when it is then rejected as an ALO that would cross or an IOC that found
 //!   nothing (sample: oid gap of exactly 1 per such reject). A leg rejected by
@@ -21,6 +23,10 @@
 //!   immediately match against any resting orders").
 //! - self-trade: a resting order of the same user is removed instead of
 //!   filled (Hyperliquid docs; exact-address scope is an assumption).
+//! - minimum value (only where the driver set it, [`Engine::set_min_value`]):
+//!   a GTC or ALO that would rest and is worth less is refused after it took
+//!   its oid. A crossing ALO is refused for crossing first. A GTC or IOC that
+//!   fills at once and is worth little is `Undecided`, never refused.
 //! - cancel / cancelByCloid: the order must rest on that asset and belong to
 //!   the user.
 //! - modify: target missing -> rejected, nothing placed, no oid (sample:
@@ -38,11 +44,13 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::book::{Book, BookError, NewOrder, Restored, Taker};
+use crate::account::{AccountCapacity, AccountRules, Accounts, UserId};
+use crate::book::{Book, BookError, NewOrder, OwnerTag, Restored, Taker};
+use crate::hook::{AccountHook, Rules, StateLeg};
 use crate::types::{
-    ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, ModifyReq,
-    Oid, OrderRef, OrderReq, OrderStatus, RejectReason, RestingOrder, Side, Sz, Tif, User,
-    UserAction,
+    ActionResponse, Asset, BlockOutcome, BookDiff, CancelReq, Capacity, Cloid, DiffKind, MinValue,
+    ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, RejectReason, RestingOrder, Side, Sz, Tif,
+    Undecided, User, UserAction,
 };
 
 /// A small multiplicative hasher (`FxHash` constant): deterministic and fast
@@ -57,9 +65,17 @@ impl Hasher for FxHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
+        // Fixed-size reads: a copy of a length known only at run time is a
+        // call to memcpy, three of them for one 20-byte address.
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.write_u64(u64::from_le_bytes(*w));
+        }
+        if let Ok(four) = rest.try_into() {
+            self.write_u64(u64::from(u32::from_le_bytes(four)));
+        } else if !rest.is_empty() {
             let mut b = [0u8; 8];
-            b[..chunk.len()].copy_from_slice(chunk);
+            b[..rest.len()].copy_from_slice(rest);
             self.write_u64(u64::from_le_bytes(b));
         }
     }
@@ -88,6 +104,10 @@ pub struct EngineConfig {
     pub stp: bool,
     /// ALO priority tail window in ms (docs: 400). 0 disables priority placement.
     pub alo_priority_window_ms: u64,
+    /// Room reserved for the account tables.
+    pub accounts: AccountCapacity,
+    /// The account rules we could only guess. Nothing reads them yet.
+    pub rules: AccountRules,
 }
 
 impl Default for EngineConfig {
@@ -95,6 +115,8 @@ impl Default for EngineConfig {
         Self {
             stp: true,
             alo_priority_window_ms: 400,
+            accounts: AccountCapacity::default(),
+            rules: AccountRules::default(),
         }
     }
 }
@@ -138,9 +160,10 @@ pub enum ResyncError {
     Book(usize, Oid, BookError),
 }
 
-/// The execution engine.
+/// The execution engine. `H` answers the account checks; every caller but a
+/// test wants the default.
 #[derive(Clone, Debug)]
-pub struct Engine {
+pub struct Engine<H = Rules> {
     books: Vec<Book>,
     by_asset: HashMap<Asset, u32, Fx>,
     oids: HashMap<Oid, (u32, u32), Fx>,
@@ -153,14 +176,31 @@ pub struct Engine {
     /// `resync` restores the index exactly (an overwritten entry included).
     cloid_journal: Vec<(CloidKey, Option<Oid>)>,
     next_oid: u64,
+    /// Orders loaded or resynced in with no known priority (ranked as 0).
+    priority_unknown: u64,
     block_start_oid: u64,
     config: EngineConfig,
+    /// Per book. Not block state: `resync` leaves it alone.
+    min_value: Vec<Option<MinValue>>,
+    /// Per book, from [`UserAction::ReferencePrices`]. Not block state either.
+    clear_sz: Vec<Option<Sz>>,
+    /// Block state: journaled, undone by `resync` with the books.
+    accounts: Accounts,
+    hook: H,
     out: BlockOutcome,
     touched: Vec<u32>,
     touched_mark: Vec<bool>,
 }
 
 type CloidKey = (u32, User, Cloid);
+
+/// The signer of an action, with its account id looked up once per action.
+/// No id only when the user table is full.
+#[derive(Clone, Copy, Debug)]
+struct Signer {
+    user: User,
+    uid: Option<UserId>,
+}
 
 /// Why an order leg does not reach a book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,8 +225,13 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
         UserAction::Modify { modifies, .. } => {
             u8::from(modifies.iter().any(|m| taker(m.order.tif))) * 2
         }
-        UserAction::Noop | UserAction::Unsupported(_) => 0,
+        UserAction::ReferencePrices(_) | UserAction::Noop | UserAction::Unsupported(_) => 0,
     }
+}
+
+/// Limit price times size, in ticks times lots. Two `u64` factors fit.
+fn value(o: &OrderReq) -> u128 {
+    u128::from(o.px.0) * u128::from(o.sz.0)
 }
 
 fn status_idx(v: &[OrderStatus]) -> u32 {
@@ -197,35 +242,7 @@ impl Engine {
     /// An empty engine for `assets` (Hyperliquid asset indexes).
     #[must_use]
     pub fn new(assets: &[Asset], cap: Capacity, config: EngineConfig) -> Self {
-        let n = assets.len().max(1);
-        let per_book = (cap.orders / n).max(64);
-        let mut by_asset = HashMap::with_capacity_and_hasher(n, Fx::default());
-        let mut books = Vec::with_capacity(n);
-        for &a in assets {
-            if by_asset.contains_key(&a) {
-                continue;
-            }
-            by_asset.insert(a, u32::try_from(books.len()).unwrap_or(u32::MAX));
-            books.push(Book::with_capacity(a, per_book, cap.levels_per_side));
-        }
-        let mut out = BlockOutcome::default();
-        out.responses.reserve(cap.actions_per_block);
-        out.statuses.reserve(cap.events_per_block);
-        out.diffs.reserve(cap.events_per_block);
-        out.fills.reserve(cap.events_per_block);
-        Self {
-            touched: Vec::with_capacity(books.len()),
-            touched_mark: vec![false; books.len()],
-            books,
-            by_asset,
-            oids: HashMap::with_capacity_and_hasher(cap.orders, Fx::default()),
-            cloids: HashMap::with_capacity_and_hasher(cap.orders, Fx::default()),
-            cloid_journal: Vec::with_capacity(cap.events_per_block),
-            next_oid: 0,
-            block_start_oid: 0,
-            config,
-            out,
-        }
+        Self::with_hook(assets, cap, config, Rules)
     }
 
     /// Load the resting orders of an `l4Snapshots` (each side in the
@@ -249,8 +266,15 @@ impl Engine {
             if e.oids.contains_key(&o.oid) {
                 return Err(LoadError::DuplicateOid(o.oid));
             }
+            // The snapshot's own reduce-only flag is not carried yet.
+            let uid = e.accounts.user_id(o.user);
+            let uid = uid.map_err(|_| LoadError::Book(o.oid, BookError::CapacityExhausted))?;
+            let tag = OwnerTag {
+                uid,
+                reduce_only: false,
+            };
             let slot = e.books[ix(b)]
-                .rest(
+                .rest_tagged(
                     NewOrder {
                         oid: o.oid,
                         user: o.user,
@@ -259,12 +283,14 @@ impl Engine {
                         px: o.px,
                         sz: o.sz,
                         t_ms: o.t_ms,
-                        prio: 0,
+                        prio: o.prio.unwrap_or(0),
                     },
+                    tag,
                     None,
                 )
                 .map_err(|err| LoadError::Book(o.oid, err))?;
             e.oids.insert(o.oid, (b, slot));
+            e.priority_unknown += u64::from(o.prio.is_none());
             if let Some(c) = o.cloid {
                 // Several live orders may share a cloid; native's index
                 // names the newest.
@@ -286,6 +312,82 @@ impl Engine {
         e.block_start_oid = e.next_oid;
         Ok(e)
     }
+}
+
+impl<H: AccountHook> Engine<H> {
+    /// [`Engine::new`] with another answer to the account checks.
+    #[must_use]
+    pub fn with_hook(assets: &[Asset], cap: Capacity, config: EngineConfig, hook: H) -> Self {
+        let n = assets.len().max(1);
+        let per_book = (cap.orders / n).max(64);
+        let mut by_asset = HashMap::with_capacity_and_hasher(n, Fx::default());
+        let mut books = Vec::with_capacity(n);
+        for &a in assets {
+            if by_asset.contains_key(&a) {
+                continue;
+            }
+            by_asset.insert(a, u32::try_from(books.len()).unwrap_or(u32::MAX));
+            books.push(Book::with_capacity(a, per_book, cap.levels_per_side));
+        }
+        let mut out = BlockOutcome::default();
+        out.responses.reserve(cap.actions_per_block);
+        out.statuses.reserve(cap.events_per_block);
+        out.diffs.reserve(cap.events_per_block);
+        out.fills.reserve(cap.events_per_block);
+        Self {
+            touched: Vec::with_capacity(books.len()),
+            touched_mark: vec![false; books.len()],
+            min_value: vec![None; books.len()],
+            clear_sz: vec![None; books.len()],
+            // Sized on their own: users are not spread evenly over assets.
+            accounts: Accounts::with_capacity(config.accounts, books.len(), cap.events_per_block),
+            books,
+            by_asset,
+            oids: HashMap::with_capacity_and_hasher(cap.orders, Fx::default()),
+            cloids: HashMap::with_capacity_and_hasher(cap.orders, Fx::default()),
+            cloid_journal: Vec::with_capacity(cap.events_per_block),
+            next_oid: 0,
+            priority_unknown: 0,
+            block_start_oid: 0,
+            config,
+            hook,
+            out,
+        }
+    }
+
+    /// Set native's minimum order value for an asset (unknown asset: no-op).
+    pub fn set_min_value(&mut self, asset: Asset, rule: Option<MinValue>) {
+        if let Some(&b) = self.by_asset.get(&asset) {
+            self.min_value[ix(b)] = rule;
+        }
+    }
+
+    /// The minimum value's answer for an order that would rest; `None`: rest it.
+    fn too_small_to_rest(&self, b: u32, o: &OrderReq) -> Option<OrderStatus> {
+        let rule = self.min_value[ix(b)]?;
+        if value(o) >= rule.limit {
+            return None;
+        }
+        let undecided = match o.side {
+            Side::Bid => rule.undecided_buy,
+            Side::Ask => rule.undecided_sell,
+        };
+        let refused = OrderStatus::Rejected(RejectReason::MinValue);
+        Some(undecided.map_or(refused, OrderStatus::Undecided))
+    }
+
+    /// Why the minimum value rule has no answer for an order that fills at
+    /// once; `None`: run it. Never a refusal: see [`Undecided::TakerAtRef`].
+    fn too_small_to_take(&self, b: u32, o: &OrderReq) -> Option<Undecided> {
+        let rule = self.min_value[ix(b)]?;
+        match self.clear_sz[ix(b)] {
+            None => (value(o) < rule.limit_no_ref).then_some(Undecided::TakerNoRef),
+            Some(clear) if o.sz < clear => Some(Undecided::TakerAtRef),
+            Some(_) => {
+                (o.tif == Tif::Gtc && value(o) < rule.limit).then_some(Undecided::TakerLimit)
+            }
+        }
+    }
 
     /// The book of an asset.
     #[must_use]
@@ -302,6 +404,14 @@ impl Engine {
     #[must_use]
     pub fn next_oid(&self) -> Oid {
         Oid(self.next_oid)
+    }
+
+    /// Orders put on the book by a snapshot load or a resync with no known
+    /// priority fee; they rank as 0, which can misorder a later ALO that
+    /// carries a priority within the 400 ms window.
+    #[must_use]
+    pub fn priority_unknown(&self) -> u64 {
+        self.priority_unknown
     }
 
     /// Resting orders across all books.
@@ -410,6 +520,7 @@ impl Engine {
         }
         self.touched.clear();
         self.cloid_journal.clear();
+        self.accounts.begin();
         self.block_start_oid = self.next_oid;
         self.out.clear(block_time_ms);
     }
@@ -435,7 +546,10 @@ impl Engine {
                         self.no_oid(m.order.oid_hint);
                     }
                 }
-                UserAction::Cancel { .. } | UserAction::Noop | UserAction::Unsupported(_) => {}
+                UserAction::Cancel { .. }
+                | UserAction::ReferencePrices(_)
+                | UserAction::Noop
+                | UserAction::Unsupported(_) => {}
             }
             return ActionResponse {
                 start,
@@ -447,8 +561,9 @@ impl Engine {
         {
             match *a {
                 UserAction::Order { user, orders } => {
+                    let who = self.signer(user);
                     for o in orders {
-                        let s = self.place(user, o, block_time_ms);
+                        let s = self.place(who, o, block_time_ms);
                         self.push_status(s);
                     }
                 }
@@ -459,12 +574,22 @@ impl Engine {
                     }
                 }
                 UserAction::Modify { user, modifies } => {
+                    let who = self.signer(user);
                     for m in modifies {
-                        let s = self.modify(user, m, block_time_ms);
+                        let s = self.modify(who, m, block_time_ms);
                         self.push_status(s);
                     }
                 }
                 UserAction::Noop => {}
+                UserAction::ReferencePrices(list) => {
+                    for &(asset, clear) in list {
+                        if let Some(&b) = self.by_asset.get(&asset) {
+                            self.clear_sz[ix(b)] = clear;
+                        }
+                    }
+                    unsupported = true;
+                    self.out.has_unsupported = true;
+                }
                 UserAction::Unsupported(_) => {
                     unsupported = true;
                     self.out.has_unsupported = true;
@@ -481,7 +606,7 @@ impl Engine {
     }
 
     fn push_status(&mut self, s: OrderStatus) {
-        if s == OrderStatus::Unsupported {
+        if matches!(s, OrderStatus::Unsupported | OrderStatus::Undecided(_)) {
             self.out.has_unsupported = true;
         }
         self.out.statuses.push(s);
@@ -529,15 +654,46 @@ impl Engine {
         Ok(b)
     }
 
-    fn place(&mut self, user: User, o: &OrderReq, now: u64) -> OrderStatus {
+    fn signer(&mut self, user: User) -> Signer {
+        Signer {
+            user,
+            uid: self.accounts.user_id(user).ok(),
+        }
+    }
+
+    fn place(&mut self, who: Signer, o: &OrderReq, now: u64) -> OrderStatus {
         let admitted = self.admit(o);
-        self.place_admitted(user, o, now, admitted)
+        self.place_admitted(who, o, now, admitted)
+    }
+
+    /// The checks that need account state, in the order the rules config
+    /// gives; the first refusal is the leg's answer. The leg has its oid, and
+    /// a modify has already cancelled its old order.
+    fn admit_state(
+        &mut self,
+        who: Signer,
+        book: u32,
+        o: &OrderReq,
+    ) -> Result<OwnerTag, OrderStatus> {
+        let uid = who.uid.ok_or(OrderStatus::Unsupported)?;
+        let leg = StateLeg {
+            uid,
+            book,
+            order: o,
+        };
+        for c in self.config.rules.check_order {
+            self.hook.check(c, &leg, &self.accounts)?;
+        }
+        Ok(OwnerTag {
+            uid,
+            reduce_only: o.reduce_only,
+        })
     }
 
     /// Place a leg given what [`Engine::admit`] said about it.
     fn place_admitted(
         &mut self,
-        user: User,
+        who: Signer,
         o: &OrderReq,
         now: u64,
         admitted: Result<u32, NotAdmitted>,
@@ -564,7 +720,12 @@ impl Engine {
         if self.oids.contains_key(&oid) {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
-        let book = &mut self.books[ix(b)];
+        let user = who.user;
+        let tag = match self.admit_state(who, b, o) {
+            Ok(t) => t,
+            Err(s) => return s,
+        };
+        let book = &self.books[ix(b)];
         let new = NewOrder {
             oid,
             user,
@@ -576,12 +737,24 @@ impl Engine {
             prio: o.priority,
         };
         if o.tif == Tif::Alo {
-            return self.place_alo(b, new, user, o, now);
+            return self.place_alo(b, new, tag, o, now);
         }
+        let crosses = book.crossing(o.side, o.px).is_some();
+        if crosses {
+            if let Some(u) = self.too_small_to_take(b, o) {
+                return OrderStatus::Undecided(u);
+            }
+        } else if o.tif == Tif::Gtc {
+            if let Some(s) = self.too_small_to_rest(b, o) {
+                return s;
+            }
+        }
+        let book = &mut self.books[ix(b)];
         if o.tif == Tif::Gtc && !book.has_room(o.side, o.px, o.sz.0) {
             return OrderStatus::Rejected(RejectReason::LevelOverflow);
         }
         let d0 = self.out.diffs.len();
+        let f0 = self.out.fills.len();
         let m = book.match_taker(
             Taker {
                 oid,
@@ -594,13 +767,7 @@ impl Engine {
             &mut self.out.diffs,
             &mut self.out.fills,
         );
-        // Drop index entries of makers that left the book.
-        for i in d0..self.out.diffs.len() {
-            let d = self.out.diffs[i];
-            if d.kind == DiffKind::Remove {
-                self.unindex(d.oid, d.user);
-            }
-        }
+        self.settle_makers(d0, f0);
         let book = &mut self.books[ix(b)];
         let mut rested = Sz(0);
         if o.tif == Tif::Gtc && m.remaining > 0 {
@@ -608,7 +775,7 @@ impl Engine {
                 sz: Sz(m.remaining),
                 ..new
             };
-            match book.rest(rest, None) {
+            match book.rest_tagged(rest, tag, None) {
                 Ok(slot) => {
                     self.out.diffs.push(book.diff_of(
                         slot,
@@ -635,22 +802,40 @@ impl Engine {
         }
     }
 
+    /// After a taker's run: its diffs start at `d0`, its fills at `f0`.
+    fn settle_makers(&mut self, d0: usize, f0: usize) {
+        // Drop index entries of makers that left the book.
+        for i in d0..self.out.diffs.len() {
+            let d = self.out.diffs[i];
+            if d.kind == DiffKind::Remove {
+                self.unindex(d.oid, d.user);
+            }
+        }
+        for f in self.out.fills.iter().skip(f0) {
+            self.hook.maker_filled(f, &mut self.accounts);
+        }
+    }
+
     fn place_alo(
         &mut self,
         b: u32,
         new: NewOrder,
-        user: User,
+        tag: OwnerTag,
         o: &OrderReq,
         now: u64,
     ) -> OrderStatus {
         let oid = new.oid;
-        let book = &mut self.books[ix(b)];
+        let book = &self.books[ix(b)];
         if book.crossing(o.side, o.px).is_some() {
             return OrderStatus::Rejected(RejectReason::AloWouldCross {
                 bid: book.best(Side::Bid),
                 ask: book.best(Side::Ask),
             });
         }
+        if let Some(s) = self.too_small_to_rest(b, o) {
+            return s;
+        }
+        let book = &mut self.books[ix(b)];
         let anchor = book.priority_anchor(
             o.side,
             o.px,
@@ -658,7 +843,7 @@ impl Engine {
             now,
             self.config.alo_priority_window_ms,
         );
-        match book.rest(new, anchor) {
+        match book.rest_tagged(new, tag, anchor) {
             Ok(slot) => {
                 let before = anchor.map(|a| book.raw_node(a).oid);
                 self.out.diffs.push(book.diff_of(
@@ -668,7 +853,7 @@ impl Engine {
                         insert_before: before,
                     },
                 ));
-                self.index_rest(b, slot, user, o.cloid, oid);
+                self.index_rest(b, slot, new.user, o.cloid, oid);
                 OrderStatus::Placed {
                     oid,
                     filled: Sz(0),
@@ -750,23 +935,23 @@ impl Engine {
     ///
     /// - stays: zero size (proven, 2 / 0). Tick, lot and price 0 (likely: no
     ///   case in the blocks, but the same kind of check).
-    /// - cancelled: post-only that would cross (proven, 0 / 258). Reasons the
-    ///   engine does not model, so it places where native refuses: spot
-    ///   balance (proven, 0 / 421), $10 minimum (likely, 0 / 5,202), margin
-    ///   (likely, 0 / 4).
+    /// - cancelled: post-only that would cross (proven, 0 / 258), $10 minimum
+    ///   (likely, 0 / 5,202). Reasons the engine does not model, so it places
+    ///   where native refuses: spot balance (proven, 0 / 421), margin (likely,
+    ///   0 / 4).
     /// - `Unsupported` (reduce-only, trigger): cancelled, because native
     ///   accepts nearly all of these. That it also cancels when a reduce-only
     ///   order would increase the position is a guess. Known gap: a modify
     ///   that changes the reduce-only flag is refused and the old order stays
     ///   (proven, 37 / 1), but the engine does not store that flag.
-    fn modify(&mut self, user: User, m: &ModifyReq, now: u64) -> OrderStatus {
+    fn modify(&mut self, who: Signer, m: &ModifyReq, now: u64) -> OrderStatus {
         if !self.by_asset.contains_key(&m.order.asset) {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Unsupported;
         }
         // A modify by cloid looks in the replacement's book.
         let asset = matches!(m.target, OrderRef::Cloid(_)).then_some(m.order.asset);
-        let Some((b, slot)) = self.resolve(user, asset, m.target) else {
+        let Some((b, slot)) = self.resolve(who.user, asset, m.target) else {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Rejected(RejectReason::ModifyUnknownOrder);
         };
@@ -774,7 +959,7 @@ impl Engine {
         if !matches!(admitted, Err(NotAdmitted::Refused(_))) {
             self.remove_resting(b, slot);
         }
-        self.place_admitted(user, &m.order, now, admitted)
+        self.place_admitted(who, &m.order, now, admitted)
     }
 
     /// Undo the last block's book changes and apply `native` (the block's
@@ -839,7 +1024,36 @@ impl Engine {
                 None => cloids.remove(&k),
             };
         }
+        self.accounts.undo();
         self.next_oid = self.block_start_oid;
+    }
+
+    /// What answers the account checks.
+    #[must_use]
+    pub fn hook(&self) -> &H {
+        &self.hook
+    }
+
+    /// The account tables.
+    #[must_use]
+    pub fn accounts(&self) -> &Accounts {
+        &self.accounts
+    }
+
+    /// The account tables, for loading them and for the driver's own
+    /// changes; a change made after a block started is undone by `resync`.
+    pub fn accounts_mut(&mut self) -> &mut Accounts {
+        &mut self.accounts
+    }
+
+    /// After [`Engine::resync`]: our account state for the block is undone,
+    /// native's is not known. Marks each of `users` (everyone the block
+    /// touched) as unknown, so no account check answers for them until they
+    /// are loaded again. Ids never given are skipped.
+    pub fn resync_accounts(&mut self, users: &[UserId]) {
+        for &u in users {
+            self.accounts.mark_unknown(u);
+        }
     }
 
     /// The resting order an `Update` or `Remove` names, if user, side and
@@ -890,8 +1104,16 @@ impl Engine {
                         ),
                         None => None,
                     };
+                    let uid = self
+                        .accounts
+                        .user_id(d.user)
+                        .map_err(|_| ResyncError::Book(i, d.oid, BookError::CapacityExhausted))?;
+                    let tag = OwnerTag {
+                        uid,
+                        reduce_only: false,
+                    };
                     let slot = self.books[ix(b)]
-                        .rest(
+                        .rest_tagged(
                             NewOrder {
                                 oid: d.oid,
                                 user: d.user,
@@ -900,12 +1122,14 @@ impl Engine {
                                 px: d.px,
                                 sz,
                                 t_ms: self.out.block_time_ms,
-                                prio: 0,
+                                prio: d.prio.unwrap_or(0),
                             },
+                            tag,
                             anchor,
                         )
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
                     self.index_rest(b, slot, d.user, d.cloid, d.oid);
+                    self.priority_unknown += u64::from(d.prio.is_none());
                     self.next_oid = self.next_oid.max(after);
                 }
                 DiffKind::Update { orig, new } => {
@@ -953,7 +1177,7 @@ impl Engine {
     /// Check every book's invariants and that the indexes match the books.
     #[must_use]
     pub fn check_invariants(&self) -> bool {
-        if !self.books.iter().all(Book::check_invariants) {
+        if !self.books.iter().all(Book::check_invariants) || !self.accounts.check_invariants() {
             return false;
         }
         let live: usize = self.books.iter().map(Book::order_count).sum();
@@ -964,7 +1188,7 @@ impl Engine {
             self.books
                 .get(ix(b))
                 .and_then(|bk| bk.node(slot))
-                .is_some_and(|n| n.oid == *oid)
+                .is_some_and(|n| n.oid == *oid && self.accounts.lookup(&n.user) == Some(n.uid))
         })
     }
 }

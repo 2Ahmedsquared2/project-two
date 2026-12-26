@@ -6,11 +6,16 @@
 //! AND its book diffs equal native's exactly. Timing is reported over
 //! reproduced blocks only; everything else is coverage.
 
+pub mod bins;
 pub mod engine;
 pub mod engines;
 pub mod gen;
+pub mod grids;
 pub mod hl_exec_engine;
 pub mod native_times;
 pub mod replay;
+pub mod source;
+pub mod state_file;
+pub mod stats;
 pub mod timing;
 pub mod warmbench;

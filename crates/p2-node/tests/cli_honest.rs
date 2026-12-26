@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -72,6 +73,9 @@ impl Dir {
         let (b, d) = (self.path(blocks), self.path("d"));
         let mut v = vec!["replay", "--blocks", &b, "--diffs", &d];
         v.extend(["--snapshot-height", "0", "--passes", "5"]);
+        if !more.contains(&"--engine") {
+            v.extend(["--engine", "null"]);
+        }
         v.extend(more);
         run(&v)
     }
@@ -230,6 +234,26 @@ fn unknown_flags_and_flags_without_a_value_are_errors() {
 }
 
 #[test]
+fn hl_exec_options_are_errors_with_another_engine() {
+    let d = Dir::new("hl-only");
+    for flag in ["--end-snapshot", "--seed-snapshot", "--grids"] {
+        for engine in [&[][..], &["--engine", "null"], &["--engine", "echo"]] {
+            let args = [engine, &[flag, "x"][..]].concat();
+            refused(
+                &d.replay("b", &args),
+                2,
+                &format!("{flag} needs --engine hl-exec"),
+            );
+        }
+    }
+    refused(
+        &d.replay("b", &["--seed-next-oid", "5"]),
+        2,
+        "--seed-next-oid needs --engine hl-exec",
+    );
+}
+
+#[test]
 fn empty_input_is_not_a_success() {
     let d = Dir::new("empty");
     d.write("none", "\n");
@@ -242,4 +266,169 @@ fn empty_input_is_not_a_success() {
     v.extend(["--blocks", &f[0], "--diffs", &f[1]]);
     v.extend(["--prewarm-blocks", &f[2], "--prewarm-diffs", &f[3]]);
     refused(&run(&v), 2, "--n");
+}
+
+#[test]
+fn replay_does_not_pick_an_engine_for_you() {
+    let d = Dir::new("engine-required");
+    let (b, df) = (d.path("b"), d.path("d"));
+    let o = run(&[
+        "replay",
+        "--blocks",
+        &b,
+        "--diffs",
+        &df,
+        "--snapshot-height",
+        "0",
+        "--passes",
+        "5",
+    ]);
+    assert_eq!(o.code, Some(2), "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--engine"), "{}", o.stderr);
+    assert_eq!(o.stdout, "", "a run without an engine printed samples");
+}
+
+#[test]
+fn warm_trial_refuses_a_diff_it_cannot_apply() {
+    let d = Dir::new("bad-diff");
+    let good = d.read("d");
+    let lines: Vec<&str> = good.lines().collect();
+    let edit = |from: &str, to: &str| {
+        let second = lines[1].replacen(from, to, 1);
+        assert_ne!(second, lines[1], "diffs shape changed");
+        [lines[0], &second, lines[2]].join("\n")
+    };
+    let cases = [
+        // A price with more decimals than the stand-in book holds.
+        (edit("\"px\":\"1", "\"px\":\"0.1"), "price"),
+        (
+            edit("{\"new\":{\"sz\":\"0.", "{\"new\":{\"sz\":\"0.0001"),
+            "size",
+        ),
+        (edit("\"side\":", "\"was_side\":"), "side"),
+        // The book refuses it: block 1 already rests that oid.
+        (
+            edit("\"oid\":1000003", "\"oid\":1000001"),
+            "already resting",
+        ),
+    ];
+    for (text, why) in cases {
+        d.write("bad", &text);
+        refused(&d.trial("cold", ["b", "bad", "b", "d"], &[]), 1, why);
+        let o = d.trial("warm-no-pin", ["b", "d", "b", "bad"], &[]);
+        refused(&o, 1, why);
+        assert!(o.stderr.contains("height 2"), "{}", o.stderr);
+    }
+}
+
+/// Native times for generated heights `from..=to`, block time as `gen` has it.
+fn native_times(from: u64, to: u64) -> String {
+    let mut s = String::new();
+    for h in from..=to {
+        let _ = writeln!(
+            s,
+            "{{\"hardfork_version\":57,\"height\":{h},\"evm_block_num\":1,\
+             \"block_time\":\"2025-09-08T00:00:{:02}.{:03}000000\",\
+             \"begin_block_wall_time\":\"x\",\"apply_duration\":0.001}}",
+            h * 70 / 1000,
+            h * 70 % 1000
+        );
+    }
+    s
+}
+
+#[test]
+fn twenty_paced_blocks_print_not_measured_in_every_bin() {
+    let d = Dir::new("paced");
+    let (blocks, diffs) = (d.path("b20"), d.path("d20"));
+    let (times, out) = (d.path("t"), d.path("out"));
+    let o = run(&[
+        "gen",
+        "--blocks",
+        "20",
+        "--actions",
+        "2",
+        "--out-blocks",
+        &blocks,
+        "--out-diffs",
+        &diffs,
+    ]);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    d.write("t", &native_times(1, 20));
+    let replay = |more: &[&str]| {
+        let mut v = vec!["replay", "--blocks", &blocks, "--diffs", &diffs];
+        v.extend(["--engine", "echo"]);
+        v.extend(["--snapshot-height", "0", "--passes", "5"]);
+        v.extend(more);
+        run(&v)
+    };
+    let paced = ["--paced", "spin", "--window-blocks", "2"];
+    let o = replay(&[&paced[..], &["--native-times", &times, "--out", &out]].concat());
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    for bin in ["idle", "expected", "peak", "burst", "all", "pooled passes"] {
+        let row = o.stdout.lines().find(|l| l.starts_with(bin));
+        let row = row.unwrap_or_else(|| panic!("no {bin} row: {}", o.stdout));
+        assert!(row.contains("not measured"), "{row}");
+    }
+    assert!(!o.stdout.contains("median"), "{}", o.stdout);
+    assert!(o.stdout.contains("wait spin"), "{}", o.stdout);
+    assert!(
+        o.stdout.contains("NOT a like-for-like claim"),
+        "{}",
+        o.stdout
+    );
+    assert!(o.stdout.contains("claim: no end check"), "{}", o.stdout);
+    // An unseeded run starts from no confirmed state: no block counts.
+    assert!(
+        o.stdout.contains("all       blocks 18, counted 0"),
+        "{}",
+        o.stdout
+    );
+    let csv = d.read("out/paced.csv");
+    assert_eq!(csv.lines().count(), 1 + 18, "{csv}");
+    assert!(csv.lines().nth(1).unwrap().starts_with("3,"), "{csv}");
+    assert!(csv
+        .lines()
+        .all(|l| l.starts_with("height,") || l.ends_with(",1000000")));
+
+    // A height native wrote twice has no native time; it is named, and the
+    // run goes on. One outside the window is not the window's gap.
+    d.write(
+        "t",
+        &(native_times(1, 20) + &native_times(7, 7) + &native_times(1, 1)),
+    );
+    let o = replay(&[&paced[..], &["--native-times", &times, "--out", &out]].concat());
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    assert!(
+        o.stdout
+            .contains("heights native wrote twice, so without a native time: 7\n"),
+        "{}",
+        o.stdout
+    );
+    let csv = d.read("out/paced.csv");
+    let gaps: Vec<_> = csv.lines().filter(|l| l.ends_with(',')).collect();
+    assert!(gaps.len() == 1 && gaps[0].starts_with("7,"), "{csv}");
+
+    // Native's file is checked before a block runs.
+    d.write(
+        "t",
+        &native_times(2, 21).replace("\"height\":21,", "\"height\":1,"),
+    );
+    let o = replay(&[&paced[..], &["--native-times", &times]].concat());
+    refused(&o, 1, "block time");
+}
+
+#[test]
+fn paced_options_that_would_be_ignored_are_errors() {
+    let d = Dir::new("paced-usage");
+    refused(
+        &d.replay("b", &["--native-times", "x"]),
+        2,
+        "--native-times needs --paced",
+    );
+    refused(&d.replay("b", &["--paced", "spin"]), 2, "--window-blocks");
+    let o = d.replay("b", &["--paced", "nap", "--window-blocks", "1"]);
+    refused(&o, 2, "--paced must be spin or sleep");
+    let o = d.replay("b", &["--paced", "sleep", "--window-blocks", "3"]);
+    refused(&o, 1, "warm-up");
 }
