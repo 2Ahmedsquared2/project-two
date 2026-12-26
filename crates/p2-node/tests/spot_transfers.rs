@@ -133,6 +133,15 @@ fn a_send_to_an_account_we_do_not_know_leaves_a_dollar_open() {
     assert_eq!(after(&act, A, "70.01"), Says::Short);
 }
 
+/// 500 requests cost a quarter; which side pays is not known.
+#[test]
+fn reserved_requests_leave_their_price_open() {
+    let act = json!({"type": "reserveRequestWeight", "weight": 500});
+    assert_eq!(after(&act, A, "99.75"), Says::Rests);
+    assert_eq!(after(&act, A, "99.76"), Says::Nothing);
+    assert_eq!(after(&act, A, "100.01"), Says::Short);
+}
+
 /// What comes back from the EVM side is in no action.
 #[test]
 fn after_a_send_to_the_evm_side_only_the_least_is_known() {

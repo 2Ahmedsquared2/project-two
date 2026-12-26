@@ -21,8 +21,9 @@
 //!   (`ACTION_ORDERING` 3.5 INFERENCE); GTC rests the remainder, IOC drops it
 //!   and is rejected when nothing filled (native "Order could not
 //!   immediately match against any resting orders").
-//! - self-trade: a resting order of the same user is removed instead of
-//!   filled (Hyperliquid docs; exact-address scope is an assumption).
+//! - self-trade: a resting order of the same user, or of another child vault
+//!   of the same parent, is removed instead of filled. An IOC that then
+//!   matches nothing takes a second oid.
 //! - minimum value (only where the driver set it, [`Engine::set_min_value`]):
 //!   a GTC or ALO that would rest and is worth less is refused after it took
 //!   its oid. A crossing ALO is refused for crossing first. A GTC or IOC that
@@ -202,6 +203,7 @@ pub struct Engine<H = Rules> {
     waiting: WaitingOrders,
     /// The leg being placed is an order native sends itself (a TWAP slice).
     own_order: bool,
+    families: Vec<Vec<User>>,
     hook: H,
     /// The leg being placed is refused for another reason further on, which
     /// native gives before the margin refusal.
@@ -283,6 +285,12 @@ fn value(o: &OrderReq) -> u128 {
 
 fn status_idx(v: &[OrderStatus]) -> u32 {
     u32::try_from(v.len()).unwrap_or(u32::MAX)
+}
+
+/// The family `user` is in, or nobody.
+fn family_of(families: &[Vec<User>], user: User) -> &[User] {
+    let f = families.iter().find(|f| f.contains(&user));
+    f.map_or(&[], Vec::as_slice)
 }
 
 impl Engine {
@@ -392,6 +400,7 @@ impl<H: AccountHook> Engine<H> {
             ro: ReduceOnly::default(),
             waiting: WaitingOrders::default(),
             own_order: false,
+            families: Vec::new(),
             clear_sz: vec![None; books.len()],
             // Sized on their own: users are not spread evenly over assets.
             accounts: Accounts::with_capacity(config.accounts, books.len(), cap.events_per_block),
@@ -1054,6 +1063,7 @@ impl<H: AccountHook> Engine<H> {
             .resting(o.side.opposite())
             .peekable();
         let mut partner_book = self.books[ix(books.1)].resting(o.side).peekable();
+        let family = family_of(&self.families, user);
         let mut left = o.sz.0;
         let mut known = true;
         while o.tif == Tif::Alo || left > 0 {
@@ -1082,7 +1092,7 @@ impl<H: AccountHook> Engine<H> {
                 own_book.next().zip(here)
             };
             let Some(((slot, n), px)) = next else { break };
-            let own = n.user == user;
+            let own = n.user == user || family.contains(&n.user);
             let take = if own { 0 } else { left.min(n.sz.0) };
             left -= take;
             cands.push(Cand {
@@ -1199,6 +1209,7 @@ impl<H: AccountHook> Engine<H> {
     /// less than what the book would fill.
     fn covered(&self, b: u32, uid: UserId, user: User, o: &OrderReq) -> Option<u64> {
         let mut budget = self.hook.budget(uid, o)?;
+        let family = family_of(&self.families, user);
         let book = &self.books[ix(b)];
         let opp = o.side.opposite();
         let mut filled = 0;
@@ -1212,7 +1223,7 @@ impl<H: AccountHook> Engine<H> {
             }
             for maker in book.queue(opp, px) {
                 // An own order is cancelled, not filled.
-                if self.config.stp && maker.user == user {
+                if self.config.stp && (maker.user == user || family.contains(&maker.user)) {
                     continue;
                 }
                 let want = maker.sz.0.min(o.sz.0 - filled);
@@ -1283,10 +1294,15 @@ impl<H: AccountHook> Engine<H> {
                 px: o.px,
                 sz: covered.map_or(o.sz, Sz),
                 stp: self.config.stp,
+                family: family_of(&self.families, user),
             },
             &mut self.out.diffs,
             &mut self.out.fills,
         );
+        if o.tif == Tif::Ioc && m.filled == 0 && m.stp_cancels > 0 {
+            // 30 of 31 such orders took two oids. A GTC one was not recorded.
+            let _ = self.take_oid(None);
+        }
         self.finish_taker(
             b,
             new,
@@ -1491,6 +1507,18 @@ impl<H: AccountHook> Engine<H> {
         let slot = self.accounts.position_slot(uid, book);
         let held = slot.and_then(|s| self.accounts.position(s));
         Some(held.map_or(0, |p| p.szi))
+    }
+
+    /// Says that `users` are the child vaults of one parent: a taker of one
+    /// cancels the resting orders of the others as it does its own.
+    pub fn add_family(&mut self, users: &[User]) {
+        self.families.push(users.to_vec());
+    }
+
+    /// The family `user` is in; empty for almost everyone.
+    #[must_use]
+    pub fn family(&self, user: User) -> &[User] {
+        family_of(&self.families, user)
     }
 
     /// Says that every position of `user` is as set, all others being 0, so

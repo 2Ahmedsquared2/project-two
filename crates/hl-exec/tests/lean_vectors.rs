@@ -72,6 +72,7 @@ fn run(ops: &[Op]) -> (Vec<(bool, u64, u64, u32)>, Vec<u64>) {
                         px: Px(px),
                         sz: Sz(sz.min(maker)),
                         stp: false,
+                        family: &[],
                     },
                     &mut d,
                     &mut f,

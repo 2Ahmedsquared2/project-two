@@ -321,6 +321,65 @@ fn a_correction_counts_oids_that_native_does_not_print() {
     assert_eq!(run(&mut e, &c).book_diffs[0].oid, 52);
 }
 
+/// An IOC left without a match after it cancelled its own order, or that of
+/// another child vault of its parent, took two oids. When the block does not
+/// tell which leg or whether a cancel took the order away, ours decides.
+#[test]
+fn an_order_without_a_match_may_have_cancelled_a_sibling_s() {
+    let no_match =
+        json!({"error":"Order could not immediately match against any resting orders. asset=0"});
+    let ioc = orders(&[order(false, "Ioc", None)], &json!("na"));
+    // The last: an order of the same side is none it could have met.
+    for (siblings, side, spent) in [
+        (json!([[A, B]]), "B", 2),
+        (json!([]), "B", 1),
+        (json!([[A, B]]), "A", 1),
+    ] {
+        let gone = json!([{"user":B,"oid":1,"coin":"BTC","px":"100.0","side":side,
+            "raw_book_diff":"remove"}]);
+        let mut e = seeded(&json!([bid(B, 1, &json!({}))]), 5);
+        let seed = json!({"height":10,"siblings":siblings.clone()});
+        let seed: AccountSeed = serde_json::from_value(seed).unwrap();
+        e.seed_accounts(&seed).unwrap();
+        let rests = statuses("order", &json!([{"resting":{"oid":50}}]));
+        let alo = orders(&[order(true, "Alo", None)], &json!("na"));
+        let mut diffs = gone.clone();
+        diffs.as_array_mut().unwrap().push(new_diff(A, 50, "1.0"));
+        let native = statuses("order", &json!([no_match]));
+        let b = block(11, &[(A, alo, rests), (A, ioc.clone(), native)], &diffs);
+        let out = run(&mut e, &b);
+        e.resync_block(&b, &out);
+        assert_eq!(e.next_oid(), 51 + spent, "{siblings} {side}");
+    }
+}
+
+#[test]
+fn a_sibling_that_is_no_address_is_an_error() {
+    let mut e = seeded(&json!([]), 5);
+    let seed: AccountSeed =
+        serde_json::from_value(json!({"height":10,"siblings":[["0x12", A]]})).unwrap();
+    assert!(e.seed_accounts(&seed).is_err());
+}
+
+/// 26 of 26 where the oids around it can tell.
+#[test]
+fn an_outcome_action_runs_after_the_cancels() {
+    let mut e = seeded(&json!([]), 5);
+    let merge = json!({"type":"userOutcome","mergeOutcome":{"outcome":7,"amount":"1"}});
+    let done = json!({"status":"ok","response":{"type":"default"}});
+    let alo = orders(&[order(true, "Alo", None)], &json!("na"));
+    let rests = statuses("order", &json!([{"resting":{"oid":5}}]));
+    let b = block(
+        11,
+        &[(A, merge, done), (A, alo, rests.clone())],
+        &json!([new_diff(A, 5, "1.0")]),
+    );
+    let out = run(&mut e, &b);
+    assert_eq!(out.results[1], ActionResult::Response(rests));
+    e.resync_block(&b, &out);
+    assert_eq!(e.next_oid(), 10);
+}
+
 /// Native prints the nearest double at 10 decimals.
 #[test]
 fn sizes_print_and_read_as_native_prints_them() {
