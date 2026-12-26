@@ -214,6 +214,29 @@ fn csv_has_one_row_per_timed_block() {
     assert_eq!(it.count(), 15);
 }
 
+/// The count under the pooled table is the smallest over the passes.
+#[test]
+fn the_matched_count_is_the_worst_pass() {
+    let (lines, blocks) = generated(3);
+    let cfg = TimingConfig {
+        passes: 5,
+        prewarm_passes: 0,
+        window_blocks: 0,
+    };
+    let mut pass = 0;
+    let mut f = || {
+        pass += 1;
+        factory(&blocks, Duration::ZERO, (pass == 3).then_some(1))()
+    };
+    let r = run_passes(&mut f, &lines, &blocks, 0, &cfg).unwrap();
+    assert_eq!(r.outputs_matched, (2, 3));
+    let text = r.summary().to_text();
+    assert!(
+        text.contains("matched 2/3 in the pass with the fewest matches"),
+        "{text}"
+    );
+}
+
 #[test]
 fn f1_timed_line_must_be_the_compared_block() {
     // Proof's side note: the line executed must be the block compared, not
