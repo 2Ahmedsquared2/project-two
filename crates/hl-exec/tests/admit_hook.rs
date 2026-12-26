@@ -161,6 +161,28 @@ fn hook_runs_once_per_admitted_leg_and_once_per_maker_fill_in_book_order() {
 }
 
 #[test]
+fn each_taker_of_a_block_reports_only_its_own_maker_fills() {
+    let mut e = engine(None, AccountRules::default());
+    let makers = [
+        req(9, Side::Ask, 50, 1, Tif::Alo),
+        req(9, Side::Ask, 51, 2, Tif::Alo),
+    ];
+    let first = [req(9, Side::Bid, 50, 1, Tif::Ioc)];
+    let second = [req(9, Side::Bid, 51, 2, Tif::Ioc)];
+    let acts = [order(A, &makers), order(B, &first), order(C, &second)];
+    e.execute_block(1, &acts);
+    let seen = e.hook().seen.iter();
+    let fills: Vec<_> = seen.filter(|s| matches!(s, Seen::MakerFill(..))).collect();
+    assert_eq!(
+        fills,
+        [
+            &Seen::MakerFill(Oid(100), Sz(1)),
+            &Seen::MakerFill(Oid(101), Sz(2)),
+        ]
+    );
+}
+
+#[test]
 fn state_refusal_still_takes_an_oid() {
     for (tif, px) in [(Tif::Gtc, 40), (Tif::Alo, 40), (Tif::Ioc, 50)] {
         let mut e = engine(Some(StateCheck::SpotBalance), AccountRules::default());

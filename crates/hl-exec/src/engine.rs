@@ -61,9 +61,11 @@ pub struct FxHasher(u64);
 const K: u64 = 0x517c_c1b7_2722_0a95;
 
 impl Hasher for FxHasher {
+    #[inline]
     fn finish(&self) -> u64 {
         self.0
     }
+    #[inline]
     fn write(&mut self, bytes: &[u8]) {
         // Fixed-size reads: a copy of a length known only at run time is a
         // call to memcpy, three of them for one 20-byte address.
@@ -79,17 +81,21 @@ impl Hasher for FxHasher {
             self.write_u64(u64::from_le_bytes(b));
         }
     }
+    #[inline]
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
     }
+    #[inline]
     fn write_u32(&mut self, i: u32) {
         self.write_u64(u64::from(i));
     }
+    #[inline]
     fn write_u128(&mut self, i: u128) {
         // Truncations are intended: the two halves.
         self.write_u64((i & u128::from(u64::MAX)).try_into().unwrap_or(0));
         self.write_u64((i >> 64).try_into().unwrap_or(0));
     }
+    #[inline]
     fn write_usize(&mut self, i: usize) {
         self.write_u64(u64::try_from(i).unwrap_or(u64::MAX));
     }
@@ -194,14 +200,6 @@ pub struct Engine<H = Rules> {
 
 type CloidKey = (u32, User, Cloid);
 
-/// The signer of an action, with its account id looked up once per action.
-/// No id only when the user table is full.
-#[derive(Clone, Copy, Debug)]
-struct Signer {
-    user: User,
-    uid: Option<UserId>,
-}
-
 /// Why an order leg does not reach a book.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NotAdmitted {
@@ -211,12 +209,14 @@ enum NotAdmitted {
     Unsupported,
 }
 
+#[inline]
 fn ix(b: u32) -> usize {
     usize::try_from(b).unwrap_or(usize::MAX)
 }
 
 /// Native in-block class of an action: 0 sends no GTC/IOC leg, 1 cancel,
 /// 2 sends a GTC, IOC or other (trigger) leg.
+#[inline]
 fn exec_class(a: &UserAction<'_>) -> u8 {
     let taker = |t: Tif| !matches!(t, Tif::Alo);
     match *a {
@@ -230,10 +230,12 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
 }
 
 /// Limit price times size, in ticks times lots. Two `u64` factors fit.
+#[inline]
 fn value(o: &OrderReq) -> u128 {
     u128::from(o.px.0) * u128::from(o.sz.0)
 }
 
+#[inline]
 fn status_idx(v: &[OrderStatus]) -> u32 {
     u32::try_from(v.len()).unwrap_or(u32::MAX)
 }
@@ -310,6 +312,7 @@ impl Engine {
             });
         }
         e.block_start_oid = e.next_oid;
+        e.accounts.reserve_users();
         Ok(e)
     }
 }
@@ -561,9 +564,9 @@ impl<H: AccountHook> Engine<H> {
         {
             match *a {
                 UserAction::Order { user, orders } => {
-                    let who = self.signer(user);
+                    let uid = self.accounts.user_id(user).ok();
                     for o in orders {
-                        let s = self.place(who, o, block_time_ms);
+                        let s = self.place(user, uid, o, block_time_ms);
                         self.push_status(s);
                     }
                 }
@@ -574,9 +577,8 @@ impl<H: AccountHook> Engine<H> {
                     }
                 }
                 UserAction::Modify { user, modifies } => {
-                    let who = self.signer(user);
                     for m in modifies {
-                        let s = self.modify(who, m, block_time_ms);
+                        let s = self.modify(user, m, block_time_ms);
                         self.push_status(s);
                     }
                 }
@@ -635,14 +637,14 @@ impl<H: AccountHook> Engine<H> {
 
     /// The checks that need only the order itself: its book's index, or why
     /// it never gets there. Changes nothing.
-    fn admit(&self, o: &OrderReq) -> Result<u32, NotAdmitted> {
+    fn admit(o: &OrderReq, book: Option<u32>) -> Result<u32, NotAdmitted> {
         if let Some(r) = o.pre_reject {
             return Err(NotAdmitted::Refused(r));
         }
         if o.reduce_only || o.tif == Tif::Other {
             return Err(NotAdmitted::Unsupported);
         }
-        let Some(&b) = self.by_asset.get(&o.asset) else {
+        let Some(b) = book else {
             return Err(NotAdmitted::Unsupported);
         };
         if o.sz.0 == 0 {
@@ -654,16 +656,12 @@ impl<H: AccountHook> Engine<H> {
         Ok(b)
     }
 
-    fn signer(&mut self, user: User) -> Signer {
-        Signer {
-            user,
-            uid: self.accounts.user_id(user).ok(),
-        }
-    }
-
-    fn place(&mut self, who: Signer, o: &OrderReq, now: u64) -> OrderStatus {
-        let admitted = self.admit(o);
-        self.place_admitted(who, o, now, admitted)
+    /// `uid` is `user`'s account id, `None` only when the user table is full.
+    /// The two are separate arguments because one struct of both goes through
+    /// memory at every call, which the block bench shows.
+    fn place(&mut self, user: User, uid: Option<UserId>, o: &OrderReq, now: u64) -> OrderStatus {
+        let admitted = Self::admit(o, self.by_asset.get(&o.asset).copied());
+        self.place_admitted(user, uid, o, now, admitted)
     }
 
     /// The checks that need account state, in the order the rules config
@@ -671,11 +669,11 @@ impl<H: AccountHook> Engine<H> {
     /// a modify has already cancelled its old order.
     fn admit_state(
         &mut self,
-        who: Signer,
+        uid: Option<UserId>,
         book: u32,
         o: &OrderReq,
     ) -> Result<OwnerTag, OrderStatus> {
-        let uid = who.uid.ok_or(OrderStatus::Unsupported)?;
+        let uid = uid.ok_or(OrderStatus::Unsupported)?;
         let leg = StateLeg {
             uid,
             book,
@@ -693,7 +691,8 @@ impl<H: AccountHook> Engine<H> {
     /// Place a leg given what [`Engine::admit`] said about it.
     fn place_admitted(
         &mut self,
-        who: Signer,
+        user: User,
+        uid: Option<UserId>,
         o: &OrderReq,
         now: u64,
         admitted: Result<u32, NotAdmitted>,
@@ -720,8 +719,7 @@ impl<H: AccountHook> Engine<H> {
         if self.oids.contains_key(&oid) {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
-        let user = who.user;
-        let tag = match self.admit_state(who, b, o) {
+        let tag = match self.admit_state(uid, b, o) {
             Ok(t) => t,
             Err(s) => return s,
         };
@@ -879,30 +877,30 @@ impl<H: AccountHook> Engine<H> {
             let n = self.books[ix(b)].raw_node(slot);
             if let Some(c) = n.cloid {
                 let k = (b, user, c);
-                if self.cloids.get(&k) == Some(&oid) {
-                    self.cloids.remove(&k);
-                    self.cloid_journal.push((k, Some(oid)));
+                match self.cloids.remove(&k) {
+                    Some(o) if o == oid => self.cloid_journal.push((k, Some(oid))),
+                    // A newer order has the cloid: put it back.
+                    Some(newer) => {
+                        self.cloids.insert(k, newer);
+                    }
+                    None => {}
                 }
             }
         }
     }
 
-    /// `asset` restricts the target to that asset's book; a cloid is
-    /// looked up in that book's index (no asset: no cloid lookup).
-    fn resolve(&self, user: User, asset: Option<Asset>, r: OrderRef) -> Option<(u32, u32)> {
+    /// `in_book` restricts the target to that book; a cloid is looked up in
+    /// that book's index (no book: no cloid lookup).
+    fn resolve(&self, user: User, in_book: Option<u32>, r: OrderRef) -> Option<(u32, u32)> {
         let oid = match r {
             OrderRef::Oid(o) => o,
-            OrderRef::Cloid(c) => {
-                let b = *self.by_asset.get(&asset?)?;
-                *self.cloids.get(&(b, user, c))?
-            }
+            OrderRef::Cloid(c) => *self.cloids.get(&(in_book?, user, c))?,
         };
         let (b, slot) = *self.oids.get(&oid)?;
-        let book = &self.books[ix(b)];
-        if asset.is_some_and(|a| a != book.asset()) {
+        if in_book.is_some_and(|i| i != b) {
             return None;
         }
-        (book.node(slot)?.user == user).then_some((b, slot))
+        (self.books[ix(b)].node(slot)?.user == user).then_some((b, slot))
     }
 
     fn remove_resting(&mut self, b: u32, slot: u32) {
@@ -916,10 +914,10 @@ impl<H: AccountHook> Engine<H> {
     }
 
     fn cancel(&mut self, user: User, c: &CancelReq) -> OrderStatus {
-        if !self.by_asset.contains_key(&c.asset) {
+        let Some(&book) = self.by_asset.get(&c.asset) else {
             return OrderStatus::Unsupported;
-        }
-        match self.resolve(user, Some(c.asset), c.target) {
+        };
+        match self.resolve(user, Some(book), c.target) {
             Some((b, slot)) => {
                 self.remove_resting(b, slot);
                 OrderStatus::Cancelled
@@ -944,22 +942,24 @@ impl<H: AccountHook> Engine<H> {
     ///   order would increase the position is a guess. Known gap: a modify
     ///   that changes the reduce-only flag is refused and the old order stays
     ///   (proven, 37 / 1), but the engine does not store that flag.
-    fn modify(&mut self, who: Signer, m: &ModifyReq, now: u64) -> OrderStatus {
-        if !self.by_asset.contains_key(&m.order.asset) {
+    fn modify(&mut self, user: User, m: &ModifyReq, now: u64) -> OrderStatus {
+        let Some(&book) = self.by_asset.get(&m.order.asset) else {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Unsupported;
-        }
+        };
         // A modify by cloid looks in the replacement's book.
-        let asset = matches!(m.target, OrderRef::Cloid(_)).then_some(m.order.asset);
-        let Some((b, slot)) = self.resolve(who.user, asset, m.target) else {
+        let look_in = matches!(m.target, OrderRef::Cloid(_)).then_some(book);
+        let Some((b, slot)) = self.resolve(user, look_in, m.target) else {
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Rejected(RejectReason::ModifyUnknownOrder);
         };
-        let admitted = self.admit(&m.order);
+        // The order it replaces is the signer's own, so it carries their id.
+        let uid = Some(self.books[ix(b)].raw_node(slot).uid);
+        let admitted = Self::admit(&m.order, Some(book));
         if !matches!(admitted, Err(NotAdmitted::Refused(_))) {
             self.remove_resting(b, slot);
         }
-        self.place_admitted(who, &m.order, now, admitted)
+        self.place_admitted(user, uid, &m.order, now, admitted)
     }
 
     /// Undo the last block's book changes and apply `native` (the block's

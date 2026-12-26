@@ -80,7 +80,7 @@ pub enum RoOversize {
     Refuse,
 }
 
-/// The price the 95 % band is measured from.
+/// The price the price band is measured from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BandRef {
     /// The oracle price.
@@ -408,6 +408,7 @@ impl Keyed for SpotCell {
     }
 }
 
+#[inline]
 fn ix(i: u32) -> usize {
     usize::try_from(i).unwrap_or(usize::MAX)
 }
@@ -681,6 +682,7 @@ impl Accounts {
     ///
     /// # Errors
     /// [`AcctError::Full`] at `u32::MAX - 1` users.
+    #[inline]
     pub fn user_id(&mut self, addr: User) -> Result<UserId, AcctError> {
         if let Some(&id) = self.ids.get(&addr) {
             return Ok(UserId(id));
@@ -692,6 +694,14 @@ impl Accounts {
         self.users.cells.push(UserAcct::default());
         self.ids.insert(addr, id);
         Ok(UserId(id))
+    }
+
+    /// Make room for as many new users as there are now. Growing the table
+    /// at mainnet's size takes milliseconds, so a loader does it, not a block.
+    pub fn reserve_users(&mut self) {
+        let n = self.users.cells.len();
+        self.ids.reserve(n);
+        self.users.cells.reserve(n);
     }
 
     /// The id of an address already seen.
