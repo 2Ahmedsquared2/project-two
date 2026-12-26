@@ -223,13 +223,27 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
     let taker = |t: Tif| !matches!(t, Tif::Alo);
     match *a {
         UserAction::Cancel { .. } => 1,
-        UserAction::Slice { .. } => 2,
         UserAction::Order { orders, .. } => u8::from(orders.iter().any(|o| taker(o.tif))) * 2,
         UserAction::Modify { modifies, .. } => {
             u8::from(modifies.iter().any(|m| taker(m.order.tif))) * 2
         }
+        UserAction::Slice { .. }
+        | UserAction::SpendOids { .. }
+        | UserAction::ReferencePrices(_)
+        | UserAction::Noop
+        | UserAction::Unsupported(_) => rare_class(a),
+    }
+}
+
+/// [`exec_class`] of what is not a user's order, modify or cancel. Out of
+/// line: the class is asked three times per action.
+#[cold]
+#[inline(never)]
+fn rare_class(a: &UserAction<'_>) -> u8 {
+    match *a {
+        UserAction::Slice { .. } => 2,
         UserAction::SpendOids { taker, .. } => u8::from(taker) * 2,
-        UserAction::ReferencePrices(_) | UserAction::Noop | UserAction::Unsupported(_) => 0,
+        _ => 0,
     }
 }
 
@@ -373,6 +387,8 @@ impl<H: AccountHook> Engine<H> {
     }
 
     /// The minimum value's answer for an order that would rest; `None`: rest it.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn too_small_to_rest(&self, b: u32, o: &OrderReq) -> Option<OrderStatus> {
         let rule = self.min_value[ix(b)]?;
         if value(o) >= rule.limit {
@@ -580,16 +596,7 @@ impl<H: AccountHook> Engine<H> {
                         self.push_status(s);
                     }
                 }
-                UserAction::Slice { user, order } => {
-                    let uid = self.accounts.user_id(user).ok();
-                    let b = self.by_asset.get(&order.asset).map(|&b| ix(b));
-                    let clear = b.and_then(|b| self.clear_sz[b].replace(Sz(0)));
-                    let s = self.place(user, uid, order, block_time_ms);
-                    if let Some(b) = b {
-                        self.clear_sz[b] = clear;
-                    }
-                    self.push_status(s);
-                }
+                UserAction::Slice { user, order } => self.slice(user, order, block_time_ms),
                 UserAction::Cancel { user, cancels } => {
                     for c in cancels {
                         let s = self.cancel(user, c);
@@ -630,6 +637,20 @@ impl<H: AccountHook> Engine<H> {
             unsupported,
             expired: false,
         }
+    }
+
+    /// A TWAP's slice: an order without a minimum value. Out of line, so
+    /// that [`Engine::place`] stays inlined where all other orders come from.
+    #[inline(never)]
+    fn slice(&mut self, user: User, order: &OrderReq, now: u64) {
+        let uid = self.accounts.user_id(user).ok();
+        let b = self.by_asset.get(&order.asset).map(|&b| ix(b));
+        let clear = b.and_then(|b| self.clear_sz[b].replace(Sz(0)));
+        let s = self.place(user, uid, order, now);
+        if let Some(b) = b {
+            self.clear_sz[b] = clear;
+        }
+        self.push_status(s);
     }
 
     fn push_status(&mut self, s: OrderStatus) {
@@ -685,6 +706,8 @@ impl<H: AccountHook> Engine<H> {
     /// `uid` is `user`'s account id, `None` only when the user table is full.
     /// The two are separate arguments because one struct of both goes through
     /// memory at every call, which the block bench shows.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn place(&mut self, user: User, uid: Option<UserId>, o: &OrderReq, now: u64) -> OrderStatus {
         let admitted = Self::admit(o, self.by_asset.get(&o.asset).copied());
         self.place_admitted(user, uid, o, now, admitted)
@@ -745,25 +768,60 @@ impl<H: AccountHook> Engine<H> {
         if self.oids.contains_key(&oid) {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
-        let room = if o.reduce_only {
-            let room = uid.and_then(|uid| self.room(uid, b, o.side));
-            if room.is_none() {
-                return OrderStatus::Unsupported;
-            }
-            room
-        } else {
-            None
+        if o.reduce_only {
+            return self.place_reduce_only(user, uid, b, oid, o, now);
+        }
+        match self.admit_state(uid, b, o) {
+            Ok(tag) => self.place_sized(user, tag, b, oid, o, now, None),
+            Err(s) => s,
+        }
+    }
+
+    /// A reduce-only order, cut to what there is to reduce. Out of line:
+    /// the other orders do not pay for the copy and the lookups.
+    #[inline(never)]
+    fn place_reduce_only(
+        &mut self,
+        user: User,
+        uid: Option<UserId>,
+        b: u32,
+        oid: Oid,
+        o: &OrderReq,
+        now: u64,
+    ) -> OrderStatus {
+        let Some(room) = uid.and_then(|uid| self.room(uid, b, o.side)) else {
+            return OrderStatus::Unsupported;
         };
         let tag = match self.admit_state(uid, b, o) {
             Ok(t) => t,
             Err(s) => return s,
         };
-        let whole = room.is_some_and(|r| o.sz.0 >= r);
         let cut = OrderReq {
-            sz: Sz(room.map_or(o.sz.0, |r| r.min(o.sz.0))),
+            sz: Sz(room.min(o.sz.0)),
             ..*o
         };
-        let o = &cut;
+        let s = self.place_sized(user, tag, b, oid, &cut, now, Some(room));
+        if o.tif == Tif::Alo {
+            self.trim(tag.uid, b);
+        }
+        s
+    }
+
+    /// Place an order whose size is final. `room`: what a reduce-only order
+    /// could take off the position, `None` for any other order. Inlined in
+    /// both callers, so that `None` costs nothing.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments, clippy::inline_always)]
+    fn place_sized(
+        &mut self,
+        user: User,
+        tag: OwnerTag,
+        b: u32,
+        oid: Oid,
+        o: &OrderReq,
+        now: u64,
+        room: Option<u64>,
+    ) -> OrderStatus {
         let new = NewOrder {
             oid,
             user,
@@ -775,36 +833,35 @@ impl<H: AccountHook> Engine<H> {
             prio: o.priority,
         };
         if o.tif == Tif::Alo {
-            let s = self.place_alo(b, new, tag, o, whole);
-            if o.reduce_only {
-                self.trim(tag.uid, b);
-            }
-            return s;
+            self.place_alo(b, new, tag, o, room)
+        } else {
+            self.place_taker(b, new, tag, o, room)
         }
-        self.place_taker(b, new, tag, o, whole)
     }
 
-    /// A GTC or IOC order. `whole`: it is reduce-only and takes all there is
-    /// to reduce, so it has no minimum value when it rests.
+    /// A GTC or IOC order. One that takes all of its `room` has no minimum
+    /// value when it rests.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn place_taker(
         &mut self,
         b: u32,
         new: NewOrder,
         tag: OwnerTag,
         o: &OrderReq,
-        whole: bool,
+        room: Option<u64>,
     ) -> OrderStatus {
         let NewOrder { oid, user, .. } = new;
         let book = &self.books[ix(b)];
         let crosses = book.crossing(o.side, o.px).is_some();
-        if o.reduce_only && o.sz.0 == 0 && (crosses || o.tif == Tif::Gtc) {
+        if room == Some(0) && (crosses || o.tif == Tif::Gtc) {
             return OrderStatus::Rejected(RejectReason::ReduceOnlyIncrease);
         }
         if crosses {
             if let Some(u) = self.too_small_to_take(b, o) {
                 return OrderStatus::Undecided(u);
             }
-        } else if o.tif == Tif::Gtc && !whole {
+        } else if o.tif == Tif::Gtc && room != Some(o.sz.0) {
             if let Some(s) = self.too_small_to_rest(b, o) {
                 return s;
             }
@@ -827,7 +884,10 @@ impl<H: AccountHook> Engine<H> {
             &mut self.out.diffs,
             &mut self.out.fills,
         );
-        let moved = self.move_positions(b, f0);
+        // Out of line and only when some positions are known: most orders
+        // have nothing to move or trim.
+        let track = !self.ro.idle();
+        let moved = !track || self.move_positions(b, f0);
         self.settle_makers(d0, f0);
         let book = &mut self.books[ix(b)];
         let mut rested = Sz(0);
@@ -845,7 +905,7 @@ impl<H: AccountHook> Engine<H> {
                             insert_before: None,
                         },
                     ));
-                    self.index_rest(b, slot, user, o.cloid, oid);
+                    self.index_rest(b, slot, user, o.cloid, oid, tag.reduce_only);
                     rested = Sz(m.remaining);
                 }
                 // Room was checked and the book is never crossed after matching.
@@ -855,7 +915,9 @@ impl<H: AccountHook> Engine<H> {
         if o.tif == Tif::Ioc && m.filled == 0 {
             return OrderStatus::Rejected(RejectReason::IocNoMatch);
         }
-        self.trim_after(b, f0, tag.uid);
+        if track {
+            self.trim_after(b, f0, tag.uid);
+        }
         if !moved {
             return OrderStatus::Unsupported;
         }
@@ -869,6 +931,7 @@ impl<H: AccountHook> Engine<H> {
 
     /// How much a reduce-only order on `side` can take off the position;
     /// `None` when the account's positions are not known.
+    #[inline(never)]
     fn room(&self, uid: UserId, b: u32, side: Side) -> Option<u64> {
         if !self.ro.knows(uid) {
             return None;
@@ -888,10 +951,8 @@ impl<H: AccountHook> Engine<H> {
     /// resting reduce-only order filled for more than its owner's position
     /// (native does something else then, not understood), or a number does
     /// not fit.
+    #[inline(never)]
     fn move_positions(&mut self, b: u32, f0: usize) -> bool {
-        if self.ro.idle() {
-            return true;
-        }
         let mut ok = true;
         for i in f0..self.out.fills.len() {
             let f = self.out.fills[i];
@@ -928,10 +989,8 @@ impl<H: AccountHook> Engine<H> {
 
     /// Trims the accounts whose positions the fills from `f0` on moved: the
     /// makers in the order they were hit, then the taker.
+    #[inline(never)]
     fn trim_after(&mut self, b: u32, f0: usize, taker: UserId) {
-        if self.ro.idle() {
-            return;
-        }
         for i in f0..self.out.fills.len() {
             if let Some(uid) = self.accounts.lookup(&self.out.fills[i].maker_user) {
                 self.trim(uid, b);
@@ -1020,6 +1079,8 @@ impl<H: AccountHook> Engine<H> {
     }
 
     /// After a taker's run: its diffs start at `d0`, its fills at `f0`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn settle_makers(&mut self, d0: usize, f0: usize) {
         // Drop index entries of makers that left the book.
         for i in d0..self.out.diffs.len() {
@@ -1033,13 +1094,15 @@ impl<H: AccountHook> Engine<H> {
         }
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn place_alo(
         &mut self,
         b: u32,
         new: NewOrder,
         tag: OwnerTag,
         o: &OrderReq,
-        whole: bool,
+        room: Option<u64>,
     ) -> OrderStatus {
         let oid = new.oid;
         let book = &self.books[ix(b)];
@@ -1049,20 +1112,22 @@ impl<H: AccountHook> Engine<H> {
                 ask: book.best(Side::Ask),
             });
         }
-        if o.reduce_only && o.sz.0 == 0 {
+        if room == Some(0) {
             return OrderStatus::Rejected(RejectReason::ReduceOnlyIncrease);
         }
-        if let Some(s) = self.too_small_to_rest(b, o).filter(|_| !whole) {
-            return s;
+        if room != Some(o.sz.0) {
+            if let Some(s) = self.too_small_to_rest(b, o) {
+                return s;
+            }
         }
         let book = &mut self.books[ix(b)];
-        let anchor = book.priority_anchor(
-            o.side,
-            o.px,
-            o.priority,
-            new.t_ms,
-            self.config.alo_priority_window_ms,
-        );
+        // Most orders have no priority: no call for them.
+        let anchor = if o.priority == 0 {
+            None
+        } else {
+            let window = self.config.alo_priority_window_ms;
+            book.priority_anchor(o.side, o.px, o.priority, new.t_ms, window)
+        };
         match book.rest_tagged(new, tag, anchor) {
             Ok(slot) => {
                 let before = anchor.map(|a| book.raw_node(a).oid);
@@ -1073,7 +1138,7 @@ impl<H: AccountHook> Engine<H> {
                         insert_before: before,
                     },
                 ));
-                self.index_rest(b, slot, new.user, o.cloid, oid);
+                self.index_rest(b, slot, new.user, o.cloid, oid, tag.reduce_only);
                 OrderStatus::Placed {
                     oid,
                     filled: Sz(0),
@@ -1085,11 +1150,22 @@ impl<H: AccountHook> Engine<H> {
         }
     }
 
-    fn index_rest(&mut self, b: u32, slot: u32, user: User, cloid: Option<Cloid>, oid: Oid) {
+    /// `reduce_only` is the order's flag: its owner tag has it at hand.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    #[allow(clippy::too_many_arguments)]
+    fn index_rest(
+        &mut self,
+        b: u32,
+        slot: u32,
+        user: User,
+        cloid: Option<Cloid>,
+        oid: Oid,
+        reduce_only: bool,
+    ) {
         self.oids.insert(oid, (b, slot));
-        let n = self.books[ix(b)].raw_node(slot);
-        if n.reduce_only {
-            self.ro.add(n.uid, b, n.side, oid);
+        if reduce_only {
+            self.track_reduce_only(b, slot, true);
         }
         if let Some(c) = cloid {
             let k = (b, user, c);
@@ -1098,13 +1174,26 @@ impl<H: AccountHook> Engine<H> {
         }
     }
 
+    /// Notes that the reduce-only order in `slot` rests, or has left. Out of
+    /// line: few orders are reduce-only.
+    #[inline(never)]
+    fn track_reduce_only(&mut self, b: u32, slot: u32, rests: bool) {
+        let n = self.books[ix(b)].raw_node(slot);
+        if rests {
+            self.ro.add(n.uid, b, n.side, n.oid);
+        } else {
+            self.ro.remove(n.uid, b, n.side, n.oid);
+        }
+    }
+
     fn unindex(&mut self, oid: Oid, user: User) {
         if let Some((b, slot)) = self.oids.remove(&oid) {
             let n = self.books[ix(b)].raw_node(slot);
-            if n.reduce_only {
-                self.ro.remove(n.uid, b, n.side, oid);
+            let (reduce_only, cloid) = (n.reduce_only, n.cloid);
+            if reduce_only {
+                self.track_reduce_only(b, slot, false);
             }
-            if let Some(c) = n.cloid {
+            if let Some(c) = cloid {
                 let k = (b, user, c);
                 match self.cloids.remove(&k) {
                     Some(o) if o == oid => self.cloid_journal.push((k, Some(oid))),
@@ -1363,7 +1452,7 @@ impl<H: AccountHook> Engine<H> {
                             anchor,
                         )
                         .map_err(|e| ResyncError::Book(i, d.oid, e))?;
-                    self.index_rest(b, slot, d.user, d.cloid, d.oid);
+                    self.index_rest(b, slot, d.user, d.cloid, d.oid, tag.reduce_only);
                     self.priority_unknown += u64::from(d.prio.is_none());
                     self.next_oid = self.next_oid.max(after);
                 }
