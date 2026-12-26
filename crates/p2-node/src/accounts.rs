@@ -26,6 +26,9 @@ pub struct AccountSeed {
     /// `(user, coin, lots)`, long above 0.
     #[serde(default)]
     pub positions: Vec<(String, String, i64)>,
+    /// `(sub-account, master)`.
+    #[serde(default)]
+    pub masters: Vec<(String, String)>,
     /// Running TWAPs.
     #[serde(default)]
     pub twaps: Vec<crate::twap::TwapSeed>,

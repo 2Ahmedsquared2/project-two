@@ -138,6 +138,14 @@ pub enum UserAction<'a> {
         /// Legs.
         orders: &'a [OrderReq],
     },
+    /// An `order` and the triggers attached to it. When the first leg is not
+    /// placed, native answers with that alone and the others never exist.
+    Group {
+        /// Signer.
+        user: User,
+        /// The order, then its triggers.
+        orders: &'a [OrderReq],
+    },
     /// One order native sends itself, a TWAP's slice. It takes an oid like
     /// any other; the minimum value of orders does not apply.
     Slice {

@@ -226,7 +226,9 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
     match *a {
         UserAction::Cancel { .. } => 1,
         UserAction::Slice { .. } => 2,
-        UserAction::Order { orders, .. } => u8::from(orders.iter().any(|o| taker(o.tif))) * 2,
+        UserAction::Order { orders, .. } | UserAction::Group { orders, .. } => {
+            u8::from(orders.iter().any(|o| taker(o.tif))) * 2
+        }
         UserAction::Modify { modifies, .. } => {
             u8::from(modifies.iter().any(|m| taker(m.order.tif))) * 2
         }
@@ -548,7 +550,7 @@ impl<H: AccountHook> Engine<H> {
         if expires_after.is_some_and(|ea| ea < block_time_ms) {
             // No leg takes an oid, so every hint is a mismatch.
             match *a {
-                UserAction::Order { orders, .. } => {
+                UserAction::Order { orders, .. } | UserAction::Group { orders, .. } => {
                     for o in orders {
                         self.no_oid(o.oid_hint);
                     }
@@ -579,6 +581,16 @@ impl<H: AccountHook> Engine<H> {
                     for o in orders {
                         let s = self.place(who, o, block_time_ms);
                         self.push_status(s);
+                    }
+                }
+                UserAction::Group { user, orders } => {
+                    let who = self.signer(user);
+                    for o in orders {
+                        let s = self.place(who, o, block_time_ms);
+                        self.push_status(s);
+                        if !matches!(s, OrderStatus::Placed { .. } | OrderStatus::Waiting { .. }) {
+                            break;
+                        }
                     }
                 }
                 UserAction::Slice { user, order } => {
