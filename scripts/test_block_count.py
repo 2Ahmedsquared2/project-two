@@ -70,7 +70,7 @@ class BlockerTest(unittest.TestCase):
     def test_shapes(self):
         trig = {"trigger": {"isMarket": True, "triggerPx": "1", "tpsl": "tp"}}
         for want, act, extra in (
-            ("shape:vault", order(leg()), {"vaultAddress": U2}),
+            ("shape:vault", order(leg()), {"vaultAddress": U2, "user": U2}),
             ("shape:user-null", order(leg()), {"user": None}),
             ("builder-approval-unknown", order(leg(), builder={"b": U2, "f": 1}), {}),
             ("shape:tpsl-grouping", {**order(leg()), "grouping": "normalTpsl"}, {}),
@@ -80,6 +80,15 @@ class BlockerTest(unittest.TestCase):
         ):
             self.assertEqual(keys((act, stat(REST), extra)), {want}, want)
         self.assertEqual(keys(({**order(leg()), "grouping": {"p": 3}}, stat(REST))), set())
+
+    def test_forms_the_engine_has_no_answer_for(self):
+        self.assertEqual(keys((order(leg()), stat(REST), {"vaultAddress": U2, "user": U1})), {"shape:vault", "shape:vault-user"})
+        self.assertEqual(keys((order(leg()), stat(REST), {"vaultAddress": "0xAB", "user": "0xab"})), {"shape:vault"})
+        for grouping in ({"p": 3, "q": 1}, {"p": "3"}, {"p": -1}, {"p": True}, {"p": 2**64}):
+            self.assertEqual(keys(({**order(leg()), "grouping": grouping}, stat(REST))), {"shape:tpsl-grouping"}, grouping)
+        text = "Error placing new order during modify: Order could not immediately match against any resting orders."
+        self.assertEqual(keys((modify(leg()), err(text))), {"modify:no-match"})
+        self.assertEqual(keys((batch(leg()), stat({"error": text}))), {"modify:no-match"})
 
     def test_legs_of_modify_and_batch_modify_are_read(self):
         m = {"oid": 1, "order": leg(r=True)}
@@ -218,10 +227,33 @@ class MinValueTest(LegCase):
             self.check(order(leg(s="0.05")), stat({"error": text}), set())
         self.check(order(leg(s="0.05"), builder={"b": U2, "f": 1}), err("Action already expired"), set())
 
-    def test_refused_gtc_that_may_have_crossed_is_counted_apart(self):
-        for tif, want in ((GTC, True), (ALO, False)):
-            s = bc.scan_block(block((order(leg(s="0.05", t=tif)), stat(MV))), bc.rs.ValueRule(META))
-            self.assertEqual(s.gtc_refused, want)
+
+class UnsettledTest(unittest.TestCase):
+    """What the recorded answer cannot settle is named, apart from the blockers."""
+
+    def check(self, act, answer, want, before=()):
+        s = bc.scan_block(block(*before, (act, answer)), bc.rs.ValueRule(META))
+        self.assertEqual(s.unsettled, want, act)
+
+    def test_an_asset_that_is_not_in_the_meta_answers(self):
+        self.check(order(leg(a=9)), stat(REST), {"unknown-asset"})
+        self.check({"type": "cancel", "cancels": [{"a": 1, "o": 5}, {"a": 9, "o": 5}]}, stat("success", "success"), {"unknown-asset"})
+        self.check({"type": "cancelByCloid", "cancels": [{"asset": 9, "cloid": "0x1"}]}, stat("success"), {"unknown-asset"})
+        self.check({"type": "cancel", "cancels": [{"a": 1, "o": 5}]}, stat("success"), set())
+
+    def test_a_refused_gtc_may_have_crossed(self):
+        for tif, want in ((GTC, {"gtc-refused-value"}), (ALO, set())):
+            self.check(order(leg(s="0.05", t=tif)), stat(MV), want)
+
+    def test_the_answer_to_a_single_modify_hides_whether_it_crossed(self):
+        ref = [(prices("1", "100"), DEFAULT)]
+        # Worth 12 at its limit; at the reference price 6: undecided if it crossed.
+        self.check(modify(leg(p="200", s="0.06")), DEFAULT, {"modify-may-cross"}, ref)
+        self.check(modify(leg(s="0.15")), DEFAULT, {"modify-may-cross"})
+        self.check(modify(leg(s="0.15")), DEFAULT, set(), ref)
+        self.check(modify(leg(p="200", s="0.06", t=ALO)), DEFAULT, set(), ref)
+        self.check(batch(leg(p="200", s="0.06")), stat(REST), set(), ref)
+        self.check(modify(leg(p="200", s="0.06")), err("Cannot modify canceled or filled order"), set(), ref)
 
 
 class EngineNamesTest(unittest.TestCase):
@@ -293,7 +325,7 @@ class CountCommandTest(FileCase):
     def blocks(self):
         bad = {"error": "Cannot trade token xyz:ABC at 12.5"}
         return [
-            block((order(leg()), stat(REST), {"vaultAddress": U2}), height=1),
+            block((order(leg()), stat(REST), {"vaultAddress": U2, "user": U2}), height=1),
             block((order(leg(), leg()), stat(bad, bad)), height=2),
             block(({"type": "foo"}, DEFAULT), height=3),
         ]
@@ -315,10 +347,19 @@ class CountCommandTest(FileCase):
         self.assertEqual(first, self.count(path, "--json", js))
         with open(js) as f:
             self.assertEqual(json.load(f), [
-                {"height": 1, "blockers": ["shape:vault"]},
-                {"height": 2, "blockers": ["ref:other"]},
-                {"height": 3, "blockers": ["act:foo"]},
+                {"height": 1, "blockers": ["shape:vault"], "unsettled": []},
+                {"height": 2, "blockers": ["ref:other"], "unsettled": []},
+                {"height": 3, "blockers": ["act:foo"], "unsettled": []},
             ])
+
+    def test_json_and_report_have_the_cases_that_cannot_be_settled(self):
+        js = os.path.join(self.dir.name, "sets.json")
+        path = self.write([block((order(leg(s="0.05"), leg(a=9)), stat(MV, REST)), height=5),
+                           block((modify(leg(s="0.15")), DEFAULT), height=6)])
+        out = self.count(path, "--json", js)[1]
+        with open(js) as f:
+            self.assertEqual([b["unsettled"] for b in json.load(f)], [["gtc-refused-value", "unknown-asset"], ["modify-may-cross"]])
+        self.assertRegex(out, r"(?m)^ +1  a single modify")
 
     def test_handled_option_replaces_the_set(self):
         path = self.write(self.blocks())
@@ -361,7 +402,7 @@ class TypesCommandTest(FileCase):
     def test_only_blocker_counts(self):
         foo, bar = ({"type": "foo"}, DEFAULT), ({"type": "bar", "x": 1}, DEFAULT)
         reduce = (order(leg(r=True)), stat(REST))
-        vault = (order(leg()), stat(REST), {"vaultAddress": U2})
+        vault = (order(leg()), stat(REST), {"vaultAddress": U2, "user": U2})
         c = self.census([block(foo, foo, vault), block(foo, reduce), block(foo, bar)])
         t = c.types["foo"]
         self.assertEqual((t.actions, t.blocks, t.only_type, t.only_today), (4, 3, 2, 1))
