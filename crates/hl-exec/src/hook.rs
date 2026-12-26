@@ -209,10 +209,16 @@ impl AccountHook for Rules {
             return;
         };
         m.traded(fill.asset, fill.px.0);
-        let buys = fill.taker_side == Side::Bid;
-        for (uid, buy) in [(taker, buys), (maker, !buys)] {
+        if fill.maker_asset != fill.asset {
+            m.traded(fill.maker_asset, fill.maker_px.0);
+        }
+        let sides = [
+            (taker, fill.asset, fill.taker_side, fill.px),
+            (maker, fill.maker_asset, fill.maker_side(), fill.maker_px),
+        ];
+        for (uid, asset, side, px) in sides {
             if let Some(uid) = uid {
-                m.fill(uid.0, fill.asset, buy, fill.px.0, fill.sz.0, 0);
+                m.fill(uid.0, asset, side == Side::Bid, px.0, fill.sz.0, 0);
             }
         }
     }

@@ -218,6 +218,10 @@ pub enum RejectReason {
         /// Best ask.
         ask: Option<Px>,
     },
+    /// ALO on an outcome market that an order of the partner book would
+    /// fill: native's "Post only order would have immediately matched."
+    /// with no prices.
+    AloWouldCrossPartner,
     /// IOC that found nothing to match.
     IocNoMatch,
     /// A resting order worth less than native's minimum ([`MinValue`]):
@@ -405,10 +409,13 @@ pub struct BookDiff {
     pub prio: Option<u64>,
 }
 
-/// One fill against a resting maker, at the maker's price.
+/// One fill against a resting maker, at the maker's price. On an outcome
+/// market the maker may rest on the partner book ([`PairRule`]): it is then
+/// on the taker's side, at `maker_px`, and the taker's price is the rest to
+/// one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Fill {
-    /// Asset.
+    /// The taker's asset.
     pub asset: Asset,
     /// Taker oid.
     pub taker: Oid,
@@ -420,10 +427,38 @@ pub struct Fill {
     pub maker: Oid,
     /// Maker user.
     pub maker_user: User,
-    /// Price (maker's).
+    /// The taker's price: the maker's on the taker's book.
     pub px: Px,
     /// Size.
     pub sz: Sz,
+    /// The asset the maker rested on.
+    pub maker_asset: Asset,
+    /// The maker's price.
+    pub maker_px: Px,
+}
+
+impl Fill {
+    /// The side the maker rested on: the taker's on the partner book.
+    #[must_use]
+    pub fn maker_side(&self) -> Side {
+        if self.maker_asset == self.asset {
+            self.taker_side.opposite()
+        } else {
+            self.taker_side
+        }
+    }
+}
+
+/// Two books that match each other: the two coins of an outcome. A resting
+/// order of one at `q` acts in the other at `one - q` on the opposite side.
+/// Set with [`crate::Engine::set_pair`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PairRule {
+    /// The price 1.0 in ticks.
+    pub one: Px,
+    /// An order with `px * sz` under this has no answer (ticks times lots):
+    /// the recorded blocks refuse none for its value and hold none below it.
+    pub min_value: u128,
 }
 
 /// Everything one block produced. Buffers are reused across blocks.
