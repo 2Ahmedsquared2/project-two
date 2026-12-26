@@ -551,6 +551,29 @@ fn a_builder_fee_order_runs_like_any_other() {
     }
 }
 
+/// The fee in `{"p": N}` reaches the engine: a later ALO bid that pays one
+/// stands in front of an earlier bid that pays none, so it is the maker.
+#[test]
+fn a_priority_fee_puts_a_later_alo_in_front() {
+    let mut e = engine();
+    let first = order(true, "100000", "0.01", "Alo");
+    let mut paid = order(true, "100000", "0.01", "Alo");
+    paid["grouping"] = json!({"p": 5});
+    let (r, d) = run_bundled(&mut e, &[(A, &first), (B, &paid)], &[2]);
+    assert_eq!((resting_oid(&r[0]), resting_oid(&r[1])), (0, 1));
+    assert_eq!(
+        d[1].raw_book_diff,
+        DiffKind::New {
+            sz: "0.01".into(),
+            insert_before: Some(0)
+        }
+    );
+    let (_, d) = run(&mut e, A, &order(false, "100000", "0.01", "Ioc"));
+    // A full fill prints an update to 0 and the remove, both of the maker.
+    assert_eq!(d.iter().map(|d| d.oid).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(d[1].raw_book_diff, DiffKind::Remove);
+}
+
 #[test]
 fn modify_replaces_the_order_and_answers_default() {
     let mut e = engine();
