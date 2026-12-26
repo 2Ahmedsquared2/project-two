@@ -59,6 +59,8 @@ if cargo run -q -p book-check -- "$node_out/bad.jsonl"; then
 fi
 echo "== python probe scripts (stdlib unittest)"
 python3 -m unittest discover -s scripts/tests
+echo "== python scan scripts (stdlib unittest)"
+python3 -m unittest discover -s scripts
 echo "== hl-order golden vectors (testnet signer vs Python SDK)"
 cargo test -q -p hl-order --test golden
 # Regenerate the vectors and diff them when the pinned SDK is importable
