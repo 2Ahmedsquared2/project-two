@@ -19,4 +19,5 @@ pub mod source;
 pub mod state_file;
 pub mod stats;
 pub mod timing;
+pub mod twap;
 pub mod warmbench;

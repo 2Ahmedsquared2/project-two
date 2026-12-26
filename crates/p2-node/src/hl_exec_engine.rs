@@ -66,6 +66,7 @@ use serde_json::{json, Value};
 
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 use crate::replay::ReplayBlock;
+use crate::twap::{SliceCheck, Twap, TwapSeed, Twaps};
 
 /// Static price and size grid of one asset (from the public `meta`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -178,6 +179,7 @@ pub struct HlExecEngine {
     /// A pair that is missing is unknown, not refused.
     approvals: HashMap<(User, User), u64>,
     accounts: Accounts,
+    twaps: Twaps,
     /// Height of the snapshot, for [`Self::seed_accounts`].
     seed_height: Option<u64>,
     /// The approvals this block's approval actions made unknown; `None` when
@@ -308,6 +310,7 @@ impl HlExecEngine {
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
             accounts: Accounts::default(),
+            twaps: Twaps::default(),
             seed_height: None,
             forgotten: None,
         };
@@ -393,12 +396,153 @@ impl HlExecEngine {
             let user = parse_user(user).ok_or("a user's address does not parse")?;
             self.inner.set_positions_known(user, true);
         }
+        self.seed_twaps(&seed.twaps)
+    }
+
+    /// Adds running TWAPs.
+    ///
+    /// # Errors
+    /// An id twice, an asset without a grid, an address that does not parse,
+    /// or numbers that contradict each other; the ones before it were added.
+    pub fn seed_twaps(&mut self, seeds: &[TwapSeed]) -> Result<(), String> {
+        for s in seeds {
+            let user = parse_user(&s.user).ok_or("a TWAP's address does not parse")?;
+            if self.grid(s.asset).is_none() {
+                return Err(format!("TWAP {}: no asset {}", s.id, s.asset));
+            }
+            let t = Twap::from_seed(s, user)
+                .ok_or_else(|| format!("TWAP {}: its numbers contradict each other", s.id))?;
+            if !self.twaps.add(t) {
+                return Err(format!("TWAP {} is there twice", s.id));
+            }
+        }
         Ok(())
+    }
+
+    /// Slices that were due and not run, because a size or position was unknown.
+    #[must_use]
+    pub fn slices_in_doubt(&self) -> u64 {
+        self.twaps.in_doubt
+    }
+
+    /// Says that every position of `user` is as set. `false`: no such address.
+    pub fn know_positions(&mut self, user: &str) -> bool {
+        let user = parse_user(user);
+        user.map(|u| self.inner.set_positions_known(u, true))
+            .is_some()
+    }
+
+    /// The TWAP orders native sends in a block at `now_ns`: id, user, order.
+    /// Prices are those before the block.
+    fn slices(&mut self, now_ns: u64) -> Vec<(u64, User, OrderReq)> {
+        let mut out = Vec::new();
+        for t in self.twaps.due(now_ns) {
+            let book = self.inner.book(t.asset);
+            let best = |s| book.and_then(|b| b.best(s)).map(|p| u128::from(p.0));
+            let mid = best(Side::Bid).zip(best(Side::Ask)).map(|(b, a)| b + a);
+            let twelve = self.grid(t.asset).map(|g| g.dollars(12));
+            let (Some(mid), Some(twelve)) = (mid, twelve) else {
+                self.twaps.in_doubt += 1;
+                continue;
+            };
+            if t.paused(mid) {
+                continue;
+            }
+            if t.reduce_only {
+                match self.inner.reducible(t.user, t.asset, t.side) {
+                    Some(0) => continue,
+                    Some(_) => {}
+                    None => {
+                        self.twaps.in_doubt += 1;
+                        continue;
+                    }
+                }
+            }
+            let Some((sz, px)) = t.size(mid, twelve).zip(t.limit(mid)) else {
+                continue;
+            };
+            if t.randomize {
+                self.twaps.in_doubt += 1;
+                continue;
+            }
+            let order = OrderReq {
+                asset: t.asset,
+                side: t.side,
+                px: Px(px),
+                sz: Sz(sz),
+                reduce_only: t.reduce_only,
+                tif: Tif::Ioc,
+                cloid: None,
+                priority: 0,
+                pre_reject: None,
+                oid_hint: None,
+            };
+            out.push((t.id, t.user, order));
+        }
+        out
+    }
+
+    /// Takes over the TWAPs native started or stopped in `b`.
+    fn note_twaps(&mut self, b: &ReplayBlock) {
+        let mut started = Vec::new();
+        for (a, r) in b.user_actions().iter().zip(b.native_responses()) {
+            let status = r.pointer("/response/data/status");
+            match a.action_type {
+                "twapCancel" if status.is_some_and(|s| s == "success") => {
+                    if let Some(id) = a.action.get("t").and_then(Value::as_u64) {
+                        self.twaps.cancel(id);
+                    }
+                }
+                "twapOrder" => {
+                    let id = status.and_then(|s| s.pointer("/running/twapId"));
+                    let seed = id.and_then(Value::as_u64).and_then(|id| {
+                        let t = a.action.get("twap")?;
+                        let asset = u32::try_from(t["a"].as_u64()?).ok()?;
+                        Some(TwapSeed {
+                            id,
+                            user: String::new(),
+                            asset,
+                            buy: t["b"].as_bool()?,
+                            lots: lots_of(t["s"].as_str()?, self.grid(asset)?)?,
+                            secs: t["m"].as_u64()?.checked_mul(60)?,
+                            reduce_only: t["r"].as_bool()?,
+                            randomize: t["t"].as_bool()?,
+                            // Not recorded in an order yet.
+                            stop: None,
+                            due_ns: 0,
+                            slice: 1,
+                            done: 0,
+                        })
+                    });
+                    started.extend(seed.zip(Self::owner(a)));
+                }
+                _ => {}
+            }
+        }
+        for (seed, user) in started {
+            self.twaps.start(seed, user, b.block().time_ns);
+        }
+    }
+
+    fn slice_fills(&self, fills: &[NativeFill]) -> Vec<(u64, u64)> {
+        let one = |f: &NativeFill| {
+            let g = self.grid_by_coin(&f.coin)?;
+            Some((f.twap_id?, lots_of(&f.sz, g)?))
+        };
+        fills.iter().filter_map(one).collect()
+    }
+
+    /// The last block's TWAP slices against native's fills of it. Call it
+    /// before [`Self::learn_fills`].
+    #[must_use]
+    pub fn compare_slices(&self, fills: &[NativeFill]) -> SliceCheck {
+        self.twaps.compare(&self.slice_fills(fills))
     }
 
     /// Native's fills of the block, in order, after [`Engine::resync_block`].
     /// Without this call every account may have traded.
     pub fn learn_fills(&mut self, fills: &[NativeFill]) {
+        self.twaps.correct(&self.slice_fills(fills));
         self.accounts
             .traders(fills.iter().filter_map(|f| parse_user(&f.user)));
         for f in fills {
@@ -1171,6 +1315,7 @@ impl HlExecEngine {
             block_start_oid: 0,
             undecided: BTreeMap::new(),
             approvals: HashMap::new(),
+            twaps: Twaps::default(),
             accounts: Accounts::default(),
             seed_height: Some(snap.height),
             forgotten: None,
@@ -1388,6 +1533,7 @@ impl Engine for HlExecEngine {
         let next = self.native_next_oid(b, out, &placed);
         self.note_unheld(b);
         self.learn_approvals(b);
+        self.note_twaps(b);
         self.resync_diffs(b.native_diffs(), &placed);
         if self.last_resync_error.is_none() {
             for (&oid, _) in placed.iter().filter(|(_, p)| p.reduce_only) {
@@ -1417,6 +1563,19 @@ impl HlExecEngine {
         actions.iter().map(|a| self.plan(a)).collect()
     }
 
+    /// Books what the TWAP orders `slices`, the first actions of `out`, filled.
+    fn slices_sent(&mut self, slices: &[(u64, User, OrderReq)], out: &hl_exec::BlockOutcome) {
+        for (i, (id, ..)) in slices.iter().enumerate() {
+            let mut done = 0;
+            for s in out.statuses_of(i) {
+                if let OrderStatus::Placed { filled, .. } = s {
+                    done = filled.0;
+                }
+            }
+            self.twaps.sent(*id, done);
+        }
+    }
+
     /// `bundle_lens`: `None` runs the actions in the order given; `Some`
     /// runs native's three passes inside each bundle.
     fn run_block(
@@ -1426,14 +1585,31 @@ impl HlExecEngine {
         bundle_lens: Option<&[u32]>,
     ) -> BlockOutcome {
         let plans = self.begin(actions);
-        let typed: Vec<hl_exec::UserAction<'_>> = plans.iter().map(Plan::typed).collect();
-        let expiry: Vec<Option<u64>> = actions.iter().map(|a| a.expires_after).collect();
+        // They run first, as a bundle of their own.
+        let slices = self.slices(block_time_ns);
+        let own = slices.len();
+        let slice = |(_, user, order): &'_ (u64, User, OrderReq)| (*user, *order);
+        let sent: Vec<(User, OrderReq)> = slices.iter().map(slice).collect();
+        let typed: Vec<hl_exec::UserAction<'_>> = sent
+            .iter()
+            .map(|(user, order)| hl_exec::UserAction::Slice { user: *user, order })
+            .chain(plans.iter().map(Plan::typed))
+            .collect();
+        let expiry: Vec<Option<u64>> = std::iter::repeat_n(None, own)
+            .chain(actions.iter().map(|a| a.expires_after))
+            .collect();
         let ms = block_time_ns / 1_000_000;
         let out = match bundle_lens {
             None => self.inner.execute_block_with_expiry(ms, &typed, &expiry),
-            Some(l) => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
+            Some(l) if own == 0 => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
+            Some(l) => {
+                let first = u32::try_from(own).unwrap_or(u32::MAX);
+                let lens: Vec<u32> = std::iter::once(first).chain(l.iter().copied()).collect();
+                self.inner.execute_block_bundled(ms, &typed, &expiry, &lens)
+            }
         }
         .clone();
+        self.slices_sent(&slices, &out);
         for s in &out.statuses {
             if let OrderStatus::Undecided(u) = s {
                 *self.undecided.entry(u.name()).or_default() += 1;
@@ -1441,8 +1617,8 @@ impl HlExecEngine {
         }
         let mut results = Vec::with_capacity(actions.len());
         for (i, p) in plans.iter().enumerate() {
-            let r = out.responses.get(i).copied().unwrap_or_default();
-            let st = out.statuses_of(i);
+            let r = out.responses.get(own + i).copied().unwrap_or_default();
+            let st = out.statuses_of(own + i);
             if let (Plan::OidsOnly { legs, why, .. }, false) = (p, r.expired) {
                 *self.undecided.entry(why).or_default() += u64::from(*legs);
             }

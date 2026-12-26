@@ -136,6 +136,14 @@ pub enum UserAction<'a> {
         /// Legs.
         orders: &'a [OrderReq],
     },
+    /// One order native sends itself, a TWAP's slice. It takes an oid like
+    /// any other; the minimum value of orders does not apply.
+    Slice {
+        /// Whose TWAP.
+        user: User,
+        /// The order.
+        order: &'a OrderReq,
+    },
     /// `cancel` / `cancelByCloid`.
     Cancel {
         /// Signer.

@@ -223,6 +223,7 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
     let taker = |t: Tif| !matches!(t, Tif::Alo);
     match *a {
         UserAction::Cancel { .. } => 1,
+        UserAction::Slice { .. } => 2,
         UserAction::Order { orders, .. } => u8::from(orders.iter().any(|o| taker(o.tif))) * 2,
         UserAction::Modify { modifies, .. } => {
             u8::from(modifies.iter().any(|m| taker(m.order.tif))) * 2
@@ -553,7 +554,8 @@ impl<H: AccountHook> Engine<H> {
                         self.no_oid(m.order.oid_hint);
                     }
                 }
-                UserAction::Cancel { .. }
+                UserAction::Slice { .. }
+                | UserAction::Cancel { .. }
                 | UserAction::SpendOids { .. }
                 | UserAction::ReferencePrices(_)
                 | UserAction::Noop
@@ -574,6 +576,16 @@ impl<H: AccountHook> Engine<H> {
                         let s = self.place(who, o, block_time_ms);
                         self.push_status(s);
                     }
+                }
+                UserAction::Slice { user, order } => {
+                    let who = self.signer(user);
+                    let b = self.by_asset.get(&order.asset).map(|&b| ix(b));
+                    let clear = b.and_then(|b| self.clear_sz[b].replace(Sz(0)));
+                    let s = self.place(who, order, block_time_ms);
+                    if let Some(b) = b {
+                        self.clear_sz[b] = clear;
+                    }
+                    self.push_status(s);
                 }
                 UserAction::Cancel { user, cancels } => {
                     for c in cancels {
@@ -990,6 +1002,14 @@ impl<H: AccountHook> Engine<H> {
                 self.ro.forget(uid);
             }
         }
+    }
+
+    /// How much a reduce-only order of `user` on `side` could take off its
+    /// position now; `None` when its positions are not known.
+    #[must_use]
+    pub fn reducible(&self, user: User, asset: Asset, side: Side) -> Option<u64> {
+        let uid = self.accounts.lookup(&user)?;
+        self.room(uid, *self.by_asset.get(&asset)?, side)
     }
 
     /// No account's positions are known any more.
