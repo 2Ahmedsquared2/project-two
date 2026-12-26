@@ -40,6 +40,9 @@ cargo run -q -p book-check -- golden/basic.jsonl              # exit 0
 cargo run -q -p book-check -- golden/basic-corrupt-size.jsonl # exit 1
 cargo run -q -p book-check -- golden/l2.jsonl                 # exit 0
 cargo run -q -p book-check -- golden/l2-corrupt-count.jsonl   # exit 1
+cargo run -q -p book-check -- golden/basic.jsonl --candidate hl-exec  # exit 0, our engine's book
+grep -v '"kind":"l4_book"' golden/basic.jsonl > /tmp/nobooks.jsonl
+cargo run -q -p book-check -- /tmp/nobooks.jsonl              # exit 1: compared 0 books
 ```
 
 ## Raw-action replay vector (Brief #2)

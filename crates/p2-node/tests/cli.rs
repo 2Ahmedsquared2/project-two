@@ -24,6 +24,8 @@ fn replay_null_engine_reports_coverage_and_writes_outputs() {
     let o = bin()
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             &data("three_blocks.jsonl"),
             "--diffs",
@@ -83,6 +85,8 @@ fn pin_off_linux_closes_the_gate() {
     let o = bin()
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             &data("three_blocks.jsonl"),
             "--diffs",
@@ -104,6 +108,8 @@ fn too_few_passes_exit_2() {
     let o = bin()
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             &data("three_blocks.jsonl"),
             "--diffs",
@@ -185,9 +191,36 @@ fn native_times_summary() {
         so.contains("blocks 3, heights 1232430001..=1232430003, contiguous yes"),
         "{so}"
     );
-    // nearest-rank p50 of [2629160, 12478919, 26845330] = 12478919
-    assert!(so.contains("median 12478919"), "{so}");
-    assert!(so.contains("max 26845330"), "{so}");
+    // Three blocks have no percentile.
+    assert!(so.contains("apply_duration: not measured"), "{so}");
+    assert!(!so.contains("median"), "{so}");
+
+    // 200 heights, 1 to 200 ms: nearest-rank p50 is 100 ms, p99 198 ms.
+    let line = std::fs::read_to_string(data("fast_block_times_3.jsonl")).unwrap();
+    let line = line.lines().next().unwrap();
+    let many: String = (1..=200u64)
+        .map(|i| {
+            line.replace("1232430001", &format!("{}", 1000 + i))
+                .replace("0.00262916", &format!("0.{i:03}"))
+                + "\n"
+        })
+        .collect();
+    let d = tmp("native-times");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("t");
+    let native_times = |text: &str| {
+        std::fs::write(&f, text).unwrap();
+        bin().arg("native-times").arg(&f).output().unwrap()
+    };
+    let o = native_times(&many);
+    let so = String::from_utf8_lossy(&o.stdout);
+    assert!(so.contains("median 100000000 "), "{so}");
+    assert!(so.contains("p99 198000000 max 200000000"), "{so}");
+    // A height written twice is not two samples.
+    let o = native_times(&format!("{many}{}", many.lines().next().unwrap()));
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("height 1001 twice"));
+    std::fs::remove_dir_all(d).unwrap();
 }
 
 /// CI/CD re-review blocker 2: a snapshot height at `u64::MAX` is refused with an
@@ -197,6 +230,8 @@ fn replay_snapshot_at_u64_max_is_refused() {
     let o = bin()
         .args([
             "replay",
+            "--engine",
+            "null",
             "--blocks",
             &data("three_blocks.jsonl"),
             "--diffs",

@@ -16,6 +16,7 @@
 //! 3. the book is not crossed: best bid < best ask;
 //! 4. every resting order has a non-zero size.
 
+use crate::account::UserId;
 use crate::types::{Asset, BookDiff, Cloid, DiffKind, Fill, Oid, Px, Side, Sz, User};
 
 /// "No slot".
@@ -40,6 +41,10 @@ pub struct Node {
     pub t_ms: u64,
     /// Order-priority fee rate of the action that placed it (0 = none).
     pub prio: u64,
+    /// The owner's account id; [`UserId::NONE`] in a book used on its own.
+    pub uid: UserId,
+    /// Reduce-only order.
+    pub reduce_only: bool,
     level: u32,
     prev: u32,
     next: u32,
@@ -98,6 +103,24 @@ pub struct NewOrder {
     pub t_ms: u64,
     /// Priority fee rate (0 = none).
     pub prio: u64,
+}
+
+/// What the engine knows about an order beyond [`NewOrder`], kept with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnerTag {
+    /// The owner's account id.
+    pub uid: UserId,
+    /// Reduce-only order.
+    pub reduce_only: bool,
+}
+
+impl Default for OwnerTag {
+    fn default() -> Self {
+        Self {
+            uid: UserId::NONE,
+            reduce_only: false,
+        }
+    }
 }
 
 /// What [`Book::match_taker`] did.
@@ -177,6 +200,7 @@ pub struct Book {
     journal: Vec<Undo>,
 }
 
+#[inline]
 fn crosses(side: Side, px: Px, opposite_best: Px) -> bool {
     match side {
         Side::Bid => px >= opposite_best,
@@ -184,6 +208,7 @@ fn crosses(side: Side, px: Px, opposite_best: Px) -> bool {
     }
 }
 
+#[inline]
 fn idx(slot: u32) -> usize {
     // u32 -> usize is lossless on every supported (>= 32-bit) target.
     usize::try_from(slot).unwrap_or(usize::MAX)
@@ -209,6 +234,7 @@ impl Book {
 
     /// Forget the journal: changes before this point can no longer be
     /// undone. Every change is journaled until the next `begin`.
+    #[inline]
     pub fn begin(&mut self) {
         self.journal.clear();
     }
@@ -291,6 +317,7 @@ impl Book {
 
     /// The asset.
     #[must_use]
+    #[inline]
     pub fn asset(&self) -> Asset {
         self.asset
     }
@@ -301,6 +328,7 @@ impl Book {
         self.live
     }
 
+    #[inline]
     fn ladder(&self, side: Side) -> &Vec<(Px, u32)> {
         match side {
             Side::Bid => &self.bids,
@@ -308,6 +336,7 @@ impl Book {
         }
     }
 
+    #[inline]
     fn ladder_mut(&mut self, side: Side) -> &mut Vec<(Px, u32)> {
         match side {
             Side::Bid => &mut self.bids,
@@ -316,6 +345,7 @@ impl Book {
     }
 
     /// Ladder position of `px` (`Ok`) or where it would go (`Err`).
+    #[inline]
     fn find(&self, side: Side, px: Px) -> Result<usize, usize> {
         match side {
             Side::Bid => self.bids.binary_search_by(|e| e.0.cmp(&px)),
@@ -325,12 +355,14 @@ impl Book {
 
     /// Best price on a side.
     #[must_use]
+    #[inline]
     pub fn best(&self, side: Side) -> Option<Px> {
         self.ladder(side).last().map(|e| e.0)
     }
 
     /// The opposite best price if an order at `px` on `side` would cross it.
     #[must_use]
+    #[inline]
     pub fn crossing(&self, side: Side, px: Px) -> Option<Px> {
         let ob = self.best(side.opposite())?;
         crosses(side, px, ob).then_some(ob)
@@ -338,12 +370,14 @@ impl Book {
 
     /// A live order by slot.
     #[must_use]
+    #[inline]
     pub fn node(&self, slot: u32) -> Option<&Node> {
         self.nodes.get(idx(slot)).filter(|n| n.level != NIL)
     }
 
     /// Current total at `(side, px)` (0 when no level).
     #[must_use]
+    #[inline]
     pub fn level_total(&self, side: Side, px: Px) -> u64 {
         match self.find(side, px) {
             Ok(i) => self.levels[idx(self.ladder(side)[i].1)].total,
@@ -353,6 +387,7 @@ impl Book {
 
     /// Whether `add` more lots fit at `(side, px)`.
     #[must_use]
+    #[inline]
     pub fn has_room(&self, side: Side, px: Px, add: u64) -> bool {
         self.level_total(side, px).checked_add(add).is_some()
     }
@@ -393,6 +428,7 @@ impl Book {
     /// back) whose priority is lower. Returns that order's slot, or `None`
     /// for the back of the level.
     #[must_use]
+    #[inline]
     pub fn priority_anchor(
         &self,
         side: Side,
@@ -420,6 +456,7 @@ impl Book {
         anchor
     }
 
+    #[inline]
     fn alloc_node(&mut self, n: Node) -> Result<u32, BookError> {
         if let Some(s) = self.free_nodes.pop() {
             self.nodes[idx(s)] = n;
@@ -433,6 +470,7 @@ impl Book {
         Ok(s)
     }
 
+    #[inline]
     fn alloc_level(&mut self, px: Px) -> Result<u32, BookError> {
         let l = LevelNode {
             px,
@@ -457,6 +495,17 @@ impl Book {
     /// live order in slot `before` (same side and price). Checks, in this
     /// order: anchor, zero size, crossing, level overflow. Returns its slot.
     pub fn rest(&mut self, o: NewOrder, before: Option<u32>) -> Result<u32, BookError> {
+        self.rest_tagged(o, OwnerTag::default(), before)
+    }
+
+    /// [`Book::rest`] for an order whose owner has an account.
+    #[inline]
+    pub fn rest_tagged(
+        &mut self,
+        o: NewOrder,
+        tag: OwnerTag,
+        before: Option<u32>,
+    ) -> Result<u32, BookError> {
         let NewOrder {
             oid,
             user,
@@ -497,6 +546,8 @@ impl Book {
             side,
             t_ms,
             prio,
+            uid: tag.uid,
+            reduce_only: tag.reduce_only,
             level: NIL,
             prev: NIL,
             next: NIL,
@@ -552,6 +603,7 @@ impl Book {
     }
 
     /// Remove a live order; drops its level when it was the last one.
+    #[inline]
     pub fn remove(&mut self, slot: u32) -> Result<Node, BookError> {
         let n = *self.node(slot).ok_or(BookError::UnknownSlot)?;
         let level_dropped = self.unlink(slot);
@@ -567,28 +619,38 @@ impl Book {
 
     /// Unlink a live order and free its slot (and its level if emptied).
     /// Returns whether the level was dropped.
+    #[inline]
     fn unlink(&mut self, slot: u32) -> bool {
-        let n = self.nodes[idx(slot)];
-        if n.prev == NIL {
-            self.levels[idx(n.level)].head = n.next;
+        // Only the fields it needs, not a copy of the whole order.
+        let Node {
+            side,
+            px,
+            sz,
+            level,
+            prev,
+            next,
+            ..
+        } = self.nodes[idx(slot)];
+        if prev == NIL {
+            self.levels[idx(level)].head = next;
         } else {
-            self.nodes[idx(n.prev)].next = n.next;
+            self.nodes[idx(prev)].next = next;
         }
-        if n.next == NIL {
-            self.levels[idx(n.level)].tail = n.prev;
+        if next == NIL {
+            self.levels[idx(level)].tail = prev;
         } else {
-            self.nodes[idx(n.next)].prev = n.prev;
+            self.nodes[idx(next)].prev = prev;
         }
-        let lv = &mut self.levels[idx(n.level)];
+        let lv = &mut self.levels[idx(level)];
         // Invariant 1: total >= this order's size and count >= 1.
-        lv.total = lv.total.saturating_sub(n.sz.0);
+        lv.total = lv.total.saturating_sub(sz.0);
         lv.count = lv.count.saturating_sub(1);
         let dropped = lv.count == 0;
         if dropped {
-            if let Ok(i) = self.find(n.side, n.px) {
-                self.ladder_mut(n.side).remove(i);
+            if let Ok(i) = self.find(side, px) {
+                self.ladder_mut(side).remove(i);
             }
-            self.free_levels.push(n.level);
+            self.free_levels.push(level);
         }
         self.nodes[idx(slot)].level = NIL;
         self.free_nodes.push(slot);
@@ -598,6 +660,7 @@ impl Book {
 
     /// Change a live order's size in place (queue position kept). Returns
     /// the old size. Checks, in this order: zero size, overflow.
+    #[inline]
     pub fn resize(&mut self, slot: u32, sz: Sz) -> Result<Sz, BookError> {
         let n = *self.node(slot).ok_or(BookError::UnknownSlot)?;
         if sz.0 == 0 {
@@ -617,6 +680,7 @@ impl Book {
         Ok(n.sz)
     }
 
+    #[inline]
     fn diff(&self, n: &Node, kind: DiffKind) -> BookDiff {
         BookDiff {
             asset: self.asset,
@@ -629,15 +693,21 @@ impl Book {
                 DiffKind::New { .. } => n.cloid,
                 _ => None,
             },
+            prio: match kind {
+                DiffKind::New { .. } => Some(n.prio),
+                _ => None,
+            },
         }
     }
 
     /// The diff for a live or just-freed slot.
+    #[inline]
     pub(crate) fn diff_of(&self, slot: u32, kind: DiffKind) -> BookDiff {
         self.diff(&self.nodes[idx(slot)], kind)
     }
 
     /// A slot's node even after it was freed (valid until the slot is reused).
+    #[inline]
     pub(crate) fn raw_node(&self, slot: u32) -> &Node {
         &self.nodes[idx(slot)]
     }

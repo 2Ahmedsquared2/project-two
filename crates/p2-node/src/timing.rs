@@ -11,15 +11,25 @@
 //! reproduced in that pass. Before the counted passes, `prewarm_passes` full
 //! passes run untimed (code pages, caches, branch predictors, lazy statics);
 //! inside each counted pass a [`WarmGate`] keeps the first `window_blocks`
-//! blocks out. Pinning and memory locking are the caller's (binary's) steps.
+//! blocks out. After a resync a pass takes no more samples: our state is then
+//! native's word, not our own work, until a snapshot confirms it.
+//!
+//! [`paced_pass`] is the headline: one run over blocks this process has not
+//! executed, each released at its recorded block-time distance from the first
+//! one. The schedule is absolute, as in wrk2: a late block does not move the
+//! ones after it, and how late each one was is kept (`lag_ns`) instead of
+//! hidden. Waiting, comparing and recording are all outside the two intervals.
+//! The counted passes of [`run_passes`] are the second row. Pinning and memory locking are the caller's (binary's) steps.
 
 use std::fmt::Write as _;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hl_warm::{GateConfig, Phase, WarmGate};
 
 use crate::engine::{Engine, UserAction};
 use crate::replay::{validate, Replay, ReplayBlock, ReplayError};
+use crate::source::{same_as_scan, Slices, Source, SourceError};
+use crate::stats::{not_measured, Stats};
 
 /// Pass settings.
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +40,15 @@ pub struct TimingConfig {
     pub prewarm_passes: u32,
     /// Blocks at the start of each counted pass that are warm-up.
     pub window_blocks: u64,
+}
+
+/// How the thread waits for the next block of a paced pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// Busy-wait: the core stays awake.
+    Spin,
+    /// Sleep until the release time: the core may go idle and wake late.
+    Sleep,
 }
 
 /// Why passes could not run.
@@ -61,6 +80,20 @@ pub enum TimingError {
         /// Block time of the compared block.
         block_ns: u64,
     },
+    /// A paced pass without warm-up, or with nothing after it.
+    #[error("a paced pass needs at least 1 warm-up block and 1 block after them, got {warmup} warm-up of {blocks} blocks")]
+    Warmup {
+        /// Warm-up blocks asked for.
+        warmup: u64,
+        /// Blocks given.
+        blocks: usize,
+    },
+    /// A paced pass over block times that go back.
+    #[error("height {0}: block time is before the previous block's, so there is no gap to keep")]
+    TimeOrder(u64),
+    /// A streamed source could not give a block.
+    #[error(transparent)]
+    Source(#[from] SourceError),
     /// A line failed to decode during a timed pass.
     #[error("line {0} failed to decode in a timed pass: {1}")]
     Decode(usize, String),
@@ -75,6 +108,10 @@ pub struct Row {
     pub phase: Phase,
     /// Reproduced in this pass.
     pub reproduced: bool,
+    /// Its samples count: after the warm-up, reproduced, no resync before it.
+    pub counted: bool,
+    /// How late a paced block was released, ns (0 in the other passes).
+    pub lag_ns: u64,
     /// Actions in the block.
     pub actions: u32,
     /// `execute_block` ns.
@@ -127,21 +164,36 @@ pub fn run_passes<E: Engine>(
     if cfg.passes < 5 {
         return Err(TimingError::TooFewPasses(cfg.passes));
     }
-    prewarm(new_engine, lines, blocks, snapshot, cfg)?;
+    check(lines, blocks, snapshot)?;
+    run_passes_from(new_engine, &Slices::new(lines, blocks), snapshot, cfg)
+}
+
+/// [`run_passes`] over any [`Source`] the caller has already checked.
+pub fn run_passes_from<E: Engine>(
+    new_engine: &mut impl FnMut() -> E,
+    src: &dyn Source,
+    snapshot: u64,
+    cfg: &TimingConfig,
+) -> Result<Timed, TimingError> {
+    if cfg.passes < 5 {
+        return Err(TimingError::TooFewPasses(cfg.passes));
+    }
+    prewarm_from(new_engine, src, snapshot, cfg)?;
     let mut passes = Vec::new();
     for _ in 0..cfg.passes {
+        let mut engine = new_engine();
         passes.push(one_pass(
-            new_engine(),
-            lines,
-            blocks,
+            &mut engine,
+            src,
             snapshot,
             cfg.window_blocks,
+            None,
         )?);
     }
     let min = passes.iter().map(|p| p.reproduced).min().unwrap_or(0);
     Ok(Timed {
         passes,
-        outputs_matched: (min, u64::try_from(blocks.len()).unwrap_or(u64::MAX)),
+        outputs_matched: (min, u64::try_from(src.len()).unwrap_or(u64::MAX)),
     })
 }
 
@@ -154,25 +206,94 @@ pub fn prewarm<E: Engine>(
     snapshot: u64,
     cfg: &TimingConfig,
 ) -> Result<(), TimingError> {
+    check(lines, blocks, snapshot)?;
+    prewarm_from(new_engine, &Slices::new(lines, blocks), snapshot, cfg)
+}
+
+/// [`prewarm`] over any [`Source`] the caller has already checked.
+pub fn prewarm_from<E: Engine>(
+    new_engine: &mut impl FnMut() -> E,
+    src: &dyn Source,
+    snapshot: u64,
+    cfg: &TimingConfig,
+) -> Result<(), TimingError> {
+    for _ in 0..cfg.prewarm_passes {
+        let mut engine = new_engine();
+        one_pass(&mut engine, src, snapshot, cfg.window_blocks, None)?;
+    }
+    Ok(())
+}
+
+fn check(lines: &[String], blocks: &[ReplayBlock], snapshot: u64) -> Result<(), TimingError> {
     if lines.len() != blocks.len() {
         return Err(TimingError::Length {
             lines: lines.len(),
             blocks: blocks.len(),
         });
     }
-    validate(blocks, snapshot)?;
-    for _ in 0..cfg.prewarm_passes {
-        one_pass(new_engine(), lines, blocks, snapshot, cfg.window_blocks)?;
-    }
-    Ok(())
+    Ok(validate(blocks, snapshot)?)
 }
 
-fn one_pass<E: Engine>(
-    mut engine: E,
+/// Runs every block once through `engine`, released at the recorded gaps. The
+/// first `warmup` blocks are the warm-up and leave no sample. Run it before
+/// any other pass: the blocks must be new to this process.
+pub fn paced_pass<E: Engine>(
+    engine: &mut E,
     lines: &[String],
     blocks: &[ReplayBlock],
     snapshot: u64,
+    warmup: u64,
+    wait: Wait,
+) -> Result<Pass, TimingError> {
+    check(lines, blocks, snapshot)?;
+    paced_pass_from(engine, &Slices::new(lines, blocks), snapshot, warmup, wait)
+}
+
+/// [`paced_pass`] over any [`Source`] the caller has already checked.
+pub fn paced_pass_from<E: Engine>(
+    engine: &mut E,
+    src: &dyn Source,
+    snapshot: u64,
+    warmup: u64,
+    wait: Wait,
+) -> Result<Pass, TimingError> {
+    if warmup == 0 || usize::try_from(warmup).map_or(true, |w| w >= src.len()) {
+        return Err(TimingError::Warmup {
+            warmup,
+            blocks: src.len(),
+        });
+    }
+    if let Some(h) = src.first_time_regression() {
+        return Err(TimingError::TimeOrder(h));
+    }
+    one_pass(engine, src, snapshot, warmup, Some(wait))
+}
+
+/// Returns once `release` has passed, with how long ago that was.
+fn wait_until(release: Instant, wait: Wait) -> u64 {
+    loop {
+        let now = Instant::now();
+        let left = release.saturating_duration_since(now);
+        if left.is_zero() {
+            return u64::try_from((now - release).as_nanos()).unwrap_or(u64::MAX);
+        }
+        match wait {
+            Wait::Spin => std::hint::spin_loop(),
+            Wait::Sleep => std::thread::sleep(left),
+        }
+    }
+}
+
+/// One pass over `src`. The next line and native's diffs for it are read right
+/// after the current block's timers stop (a read-ahead of one). The line is not
+/// decoded there: its first decode in the pass is the timed one, and the block
+/// it is compared as is built from that decode after the stamps.
+fn one_pass<E: Engine>(
+    engine: &mut E,
+    src: &dyn Source,
+    snapshot: u64,
     window: u64,
+    pace: Option<Wait>,
 ) -> Result<Pass, TimingError> {
     let mut gate = WarmGate::new(GateConfig {
         steps: vec!["fresh-engine"],
@@ -182,37 +303,62 @@ fn one_pass<E: Engine>(
     let _ = gate.pass("fresh-engine", 0);
     let mut pass = Pass {
         replay: Replay::starting_at(snapshot),
+        rows: Vec::with_capacity(src.len()),
         ..Pass::default()
     };
-    for (i, (line, rb)) in lines.iter().zip(blocks).enumerate() {
+    let mut items = src.open_raw()?;
+    let mut cur = items.next().transpose()?;
+    let first_ns = src.id(0).map_or(0, |id| id.1);
+    let start = Instant::now();
+    let mut i = 0usize;
+    while let Some(item) = cur.take() {
+        let line = &item.line;
+        // From the scan: this pass has not decoded the line yet.
+        let due_ns = src.id(i).map_or(first_ns, |id| id.1);
+        let lag_ns = pace.map_or(0, |wait| {
+            let offset = due_ns.saturating_sub(first_ns);
+            wait_until(start + Duration::from_nanos(offset), wait)
+        });
         let t_parse = Instant::now();
-        let block =
-            hl_block::decode_block(line).map_err(|e| TimingError::Decode(i + 1, e.to_string()))?;
+        let block = hl_block::decode_block(&line[..])
+            .map_err(|e| TimingError::Decode(i + 1, e.to_string()))?;
         let acts: Vec<UserAction<'_>> = block.actions().map(UserAction::from_signed).collect();
+        let lens = crate::engine::bundle_lens(&block);
         let t_exec = Instant::now();
-        let out = engine.execute_block(block.time_ns, &acts);
+        let out = engine.execute_block_bundled(block.time_ns, &acts, &lens);
         let exec_ns = ns(t_exec);
         let parse_exec_ns = ns(t_parse);
         drop(acts);
+        // Read-ahead of one: line i + 1 is read here, after the stamps and
+        // before its release, so no span holds a read. It is not decoded: the
+        // span would then time a line that was decoded a moment before.
+        cur = items.next().transpose()?;
         // F1 / CI/CD #3: the executed line must be the compared block in full
         // (every action, nonce, signer and native response), checked after
         // the timers stop so the check is not in the timed span; a mismatch
-        // aborts the pass, so its time is never recorded.
-        if &block != rb.block() {
+        // aborts the pass, so its time is never recorded. A streamed line has
+        // no such block; it must have the height and time the scan saw.
+        let line_ns = block.time_ns;
+        let held = item.held();
+        let Some(item) = item.prepare(block)? else {
             return Err(TimingError::Mismatch {
                 index: i,
-                height: rb.height(),
-                line_ns: block.time_ns,
-                block_ns: rb.block().time_ns,
+                height: held.map_or(0, ReplayBlock::height),
+                line_ns,
+                block_ns: held.map_or(0, |b| b.block().time_ns),
             });
-        }
+        };
+        let rb: &ReplayBlock = &item.rb;
+        same_as_scan(src, i, Some((rb.height(), line_ns)))?;
         let phase = gate.on_event(0);
         let before = pass.replay.reproduced;
-        pass.replay.record(rb, &out, &mut engine);
+        pass.replay.record(rb, &out, engine);
         let reproduced = pass.replay.reproduced > before;
+        let counted = phase != Phase::Warmup && reproduced && pass.replay.resynced == 0;
         if phase == Phase::Warmup {
             pass.excluded_warmup += 1;
-        } else if reproduced {
+        }
+        if counted {
             pass.exec_ns.push(exec_ns);
             pass.parse_exec_ns.push(parse_exec_ns);
         }
@@ -220,63 +366,38 @@ fn one_pass<E: Engine>(
             height: rb.height(),
             phase,
             reproduced,
+            counted,
+            lag_ns,
             actions: u32::try_from(rb.native_responses().len()).unwrap_or(u32::MAX),
             exec_ns,
             parse_exec_ns,
         });
+        i += 1;
     }
+    same_as_scan(src, i, None)?;
     pass.reproduced = pass.replay.reproduced;
     Ok(pass)
 }
 
-/// Integer nearest-rank percentile of sorted `v`, `per_mille` in 1..=1000.
-#[must_use]
-pub fn percentile(sorted: &[u64], per_mille: u64) -> Option<u64> {
-    if sorted.is_empty() {
-        return None;
-    }
-    let n = u64::try_from(sorted.len()).ok()?;
-    let rank = (per_mille * n).div_ceil(1000).max(1);
-    sorted.get(usize::try_from(rank - 1).ok()?).copied()
-}
-
-/// One column of the table.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One column of the pooled table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Column {
-    /// Median over all counted samples.
-    pub p50: u64,
-    /// p90.
-    pub p90: u64,
-    /// p99.
-    pub p99: u64,
+    /// Over all counted samples.
+    pub stats: Stats,
     /// Smallest per-pass maximum.
     pub worst_min: u64,
     /// Largest per-pass maximum.
     pub worst_max: u64,
-    /// Integer mean (requested by the report format; never the headline).
-    pub mean: u64,
 }
 
-fn column(passes: &[Pass], pick: impl Fn(&Pass) -> &Vec<u64>) -> Column {
-    let mut all: Vec<u64> = passes
-        .iter()
-        .flat_map(|p| pick(p).iter().copied())
-        .collect();
-    all.sort_unstable();
-    let maxes: Vec<u64> = passes
-        .iter()
-        .filter_map(|p| pick(p).iter().max().copied())
-        .collect();
-    let n = u128::try_from(all.len()).unwrap_or(1).max(1);
-    let sum: u128 = all.iter().map(|&x| u128::from(x)).sum();
-    Column {
-        p50: percentile(&all, 500).unwrap_or(0),
-        p90: percentile(&all, 900).unwrap_or(0),
-        p99: percentile(&all, 990).unwrap_or(0),
-        worst_min: maxes.iter().min().copied().unwrap_or(0),
-        worst_max: maxes.iter().max().copied().unwrap_or(0),
-        mean: u64::try_from(sum / n).unwrap_or(u64::MAX),
-    }
+fn column(passes: &[Pass], blocks: usize, pick: impl Fn(&Pass) -> &Vec<u64>) -> Option<Column> {
+    let all = passes.iter().flat_map(|p| pick(p).iter().copied());
+    let maxes = || passes.iter().filter_map(|p| pick(p).iter().max().copied());
+    Some(Column {
+        stats: Stats::of(all.collect(), blocks)?,
+        worst_min: maxes().min()?,
+        worst_max: maxes().max()?,
+    })
 }
 
 /// The table's numbers.
@@ -286,10 +407,12 @@ pub struct Summary {
     pub samples: u64,
     /// Passes.
     pub passes: u64,
-    /// `execute_block` only.
-    pub exec: Column,
-    /// Decode + `execute_block`.
-    pub parse_exec: Column,
+    /// Different blocks behind them (the smallest count of any pass).
+    pub blocks: usize,
+    /// `execute_block` only; `None` under the sample floor.
+    pub exec: Option<Column>,
+    /// Decode + `execute_block`; `None` under the sample floor.
+    pub parse_exec: Option<Column>,
     /// (blocks whose outputs matched in the worst pass, blocks).
     pub outputs_matched: (u64, u64),
 }
@@ -298,6 +421,8 @@ impl Timed {
     /// Pools the passes into the report table.
     #[must_use]
     pub fn summary(&self) -> Summary {
+        let counted = self.passes.iter().map(|p| p.exec_ns.len());
+        let blocks = counted.min().unwrap_or(0);
         Summary {
             samples: self
                 .passes
@@ -305,8 +430,9 @@ impl Timed {
                 .map(|p| u64::try_from(p.exec_ns.len()).unwrap_or(0))
                 .sum(),
             passes: u64::try_from(self.passes.len()).unwrap_or(0),
-            exec: column(&self.passes, |p| &p.exec_ns),
-            parse_exec: column(&self.passes, |p| &p.parse_exec_ns),
+            blocks,
+            exec: column(&self.passes, blocks, |p| &p.exec_ns),
+            parse_exec: column(&self.passes, blocks, |p| &p.parse_exec_ns),
             outputs_matched: self.outputs_matched,
         }
     }
@@ -338,41 +464,32 @@ impl Timed {
 }
 
 impl Summary {
-    /// The reference table, ns.
+    /// The pooled table, ns.
     #[must_use]
     pub fn to_text(&self) -> String {
         let mut s = String::new();
-        let _ = writeln!(
+        let _ = write!(
             s,
-            "samples {} (reproduced, gate-open blocks over {} passes)",
-            self.samples, self.passes
+            "pooled passes (second row: the same blocks again and again, warmer than native ever runs them): \
+             samples {} of {} blocks over {} passes",
+            self.samples, self.blocks, self.passes
         );
+        if let (Some(exec), Some(parse)) = (self.exec, self.parse_exec) {
+            for (name, c) in [("parse+execute", parse), ("execute_block", exec)] {
+                let _ = write!(
+                    s,
+                    "\n  ours, {name}    {} worst (range/pass) {}..{}",
+                    c.stats, c.worst_min, c.worst_max
+                );
+            }
+            s.push('\n');
+        } else {
+            let _ = writeln!(s, ": {}", not_measured(self.blocks));
+        }
         let _ = writeln!(
             s,
-            "{:<22}{:>16}{:>18}",
-            "ns", "execute_block", "parse+execute"
-        );
-        let row = |s: &mut String, name: &str, a: u64, b: u64| {
-            let _ = writeln!(s, "{name:<22}{a:>16}{b:>18}");
-        };
-        row(&mut s, "median", self.exec.p50, self.parse_exec.p50);
-        row(&mut s, "p90", self.exec.p90, self.parse_exec.p90);
-        row(&mut s, "p99", self.exec.p99, self.parse_exec.p99);
-        let _ = writeln!(
-            s,
-            "{:<22}{:>16}{:>18}",
-            "worst (range/pass)",
-            format!("{}..{}", self.exec.worst_min, self.exec.worst_max),
-            format!(
-                "{}..{}",
-                self.parse_exec.worst_min, self.parse_exec.worst_max
-            )
-        );
-        row(&mut s, "mean", self.exec.mean, self.parse_exec.mean);
-        let _ = writeln!(
-            s,
-            "{}",
-            crate::replay::verdict_label(self.outputs_matched.0, self.outputs_matched.1, None)
+            "per-block outputs matched {}/{} in the pass with the fewest matches; the verdict line above says whether the run is like-for-like",
+            self.outputs_matched.0, self.outputs_matched.1
         );
         s
     }

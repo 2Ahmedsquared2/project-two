@@ -29,6 +29,7 @@ use hl_book_ref::{
 };
 use hl_dataset::{BookState, ReadError, Reader};
 
+pub mod exec;
 pub mod replay;
 
 /// An order book under test.

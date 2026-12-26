@@ -83,6 +83,7 @@ fn golden_scenario_matches_the_hand_derived_dataset() {
     assert_eq!(parse(&out), parse(expected.as_bytes()));
     assert_eq!(
         Stats {
+            mode: "strict: no gaps allowed",
             first_height: 1000,
             last_height: 1003,
             blocks: 4,
@@ -355,7 +356,16 @@ fn diff_side_and_status_side_must_agree() {
 fn gaps_fill_with_empty_blocks_or_fail() {
     let diffs = batch(5, &[ev_new(1, Some("Bid"), "100.0", "1.0", None)])
         + &batch(8, &[ev_remove(1, "100.0")]);
-    let (res, out) = run(&diffs, None, None, &[], &Options::default());
+    let (res, out) = run(
+        &diffs,
+        None,
+        None,
+        &[],
+        &Options {
+            allow_gaps: true,
+            ..Options::default()
+        },
+    );
     let stats = res.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(stats.gap_blocks, 2);
     assert_eq!(
@@ -542,7 +552,10 @@ fn safety_status_tail_gap_obeys_both_gap_policies() {
         Some(&statuses),
         None,
         &[],
-        &Options::default(),
+        &Options {
+            allow_gaps: true,
+            ..Options::default()
+        },
     );
     let stats = res.unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
@@ -624,7 +637,10 @@ fn safety_status_suffix_parse_and_order_errors_are_not_lost() {
             Some(&statuses),
             None,
             &[],
-            &Options::default(),
+            &Options {
+                allow_gaps: true,
+                ..Options::default()
+            },
         );
         assert!(
             matches!(
@@ -972,7 +988,7 @@ proptest! {
             statuses += &batch(height, &s);
             checks.push(L4Snapshot::from_json(&m.snapshot_json(height)).unwrap_or_else(|e| panic!("{e}")));
         }
-        let (res, out) = run(&diffs, Some(&statuses), Some(&seed), &checks, &Options { strict: true, ..Options::default() });
+        let (res, out) = run(&diffs, Some(&statuses), Some(&seed), &checks, &Options { strict: true, allow_gaps: true, ..Options::default() });
         let stats = res.unwrap_or_else(|e| panic!("{e}"));
         prop_assert_eq!(stats.last_height, height);
         prop_assert_eq!(stats.check_books, u64::try_from(checks.len()).unwrap_or(0));
@@ -988,6 +1004,7 @@ fn b6_one_corrupt_block_number_is_a_gap_error_not_a_disk_filler() {
     // Small limit: the default (5 million) would take a minute to hit here.
     let opts = Options {
         max_gap: 1000,
+        allow_gaps: true,
         ..Options::default()
     };
     let diffs = batch(1, &[]) + &batch(1_000_000_000_000, &[]);
@@ -1024,6 +1041,7 @@ fn b6_default_limit_is_about_days_not_hours() {
 fn b6_gap_bound_is_inclusive_and_configurable() {
     let opts = Options {
         max_gap: 4,
+        allow_gaps: true,
         ..Options::default()
     };
     // Heights 2..=5 are missing: a run of 4, exactly the limit.
@@ -1048,6 +1066,7 @@ fn b6_gap_bound_is_inclusive_and_configurable() {
 fn b6_gap_before_trailing_status_blocks_is_bounded_too() {
     let opts = Options {
         max_gap: 4,
+        allow_gaps: true,
         ..Options::default()
     };
     let st = ev_status(1, "B", "100.0", "open", "Gtc");
