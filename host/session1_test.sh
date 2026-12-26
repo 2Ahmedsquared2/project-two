@@ -1757,7 +1757,7 @@ expect "L3: test b sums the files written since the restart" 0 0 "^1 0.250000\$"
 for n in yes no; do
   packed; if [ "$n" = yes ]; then echo x > "$c/upload.conf"; fi
   out="$(T_TAR=fail fn "$k" "$seven"'bash() { :; }; step7')"; rc=$?
-  if [ "$n" = yes ]; then expect "S9: with an upload.conf it says that the machine powers off" 4 "$rc" "PACK FAILED.*powers off in 2 min and the sudo grant is gone" "$out"
+  if [ "$n" = yes ]; then expect "S9: with an upload.conf it says that the machine powers off" 4 "$rc" "PACK FAILED.*powers off in 2 min and the sudo grant is gone.*needs a new start, then hl-visor.service turned off first, the volume mounted and the grant" "$out"
   else expect "S9: without one that it stays on" 4 "$rc" "PACK FAILED.*The machine is on and billed" "$out"; fi
 done
 
@@ -1777,11 +1777,27 @@ expect "C3: the page mounts the volume over native's folder" 0 0 "mount --bind /
 expect "C3: with the session folder under the same mount" 0 0 "<SESSION_DIR>. is .<NODE_HOME>/hl/session1" "$pagetext"
 expect "S1: the page turns native's own service off before the download" 0 0 "systemctl disable --now hl-visor.service.*curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor " "$pagetext"
 expect "S2: the page tests the removal with a file that grants nothing" 0 0 "removal test, grants nothing' > /etc/sudoers.d/90-session1.*systemctl reboot.*test ! -e /etc/sudoers.d/90-session1" "$pagetext"
-expect "S12: and sees that file before the reboot, which is a block of its own" 0 0 "removal test, grants nothing' > /etc/sudoers.d/90-session1 *\`\`\`.*test -s /etc/sudoers.d/90-session1 && echo THERE.*\`\`\` *systemctl reboot *\`\`\`" "$pagetext"
-expect "S12: the real grant comes after the removal was seen, and is checked first" 0 0 "echo REMOVED.*visudo -cf /root/90-session1 && install -m 0440 /root/90-session1 /etc/sudoers.d/90-session1" "$pagetext"
+expect "S12: and sees that file before the reboot, which is a block of its own" 0 0 "removal test, grants nothing' > /etc/sudoers.d/90-session1 *\`\`\`.*test -s /etc/sudoers.d/90-session1 && echo THERE && cat /proc/sys/kernel/random/boot_id *\`\`\`[^\`]*\`send-command\`[^\`]*\`\`\` *systemctl reboot *\`\`\`" "$pagetext"
+expect "S12: the real grant comes after the removal was seen, only when sudo is refused without it, is checked first, and the block stops at the first failure" 0 0 "echo REMOVED.*\`\`\` *set -e *sudo -u <NODE_USER> -H sudo -V > /dev/null *rc=0; sudo -u <NODE_USER> -H sudo -n true || rc=.? *\[ \"\$rc\" = 1 \] *echo '<NODE_USER> ALL=(ALL) NOPASSWD: ALL' > /root/90-session1 *visudo -cf /root/90-session1 *install -m 0440 /root/90-session1 /etc/sudoers.d/90-session1 *rm /root/90-session1 *sudo -u <NODE_USER> -H sudo -n true && echo GRANTED *\`\`\`" "$pagetext"
+expect "S11: the volume is encrypted, and the page says what to do when it is not" 0 0 "create it with .--encrypted.\. Before it is attached, this must print .True.: *\`\`\` *aws ec2 describe-volumes --volume-ids <VOLUME> --region <REGION> --query 'Volumes\[\].Encrypted' --output text *\`\`\` *If it prints .False., do not attach or format it: [^\`]*Make a new one with .--encrypted. and check that one" "$pagetext"
+expect "S11: the look at the disk ends well only on exit 2 of blkid for a disk that is there" 0 0 "\`\`\` *set -e *lsblk -o [A-Z,]* *\[ -b <DEVICE> \] *rc=0; blkid -p <DEVICE> || rc=.?; \[ \"\$rc\" = 2 \] && echo EMPTY *\`\`\`" "$pagetext"
+expect "S11: after a failed format the page stops the machine" 0 0 "echo FORMATTED *\`\`\`[^\`]*mount nothing[^\`]*\`\`\` *aws ec2 stop-instances --instance-ids <INSTANCE> --region <REGION> *\`\`\`" "$pagetext"
 expect "S11: mkfs is a block of its own that checks the disk itself" 0 0 "\`\`\` *rc=0; blkid -p <DEVICE> || rc=.?; . \"\$rc\" = 2 . && .*SERIAL <DEVICE>.*<VOLUME_ID_WITHOUT_DASH>.*&& mkfs.ext4 <DEVICE> && echo FORMATTED *\`\`\`" "$pagetext"
 [ "$(grep -c 'mkfs.ext4 <DEVICE>' "$page")" = 1 ] && ok "S11: and mkfs stands nowhere else" || bad "S11: and mkfs stands nowhere else"
-expect "S10: after a boot native's service goes off before the volume is mounted, and the mounts are a block of their own" 0 0 "after a boot, in this order.*systemctl disable --now hl-visor.service *pgrep -a 'hl-visor|hl-node' *\`\`\`.*\`\`\` *mount <DEVICE> /mnt/s1 *mount --bind /mnt/s1/hl <NODE_HOME>/hl *\`\`\`" "$pagetext"
+expect "S10: after a boot native's service goes off before the volume is mounted, and the mounts are a block of their own" 0 0 "after a boot, in this order.*systemctl disable --now hl-visor.service *rc=0; pgrep -a 'hl-visor|hl-node' || rc=.?; \[ \"\$rc\" = 1 \] && echo NONE-RUNS *\`\`\`.*\`\`\` *set -e *dev=\".(lsblk -dnpo NAME,SERIAL | awk '.2 == \"<VOLUME_ID_WITHOUT_DASH>\" { print .1 }')\" *\[ -b \"\$dev\" \] *mount \"\$dev\" /mnt/s1 *mount --bind /mnt/s1/hl <NODE_HOME>/hl *\`\`\`" "$pagetext"
+# send-command reports the exit of a block's last command, so a good result must be exit 0 and an earlier failure must stop the block.
+none="rc=0; pgrep -a 'hl-visor|hl-node' || rc=\$?; [ \"\$rc\" = 1 ] && echo NONE-RUNS"
+[ "$(grep -cF -- "$none" "$page") $(grep -c '^ *pgrep ' "$page")" = "2 0" ] && ok "P6: both looks for a node take exit 1 of pgrep, and only that, as good" || bad "P6: both looks for a node take exit 1 of pgrep, and only that, as good"
+for l in "systemctl disable --now hl-visor.service" "sudo -u <NODE_USER> -H curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor -o" "install -m 0644 <REPO_DIR>/host/p2-s1-sudoers-rm.service" "mkdir -p /mnt/s1" "dd if=/dev/zero of=/mnt/s1/speed.tmp"; do
+  n="$(awk -v l="$l" '{ sub(/^ +/, "") } index($0, l) == 1 { n++; if (prev == "set -e") s++ } { prev = $0 } END { print n + 0, s + 0 }' "$page")"
+  [ "${n% *}" -gt 0 ] && [ "${n% *}" = "${n#* }" ] && ok "P6: set -e stands before: $l" || bad "P6: set -e stands before: $l (blocks, with set -e: $n)"
+done
+# The quotes in the blocks break a command typed into --parameters, so the page makes a file; its own command is run here.
+[ "$(grep -c -- '--parameters file://<FILE>$' "$page") $(grep -c -- '--parameters ' "$page")" = "1 1" ] && ok "P3: send-command takes its parameters from a file, everywhere" || bad "P3: send-command takes its parameters from a file, everywhere"
+conv="$(grep "^ *python3 -c '" "$page")"; conv="${conv%<BLOCK_FILE> > <FILE>}"
+printf '%s\n' "set -e" "$none" 'dev="$(echo a\b)"' > "$work/block"
+out="$(bash -c "$conv"' "$1"' page "$work/block" | python3 -c 'import json, sys; d = json.load(sys.stdin); print("\n".join(d["commands"])); print(d["executionTimeout"])')"
+[ "$out" = "$(cat "$work/block"; echo "['3600']")" ] && ok "P3: and that file holds a block with its quotes unchanged" || bad "P3: and that file holds a block with its quotes unchanged: $out"
 expect "N2: and so in the recovery after exit 4" 0 0 "Exit 4, .PACK FAILED.*disable --now hl-visor.service. before anything else.*the volume mounted again" "$pagetext"
 expect "S13: records.tgz is unpacked into a folder that git ignores" 0 0 "mkdir session1 && tar -xzf records.tgz -C session1" "$pagetext"
 expect "S3: the page names the grant file as the only one" 0 0 "without a password, by the file ./etc/sudoers.d/90-session1. and by no other" "$pagetext"
