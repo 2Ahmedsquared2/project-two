@@ -34,6 +34,7 @@ fn resting(oid: u64, user: User, side: Side, px: u64, cloid: Option<Cloid>) -> R
         cloid,
         t_ms: 0,
         prio: None,
+        reduce_only: false,
     }
 }
 
@@ -130,6 +131,9 @@ fn assert_kept(order: OrderReq, why: RejectReason) {
 /// The old order is cancelled, nothing is placed, and one oid is spent.
 fn assert_cancelled(order: OrderReq, want: OrderStatus) {
     let mut e = engine();
+    if order.reduce_only {
+        e.set_reduce_only(OLD);
+    }
     let out = modify(&mut e, OrderRef::Oid(OLD), order);
     assert_eq!(out.statuses_of(0), &[want]);
     assert_eq!(out.diffs.len(), 1);
@@ -253,6 +257,27 @@ fn an_unmodelled_replacement_still_cancels_the_old_order() {
     };
     for order in [reduce_only, trigger, reduce_only_zero] {
         assert_cancelled(order, OrderStatus::Unsupported);
+    }
+}
+
+/// Native refuses a modify that changes the reduce-only flag and the old
+/// order stays (37 of 38 recorded cases): no answer, and nothing changes.
+#[test]
+fn a_changed_reduce_only_flag_keeps_the_old_order() {
+    for old_flag in [false, true] {
+        let mut e = engine();
+        if old_flag {
+            e.set_reduce_only(OLD);
+        }
+        let before = book(&e);
+        let order = OrderReq {
+            reduce_only: !old_flag,
+            ..good()
+        };
+        let out = modify(&mut e, OrderRef::Oid(OLD), order);
+        assert_eq!(out.statuses_of(0), &[OrderStatus::Unsupported]);
+        assert_eq!(out.diffs, []);
+        assert_eq!((book(&e), e.next_oid()), (before, NEXT));
     }
 }
 

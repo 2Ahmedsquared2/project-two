@@ -436,6 +436,8 @@ pub struct RestingOrder {
     /// loader passes `None`; the engine then counts the order in
     /// `priority_unknown` and ranks it as 0.
     pub prio: Option<u64>,
+    /// The order's reduce-only flag.
+    pub reduce_only: bool,
 }
 
 /// Preallocation sizes. Exceeding them still works but allocates.

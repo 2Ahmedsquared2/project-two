@@ -96,6 +96,13 @@ pub trait Engine {
     /// native's diffs for that block so later blocks are compared from
     /// native's state.
     fn resync(&mut self, height: u64, native_diffs: &[BookDiff]);
+    /// [`Engine::resync`] with the whole block and what this engine answered
+    /// to it: native's responses say more than its diffs (cloids, oids of
+    /// orders that did not rest). The default uses the diffs only.
+    fn resync_block(&mut self, b: &crate::replay::ReplayBlock, out: &BlockOutcome) {
+        let _ = out;
+        self.resync(b.height(), b.native_diffs());
+    }
     /// Blocks whose native diffs `resync` could not apply so far (0 if it
     /// never fails).
     fn resync_errors(&self) -> u64 {

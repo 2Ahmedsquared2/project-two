@@ -41,6 +41,9 @@ pub struct SnapshotOrder {
     pub timestamp_ms: Option<u64>,
     /// Reduce-only flag (`reduceOnly`).
     pub reduce_only: bool,
+    /// Priority fee of the action that placed it (`priority`). Native's own
+    /// `l4Snapshots` does not print it; a book read from the state file has it.
+    pub priority: Option<u64>,
 }
 
 /// One coin's book: bids and asks, each in the node's order.
@@ -127,6 +130,8 @@ struct RawOrder {
     timestamp_ms: Option<u64>,
     #[serde(default)]
     reduce_only: bool,
+    #[serde(default)]
+    priority: Option<u64>,
 }
 
 type RawFile = (u64, Vec<(String, [Vec<(String, RawOrder)>; 2])>);
@@ -149,6 +154,7 @@ impl L4Snapshot {
                     cloid: o.cloid,
                     timestamp_ms: o.timestamp_ms,
                     reduce_only: o.reduce_only,
+                    priority: o.priority,
                 })
                 .collect()
         };

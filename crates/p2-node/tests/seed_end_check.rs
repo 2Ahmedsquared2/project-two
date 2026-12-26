@@ -284,7 +284,7 @@ fn a_zero_book_end_snapshot_fails() {
 fn orders_the_engine_cannot_hold_are_counted_and_block_the_label() {
     // A trigger order, a reduce-only order and an order of a coin with no grid.
     let trig = snap_order(&(9, 20, None), "A", "110.0", "1.0", ("trigger", false));
-    let red = snap_order(&(9, 21, None), "A", "111.0", "1.0", ("", true));
+    let red = snap_order(&(9, 4, None), "A", "111.0", "1.0", ("", true));
     let text = format!(
         r#"[{H},[["BTC",[[{}],[{trig},{red}]]],["ETH",[[],[{}]]]]]"#,
         snap_order(&(1, 1, None), "B", "100.0", "1.0", ("", false)),
@@ -293,9 +293,9 @@ fn orders_the_engine_cannot_hold_are_counted_and_block_the_label() {
     let (_, rep) = seeded(&text);
     assert_eq!(
         (rep.loaded, rep.trigger, rep.reduce_only, rep.unknown_coin),
-        (1, 1, 1, 1)
+        (2, 1, 1, 1)
     );
-    assert_eq!(rep.skipped(), 3);
+    assert_eq!(rep.skipped(), 2);
     let facts = LabelFacts {
         seeded: true,
         seed_skipped: rep.skipped(),
@@ -305,7 +305,7 @@ fn orders_the_engine_cannot_hold_are_counted_and_block_the_label() {
     };
     let l = verdict_label(2, 2, &facts);
     assert!(!l.starts_with("like-for-like"), "{l}");
-    assert!(l.contains("3 seed orders the engine cannot hold"), "{l}");
+    assert!(l.contains("2 seed orders the engine cannot hold"), "{l}");
 }
 
 #[test]

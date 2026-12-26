@@ -160,6 +160,7 @@ impl Mirror {
                     cloid: None,
                     timestamp_ms: None,
                     reduce_only: false,
+                    priority: None,
                 });
             }
             DiffKind::Update { new_sz, .. } => self.0[at.unwrap()].sz.clone_from(new_sz),
