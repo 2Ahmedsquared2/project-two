@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, missing_docs)]
 
 use hl_exec::{
-    BookDiff, Capacity, Engine, EngineConfig, Oid, OrderReq, Px, RestingOrder, Side, Sz, Tif, User,
-    UserAction,
+    BookDiff, CancelReq, Capacity, Engine, EngineConfig, Oid, OrderRef, OrderReq, Px, RestingOrder,
+    Side, Sz, Tif, User, UserAction,
 };
 
 const CAP: Capacity = Capacity {
@@ -99,4 +99,64 @@ fn snapshot_orders_without_priority_are_counted() {
     )
     .unwrap();
     assert_eq!(e.priority_unknown(), 1);
+}
+
+fn cancel(e: &mut Engine, t_ms: u64, oids: &[u64]) -> Vec<BookDiff> {
+    let one = |&o: &u64| CancelReq {
+        asset: 0,
+        target: OrderRef::Oid(Oid(o)),
+    };
+    let cancels: Vec<_> = oids.iter().map(one).collect();
+    let act = UserAction::Cancel {
+        user: User([1; 20]),
+        cancels: &cancels,
+    };
+    e.execute_block(t_ms, &[act]).diffs.clone()
+}
+
+/// 1 goes in front of 0. Whether 2, with more priority, then goes in front of
+/// 1 depends on whether 0 was 400 ms old when it left.
+#[test]
+fn an_order_in_front_of_an_old_one_keeps_its_place_when_that_leaves() {
+    for (left, want) in [(1399, [2, 1]), (1400, [1, 2])] {
+        let mut e = fresh();
+        block(&mut e, 1000, 0);
+        block(&mut e, 1300, 5);
+        assert_eq!(queue(&e), [1, 0]);
+        cancel(&mut e, left, &[0]);
+        block(&mut e, 1500, 9);
+        assert_eq!(queue(&e), want, "{left}");
+    }
+}
+
+#[test]
+fn the_place_is_kept_through_all_that_leave() {
+    let mut e = fresh();
+    block(&mut e, 1000, 0);
+    block(&mut e, 1300, 5);
+    block(&mut e, 1310, 6);
+    assert_eq!(queue(&e), [2, 1, 0]);
+    cancel(&mut e, 1400, &[0]);
+    // 1 is 110 ms old, but its place is fixed, and so is that of 2.
+    cancel(&mut e, 1410, &[1]);
+    block(&mut e, 1420, 9);
+    assert_eq!(queue(&e), [2, 3]);
+}
+
+#[test]
+fn a_correction_gives_the_place_back() {
+    let mut e = fresh();
+    block(&mut e, 1000, 0);
+    block(&mut e, 1300, 5);
+    cancel(&mut e, 1400, &[0]);
+    // Native did not cancel: 0 is there, and leaves too late to matter.
+    e.resync(&[]).unwrap();
+    assert_eq!(queue(&e), [1, 0]);
+    let mut e = fresh();
+    block(&mut e, 1000, 0);
+    block(&mut e, 1300, 5);
+    let d = cancel(&mut e, 1400, &[0]);
+    e.resync(&d).unwrap();
+    block(&mut e, 1410, 9);
+    assert_eq!(queue(&e), [1, 2]);
 }
