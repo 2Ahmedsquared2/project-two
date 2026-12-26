@@ -155,7 +155,10 @@ impl Budget {
     }
 }
 
-/// Whose transfer, from where, how much.
+/// What a transfer to a new account costs on top, in millionths.
+pub const NEW_ACCOUNT: i128 = 1_000_000;
+
+/// Whose transfer, from where, how much with the cost of a new account.
 type Sent = (u32, Purse, i128);
 
 /// How far an account's margin covers an order that matches at once.
@@ -292,6 +295,9 @@ pub enum Change {
     /// Millionths from one purse to another. A side that is not followed is
     /// `None`.
     Send(Option<(u32, Purse)>, Option<(u32, Purse)>, i128),
+    /// Millionths from a purse to an account that is not there yet, which costs
+    /// [`NEW_ACCOUNT`] on top.
+    Create(u32, Purse, i128),
     /// Child vaults whose positions were netted on these assets.
     Netting(Vec<u32>, Vec<Asset>),
 }
@@ -957,13 +963,21 @@ impl Margin {
                 }
             }
         }
-        if let Change::Send(from, to, micro) = *change {
+        let sends = match *change {
+            Change::Send(from, to, micro) => Some((from, to, micro, 0)),
+            Change::Create(uid, purse, micro) => {
+                let all = micro.saturating_add(NEW_ACCOUNT);
+                Some((Some((uid, purse)), None, all, NEW_ACCOUNT))
+            }
+            _ => None,
+        };
+        if let Some((from, to, micro, fee)) = sends {
             let room = from.and_then(|(uid, purse)| self.sendable(uid, purse));
             if let Some((uid, purse)) = from {
                 self.sent.push(((uid, purse, micro), room));
             }
             match room {
-                Some((_, most)) if most < micro => return,
+                Some((_, most)) if most < micro - fee => return,
                 Some((least, _)) if least >= micro => {}
                 // Whether it goes through is not known: for the rest of the
                 // block neither is what the two have.
@@ -1082,6 +1096,10 @@ impl Margin {
                 if let Some((uid, purse)) = to {
                     self.pay(uid, purse, micro);
                 }
+            }
+            Change::Create(uid, purse, micro) => {
+                let all = micro.saturating_add(NEW_ACCOUNT);
+                self.pay(uid, purse, all.saturating_neg());
             }
             Change::Netting(ref kids, ref assets) => {
                 // Netting itself was never seen to change a position.
@@ -1328,7 +1346,8 @@ impl Margin {
 
     /// How far an order that matches at once is covered. Where
     /// [`Self::budget`] says nothing, one that passes the check at its full
-    /// size is; so is one that only reduces a position.
+    /// size is, its margin taken at the mark as [`Budget::take`] does; so is one
+    /// that only reduces a position.
     #[must_use]
     pub fn cover(&self, uid: u32, asset: Asset, side: Side, px: u64, sz: u64) -> Cover {
         if !self.assets.contains_key(&asset) {
@@ -1337,9 +1356,20 @@ impl Margin {
         if let Some(b) = self.budget(uid, asset, side) {
             return Cover::UpTo(b);
         }
-        let whole = self.measure(uid, asset, side, px, sz, false);
-        match whole.map(|f| f.verdict()) {
-            Some(Verdict::Pass) => Cover::Whole,
+        let Some(mut whole) = self.measure(uid, asset, side, px, sz, false) else {
+            return Cover::Unknown;
+        };
+        // The figures take a price under the mark as it is.
+        let mark = i128::from(self.asset(asset).mark);
+        let under = mark.saturating_sub(i128::from(px)).max(0);
+        if under > 0 {
+            let lev = self.position(uid, asset).map(|p| p.lev);
+            let lev = lev.unwrap_or(self.default_pos(asset).lev).max(1);
+            let more = fdiv(mul(under, i128::from(sz)), i128::from(lev));
+            whole.room = whole.room.saturating_sub(more).saturating_sub(1);
+        }
+        match whole.verdict() {
+            Verdict::Pass => Cover::Whole,
             _ => Cover::Unknown,
         }
     }

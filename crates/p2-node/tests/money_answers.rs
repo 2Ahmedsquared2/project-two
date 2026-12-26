@@ -6,6 +6,7 @@ use hl_node_convert::snapshot::L4Snapshot;
 use p2_node::engine::{ActionResult, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
 use p2_node::replay::ReplayBlock;
+use p2_node::signer::KnownAddresses;
 use serde_json::{json, Value};
 
 const T: u64 = 1_700_000_000_000;
@@ -34,7 +35,7 @@ fn engine() -> HlExecEngine {
     let users = [u(1), u(2), u(3)];
     let modes = json!([[u(1), "i"], [u(2), "u"], [u(3), "p"]]);
     let full: Vec<_> = (100..111).map(|b| json!([u(2), u(b), 10])).collect();
-    let seed = json!({"height": 10, "masters": [[u(2), u(3)]], "users": users, "approvals": full,
+    let seed = json!({"height": 10, "masters": [[u(2), u(3)], [u(14), u(1)]], "users": users, "approvals": full,
         "builders": [[u(21), 100 * MICRO], [u(22), 100 * MICRO - 10_000], [u(100), 100 * MICRO]],
         "agents": {"main": [[u(1), u(11)]], "extra": []},
         "margin": {"dexes": [0], "assets": [["P", 100, 100, 10, false]], "users": modes,
@@ -46,7 +47,18 @@ fn engine() -> HlExecEngine {
             "modes": [[u(2), "u"], [u(3), "p"]]}}});
     e.seed_accounts(&serde_json::from_value(seed).unwrap())
         .unwrap();
+    // 60 is in native's state, but no account we follow.
+    let mut table = 10u64.to_be_bytes().to_vec();
+    for n in [1, 2, 3, 11, 60] {
+        table.extend([n; 20]);
+    }
+    e.seed_addresses(KnownAddresses::from_bytes(&table).unwrap())
+        .unwrap();
     e
+}
+
+fn usd(to: u8, amount: &str) -> Value {
+    json!({"type": "usdSend", "destination": u(to), "amount": amount, "time": 1})
 }
 
 fn ask_at(e: &mut HlExecEngine, ms: u64, user: u8, actions: &[Value]) -> Vec<Option<Value>> {
@@ -281,4 +293,108 @@ fn the_agents_are_native_s_after_a_correction() {
     corrected(&mut e, 1, &approve(2), &ok().unwrap());
     let pending = err("User has pending agent removal");
     assert_eq!(ask_at(&mut e, T + 100, 1, &[approve(13)]), [pending]);
+}
+
+/// One that may have gone through leaves nothing known of its two sides.
+#[test]
+fn what_follows_a_transfer_in_doubt_has_no_answer() {
+    let sub =
+        json!({"type": "subAccountTransfer", "subAccountUser": u(2), "isDeposit": true, "usd": 1});
+    let bare = json!({"type": "usdSend", "destination": "63".repeat(20), "amount": "1", "time": 1});
+    for first in [sub, usd(99, "49.5"), bare, usd(2, "29.0000001")] {
+        let got = ask_at(&mut engine(), T, 1, &[first.clone(), usd(2, "50")]);
+        assert_eq!(got[1], None, "{first}");
+    }
+}
+
+#[test]
+fn an_account_whose_mode_changes_in_the_block_has_no_old_mode() {
+    let class = json!({"type": "usdClassTransfer", "amount": "1", "toPerp": false, "nonce": 1});
+    let to = |mode: &str| json!({"type": "userSetAbstraction", "user": u(2), "abstraction": mode, "nonce": 1});
+    let got = ask_at(&mut engine(), T, 2, &[to("i"), class.clone()]);
+    assert_eq!(got[1], None);
+    let got = ask_at(&mut engine(), T, 2, &[to("u"), class]);
+    assert_eq!(
+        got[1],
+        err("Action disabled when unified account is active")
+    );
+}
+
+/// Named by an earlier action, or in no table we have: it may be there.
+#[test]
+fn an_account_that_may_be_there_leaves_the_dollar_open() {
+    let short = err("Insufficient balance for withdrawal.");
+    // An earlier block named 99.
+    let vote = json!({"type": "VoteEthDepositAction", "user": u(99), "nonce": 1});
+    let mut e = engine();
+    corrected(&mut e, 3, &vote, &ok().unwrap());
+    assert_eq!(ask_at(&mut e, T, 1, &[usd(99, "49")]), [ok()]);
+    let mut e = engine();
+    corrected(&mut e, 3, &vote, &ok().unwrap());
+    let got = ask_at(&mut e, T, 1, &[usd(99, "50.01"), usd(99, "49.01")]);
+    assert_eq!(got, [short, None]);
+    let mut e = engine();
+    corrected(&mut e, 3, &vote, &ok().unwrap());
+    corrected(&mut e, 1, &usd(99, "10"), &ok().unwrap());
+    assert_eq!(ask_at(&mut e, T, 1, &[usd(2, "39.5")]), [None]);
+}
+
+/// Only the first of them pays the dollar.
+#[test]
+fn two_transfers_of_a_block_to_one_new_account() {
+    let three = [usd(99, "10"), usd(99, "10"), usd(2, "28.5")];
+    let got = ask_at(&mut engine(), T, 1, &three);
+    assert_eq!(got[2], None);
+}
+
+#[test]
+fn a_builder_that_moves_its_money_has_no_answer() {
+    let approve =
+        json!({"type": "approveBuilderFee", "builder": u(21), "maxFeeRate": "0.05%", "nonce": 1});
+    let got = ask_at(&mut engine(), T, 1, &[usd(21, "1"), approve]);
+    assert_eq!(got[1], None);
+}
+
+#[test]
+fn an_address_native_has_is_no_new_agent() {
+    let approve = |agent: u8| json!({"type": "approveAgent", "agentAddress": u(agent), "agentName": "a", "nonce": 1});
+    assert_eq!(ask(1, approve(60)), None);
+    // A transfer made the account.
+    let mut e = engine();
+    corrected(&mut e, 1, &usd(61, "1"), &ok().unwrap());
+    assert_eq!(ask_at(&mut e, T, 1, &[approve(61)]), [None]);
+}
+
+/// Some senders leave out the `0x`.
+#[test]
+fn a_destination_without_its_prefix_still_gets_the_money() {
+    let mut to = send("spot", 1, "1");
+    to["destination"] = "02".repeat(20).into();
+    let tok = |amount: &str| json!({"type": "spotSend", "destination": u(1), "token": "TOK:0x7", "amount": amount, "time": 1});
+    let mut dex = tok("1.5");
+    dex["type"] = "sendAsset".into();
+    dex["sourceDex"] = "spot".into();
+    dex["destinationDex"] = "spot".into();
+    let alone = ask(2, dex.clone());
+    assert_eq!(alone, err("Insufficient balance for token transfer"));
+    let mut e = engine();
+    let (a, b) = (u(1), u(2));
+    let act = |user, action| UserAction {
+        action_type: "sendAsset",
+        action,
+        nonce: 1,
+        user: Some(user),
+        vault_address: None,
+        expires_after: None,
+        signature: None,
+    };
+    let out = e.execute_block(T * 1_000_000, &[act(&a, &to), act(&b, &dex)]);
+    assert!(matches!(out.results[1], ActionResult::Unsupported));
+}
+
+#[test]
+fn a_sub_account_transfer_of_nothing_has_no_answer() {
+    let sub = |usd: u64| json!({"type": "subAccountTransfer", "subAccountUser": u(14), "isDeposit": true, "usd": usd});
+    assert_eq!(ask(1, sub(1)), ok());
+    assert_eq!(ask(1, sub(0)), None);
 }

@@ -215,6 +215,19 @@ fn addresses(text: &str) -> Vec<User> {
     out
 }
 
+/// Every address in an action's body.
+fn named(body: &Value) -> Vec<User> {
+    let to = body["destination"].as_str().and_then(destination);
+    let mut all = addresses(&body.to_string());
+    all.extend(to);
+    all
+}
+
+/// Whether the action names `user`.
+pub(crate) fn names(a: &UserAction<'_>, user: User) -> bool {
+    !APPLIED.contains(&a.action_type) && named(a.action).contains(&user)
+}
+
 /// Every account whose funds the action may move.
 pub(crate) fn who_may_move(a: &UserAction<'_>) -> Vec<User> {
     let (who, ty, body) = unwrapped(a);
@@ -224,7 +237,7 @@ pub(crate) fn who_may_move(a: &UserAction<'_>) -> Vec<User> {
     let signer = a.user.and_then(address);
     let vault = a.vault_address.and_then(address);
     let some = [who, signer, vault].into_iter().flatten();
-    let mut all: Vec<User> = some.chain(addresses(&body.to_string())).collect();
+    let mut all: Vec<User> = some.chain(named(body)).collect();
     all.sort_unstable_by_key(|u| u.0);
     all.dedup();
     all

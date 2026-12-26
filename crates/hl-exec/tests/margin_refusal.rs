@@ -115,6 +115,19 @@ fn a_leg_that_matches_at_once_is_measured_as_one_lot() {
     assert!(matches!(st[0], OrderStatus::Placed { .. }));
 }
 
+/// A buy under the mark needs what it needs at the mark: 202 lots 1,010 of the
+/// 1,000, whatever rests on the other side.
+#[test]
+fn a_leg_that_matches_under_the_mark_is_covered_at_the_mark() {
+    for (lots, sure) in [(202, false), (199, true)] {
+        let mut e = engine();
+        run(&mut e, POOR, &[req(Side::Ask, 110, 200, Tif::Alo)]);
+        run(&mut e, RICH, &[req(Side::Ask, 99, 500, Tif::Alo)]);
+        let st = run(&mut e, POOR, &[req(Side::Bid, 99, lots, Tif::Ioc)]);
+        assert_eq!(st[0] != OrderStatus::Unsupported, sure, "{lots}: {st:?}");
+    }
+}
+
 /// 200 lots need 1,000 at leverage 20 and 2,000 at 10.
 #[test]
 fn what_an_action_does_to_an_account_counts_from_its_place_in_the_block() {
