@@ -682,24 +682,22 @@ Text has no `asset=`.
 
 ## 6. Build order
 
-Models follow the lead's rule: thinking and review on Fable, building on Opus, simple jobs on Sonnet.
-Every step is one PR, test first, through the gate and
-the latency review (steps that touch `engine.rs` or the book slot are hot path: before and after
-numbers on a quiet machine, not on the Mac). Session 1 is AWS and needs Ahmed's yes; no step here
-runs AWS.
+Every step is one PR, test first, reviewed for correctness and for latency (steps that touch
+`engine.rs` or the book slot are hot path: before and after numbers on a quiet machine). No step here
+needs a cloud machine; session 1 does.
 
-| Step | What | Needs | Files | Who | Done when |
-|---|---|---|---|---|---|
-| B0 | Today's counts of 5.5 (four functions and their tests) | nothing | `scripts/margin_scan.py`, its test | python, Sonnet | the four counts are in `M&L` with commands; the abstraction fallback is kept or dropped |
-| B1 | Ids and tables: `UserId`, `AccountRules`, `UserAcct`, `Position`, `SpotCell`, `AssetState`, slabs, journal and undo. No rule yet | nothing | new `crates/hl-exec/src/account.rs`; `types.rs` (`Capacity`); `engine.rs` only to own the struct and call undo | rust, Opus | unit tests of alloc, free, undo; zero allocation after warm-up shown by the existing allocation test |
-| B2 | The hook: `admit_state` called from `place_admitted` and `modify`, the maker hook at a fill, `reduce_only` and `UserId` in the book slot; all checks answer "pass" | B1 | `engine.rs`, book code | rust, Opus | every existing test passes unchanged; replay output identical on the test window |
-| B3 | Abstraction fallback and the price band with a reference price fed from outside | B0, B2 | new `limits.rs`, adapter texts | rust, Opus | unit tests of 5.5; `block_count.py count` before and after |
-| B4 | State-file reader: the day the snapshot arrives (section 7). Python first, to a flat file of cells | the snapshot | new `scripts/state_dump.py` | python, Opus; Fable reads the layout | the three reads of section 7 answered in a note; cells per table counted |
-| B5 | Task 3: positions from fills, reduce-only check, seed from B4 or from `startPosition` | B2; B4 or `node_fills` | new `position.rs`, adapter (`leg` no longer drops `r: true`), `from_snapshot` | rust, Opus | pass line of 2.5 |
-| B6 | `margin_fit.py`: candidates M1 to M4 scored | B4, `node_fills`, the mark key (G4.3) | new script | python, Opus; Fable reviews the fit for honesty (fit half, report half) | one candidate with zero wrong answers on the report half, or a written "none fits" with the residue |
-| B7 | Task 4 in Rust: the winner of B6, `updateLeverage`, `updateIsolatedMargin`, fees | B5, B6 | new `margin.rs`, adapter (two action types) | rust, Opus | pass line of 3.5 |
-| B8 | Task 5: spot cells, holds, the check | B2, B4 | new `spot.rs`, adapter texts | rust, Opus | hold-sum test of 4.5, then its pass line |
-| B9 | Task 7, rest: open-order limit, OI cap | B2; B5 for the OI cap; B4 for `cum_vlm` | `limits.rs` | rust, Opus | pass line of 5.5 |
+| Step | What | Needs | Files | Done when |
+|---|---|---|---|---|
+| B0 | Today's counts of 5.5 (four functions and their tests) | nothing | `scripts/margin_scan.py`, its test | the four counts are in `M&L` with commands; the abstraction fallback is kept or dropped |
+| B1 | Ids and tables: `UserId`, `AccountRules`, `UserAcct`, `Position`, `SpotCell`, `AssetState`, slabs, journal and undo. No rule yet | nothing | new `crates/hl-exec/src/account.rs`; `types.rs` (`Capacity`); `engine.rs` only to own the struct and call undo | unit tests of alloc, free, undo; zero allocation after warm-up shown by the existing allocation test |
+| B2 | The hook: `admit_state` called from `place_admitted` and `modify`, the maker hook at a fill, `reduce_only` and `UserId` in the book slot; all checks answer "pass" | B1 | `engine.rs`, book code | every existing test passes unchanged; replay output identical on the test window |
+| B3 | Abstraction fallback and the price band with a reference price fed from outside | B0, B2 | new `limits.rs`, adapter texts | unit tests of 5.5; `block_count.py count` before and after |
+| B4 | State-file reader: the day the snapshot arrives (section 7). Python first, to a flat file of cells | the snapshot | new `scripts/state_dump.py` | the three reads of section 7 answered in a note; cells per table counted |
+| B5 | Task 3: positions from fills, reduce-only check, seed from B4 or from `startPosition` | B2; B4 or `node_fills` | new `position.rs`, adapter (`leg` no longer drops `r: true`), `from_snapshot` | pass line of 2.5 |
+| B6 | `margin_fit.py`: candidates M1 to M4 scored | B4, `node_fills`, the mark key (G4.3) | new script | one candidate with zero wrong answers on the report half, or a written "none fits" with the residue |
+| B7 | Task 4 in Rust: the winner of B6, `updateLeverage`, `updateIsolatedMargin`, fees | B5, B6 | new `margin.rs`, adapter (two action types) | pass line of 3.5 |
+| B8 | Task 5: spot cells, holds, the check | B2, B4 | new `spot.rs`, adapter texts | hold-sum test of 4.5, then its pass line |
+| B9 | Task 7, rest: open-order limit, OI cap | B2; B5 for the OI cap; B4 for `cum_vlm` | `limits.rs` | pass line of 5.5 |
 
 Parallel, with no shared file: **B0, B1** now. After B2: **B3**, and after the snapshot **B4, then B5,
 B8** side by side (`position.rs` and `spot.rs`; each adds its own arm to the adapter's text table,
@@ -714,7 +712,7 @@ Risks:
   and 5 have no start (3.4, 4.4). Fallback: public per-user answers for the users of one 500-block
   window, taken near the snapshot height; inexact, good for a fit, not for a pass line.
 - Clean room: the state file is an output the node writes, like the blocks. Reading its keys is
-  reading data. If the lead rules that it is not allowed, the fallback above is the only source.
+  reading data. If that turns out not to be allowed, the fallback above is the only source.
 - Mark prices: if no price action matches the saved `markPx`, margin and the band stay inexact.
 - Unmodelled events (transfers, funding, liquidation) spoil the accounts of the users they touch.
   The design marks such users `Unknown` and reports how many legs that costs; it never guesses.
