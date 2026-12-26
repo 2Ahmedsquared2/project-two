@@ -1,5 +1,5 @@
 //! The memory of a streamed replay does not grow with the number of blocks.
-//! The probe is the number of streamed items (raw line plus prepared block)
+//! The probe is the number of streamed items (a raw line or its prepared block)
 //! alive at once; the in-memory run keeps every block, the stream a few. The
 //! workspace forbids `unsafe`, so there is no counting allocator here; the
 //! peak resident memory of the real command is in the PR's table. This file
