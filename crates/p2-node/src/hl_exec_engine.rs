@@ -1197,6 +1197,8 @@ impl HlExecEngine {
             {
                 Some(json!({"status": "ok", "response": {"type": "default"}}))
             }
+            // Recorded on `batchModify` only.
+            (_, Some(OrderStatus::Rejected(RejectReason::ModifyChangesOrder))) => None,
             (Some(l), Some(OrderStatus::Rejected(r)))
                 if legs.len() == 1 && !self.target_in_doubt(user, l.order.asset, &l.target) =>
             {
@@ -3026,6 +3028,7 @@ fn bbo_text(g: &AssetGrid, bid: Option<Px>, ask: Option<Px>) -> Option<String> {
 fn modify_refusal(g: &AssetGrid, r: RejectReason) -> Option<String> {
     match r {
         RejectReason::ModifyUnknownOrder => Some("Cannot modify canceled or filled order".into()),
+        RejectReason::ModifyChangesOrder => Some("Attempted to modify to invalid new order".into()),
         RejectReason::AloWouldCross { bid, ask } => Some(format!(
             "Error placing new order during modify: Post only order would have immediately matched, bbo was {}.",
             bbo_text(g, bid, ask)?

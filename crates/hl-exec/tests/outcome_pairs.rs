@@ -492,12 +492,12 @@ fn a_modify_takes_its_old_order_off_and_then_matches_both_books() {
     let st = modify(&mut e, 1, leg(YES, Side::Bid, 60, 3, Tif::Alo));
     assert_eq!(st, PARTNER_CROSS);
     assert_eq!(diffs(&e), [(YES, 1, DiffKind::Remove)]);
-    // The old order is no order of the user's to meet any more.
+    // To the other side: native refuses, and the old order stays.
     let book = [rest(1, ME, YES, Side::Ask, 58, 5)];
     let mut e = engine(&book);
     let st = modify(&mut e, 1, leg(YES, Side::Bid, 60, 3, Tif::Alo));
-    assert_eq!(st, filled(NEXT, 0, 0, 3));
-    assert_eq!(diffs(&e), [(YES, 1, DiffKind::Remove), (YES, NEXT, new(3))]);
+    assert_eq!(st, OrderStatus::Rejected(RejectReason::ModifyChangesOrder));
+    assert_eq!(diffs(&e), []);
 }
 
 /// Tokens: 0 the quote, 8 the base of YES, 9 the base of NO, one wei a lot.

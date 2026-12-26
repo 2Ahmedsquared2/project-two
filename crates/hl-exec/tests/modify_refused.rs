@@ -260,25 +260,31 @@ fn an_unmodelled_replacement_still_cancels_the_old_order() {
     }
 }
 
-/// Native refuses a modify that changes the reduce-only flag and the old
-/// order stays (37 of 38 recorded cases): no answer, and nothing changes.
+/// "Attempted to modify to invalid new order": a replacement on the other side
+/// or with the other reduce-only flag. The old order stays, no oid is spent.
 #[test]
-fn a_changed_reduce_only_flag_keeps_the_old_order() {
-    for old_flag in [false, true] {
-        let mut e = engine();
-        if old_flag {
-            e.set_reduce_only(OLD);
-        }
-        let before = book(&e);
-        let order = OrderReq {
-            reduce_only: !old_flag,
-            ..good()
-        };
-        let out = modify(&mut e, OrderRef::Oid(OLD), order);
-        assert_eq!(out.statuses_of(0), &[OrderStatus::Unsupported]);
-        assert_eq!(out.diffs, []);
-        assert_eq!((book(&e), e.next_oid()), (before, NEXT));
+fn a_changed_side_or_reduce_only_flag_keeps_the_old_order() {
+    let side = OrderReq {
+        side: Side::Ask,
+        px: Px(100),
+        ..good()
+    };
+    let flag = OrderReq {
+        reduce_only: true,
+        ..good()
+    };
+    for order in [side, flag] {
+        assert_kept(order, RejectReason::ModifyChangesOrder);
     }
+    // The other way round: a reduce-only order replaced by a plain one.
+    let mut e = engine();
+    e.set_reduce_only(OLD);
+    let before = book(&e);
+    let out = modify(&mut e, OrderRef::Oid(OLD), good());
+    let want = OrderStatus::Rejected(RejectReason::ModifyChangesOrder);
+    assert_eq!(out.statuses_of(0), &[want]);
+    assert_eq!(out.diffs, []);
+    assert_eq!((book(&e), e.next_oid()), (before, NEXT));
 }
 
 /// In one `batchModify` a refused leg leaves the order for the next leg, and
