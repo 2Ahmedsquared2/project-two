@@ -195,6 +195,104 @@ fn an_unexplained_order_puts_only_its_owner_in_doubt() {
     assert!(matches!(r[1], ActionResult::Response(_)));
 }
 
+/// What native's own answers after the last printed oid spent decides, also
+/// where we gave another answer: a margin refusal takes two, one off the tick
+/// none. The passes run in native's order, not the file's.
+#[test]
+fn a_correction_takes_the_next_oid_from_natives_answers() {
+    let margin = json!({"error": "Insufficient margin to place order. asset=0"});
+    let tick = json!({"error": "Price must be divisible by tick size. asset=0"});
+    let unknown = json!({"error": "Never recorded. asset=0"});
+    for (last, next) in [
+        (vec![margin.clone()], 53),
+        (vec![margin.clone(), tick.clone(), margin], 55),
+        (vec![tick], 51),
+        // Ours rested: one oid.
+        (vec![unknown], 52),
+    ] {
+        let mut e = seeded(&json!([]), 5);
+        let legs = vec![order(true, "Gtc", None); last.len()];
+        let alo = orders(&[order(true, "Alo", None)], &json!("na"));
+        let rests = |oid: u64| json!([{"resting":{"oid":oid}}]);
+        let acts = [
+            (
+                A,
+                orders(&legs[..1], &json!("na")),
+                statuses("order", &rests(50)),
+            ),
+            (
+                A,
+                orders(&legs, &json!("na")),
+                statuses("order", &json!(last)),
+            ),
+            (A, alo, statuses("order", &rests(49))),
+        ];
+        let b = block(
+            11,
+            &acts,
+            &json!([new_diff(A, 49, "1.0"), new_diff(A, 50, "1.0")]),
+        );
+        let out = run(&mut e, &b);
+        e.resync_block(&b, &out);
+        assert_eq!(e.next_oid(), next, "{last:?}");
+    }
+}
+
+/// Native fills a merge, split or negate itself: four oids for one outcome,
+/// eight for a question. A trailing stop takes one and prints it.
+#[test]
+fn outcome_actions_and_trailing_stops_take_oids() {
+    let outcome = |k: &str, v: Value| {
+        let mut act = json!({"type": "userOutcome"});
+        act[k] = v;
+        act
+    };
+    let done = json!({"status": "ok", "response": {"type": "default"}});
+    let one = json!({"outcome": 7, "amount": "1"});
+    let trailing = json!({"type": "trailingStop", "asset": 0, "isBuy": false, "sz": "1",
+        "reduceOnly": true, "retracement": {"pct": "1%"}, "activationPx": null});
+    let stop = |oid: u64| json!({"status": "ok", "response": {"type": "trailingStop", "data": {"oid": oid}}});
+    for (act, answer, spent) in [
+        (outcome("mergeOutcome", one.clone()), done.clone(), 4),
+        (outcome("splitOutcome", one), done.clone(), 4),
+        (
+            outcome("mergeQuestion", json!({"question": 3, "amount": null})),
+            done.clone(),
+            8,
+        ),
+        (
+            outcome(
+                "negateOutcome",
+                json!({"question": 3, "outcome": 7, "amount": "1"}),
+            ),
+            done,
+            8,
+        ),
+        (trailing, stop(5), 1),
+    ] {
+        // Alone: the next block starts after them.
+        let mut e = seeded(&json!([]), 5);
+        let b = block(11, &[(A, act.clone(), answer.clone())], &json!([]));
+        let out = run(&mut e, &b);
+        assert_eq!(e.next_oid(), 5 + spent, "ours {act}");
+        e.resync_block(&b, &out);
+        assert_eq!(e.next_oid(), 5 + spent, "corrected {act}");
+        // With an order after them, whose oid is then ours too.
+        let mut e = seeded(&json!([]), 5);
+        let rests = statuses("order", &json!([{"resting": {"oid": 5 + spent}}]));
+        let buy = orders(&[order(true, "Gtc", None)], &json!("na"));
+        let c = block(
+            11,
+            &[(A, act, answer), (A, buy, rests.clone())],
+            &json!([new_diff(A, 5 + spent, "1.0")]),
+        );
+        let out = run(&mut e, &c);
+        assert_eq!(out.results[1], ActionResult::Response(rests));
+        e.resync_block(&c, &out);
+        assert_eq!(e.next_oid(), 6 + spent);
+    }
+}
+
 /// The last leg took an oid and printed none: ours, moved by the distance
 /// between the last oid both sides printed, says what native assigns next.
 #[test]
@@ -287,14 +385,18 @@ fn trigger(cloid: &str) -> Value {
 fn a_waiting_trigger_order_is_never_called_unknown() {
     let mut e = seeded(&json!([]), 5);
     let waits = statuses("order", &json!(["waitingForTrigger"]));
-    let next = statuses("order", &json!([{"resting":{"oid":6}}]));
+    // How many oids this took was not recorded.
+    let unknown = statuses("order", &json!([{"error": "Never recorded. asset=0"}]));
+    let next = statuses("order", &json!([{"resting":{"oid":7}}]));
+    let one = orders(&[order(true, "Gtc", None)], &json!("na"));
     let b = block(
         11,
         &[
             (A, orders(&[trigger(CLOID)], &json!("na")), waits),
-            (B, orders(&[order(true, "Gtc", None)], &json!("na")), next),
+            (B, one.clone(), unknown),
+            (B, one, next),
         ],
-        &json!([new_diff(B, 6, "1.0")]),
+        &json!([new_diff(B, 7, "1.0")]),
     );
     let out = run(&mut e, &b);
     e.resync_block(&b, &out);
@@ -318,6 +420,78 @@ fn a_waiting_trigger_order_is_never_called_unknown() {
     for clear in &r[2..] {
         assert!(matches!(clear, ActionResult::Response(_)), "{clear:?}");
     }
+}
+
+/// Native prints no oid for a waiting trigger, but the orders around it say
+/// which it took, whatever we answered: from the next one printed, or from the
+/// one before.
+#[test]
+fn the_oids_native_prints_say_which_a_waiting_trigger_took() {
+    let waits = || statuses("order", &json!(["waitingForTrigger"]));
+    let stop = || orders(&[trigger(CLOID)], &json!("na"));
+    let one = || orders(&[order(true, "Gtc", None)], &json!("na"));
+    let rests = |oid: u64| statuses("order", &json!([{"resting":{"oid":oid}}]));
+    // Two oids, and ours would have rested with one.
+    let margin = statuses(
+        "order",
+        &json!([{"error":"Insufficient margin to place order. asset=0"}]),
+    );
+    let before = [
+        (A, stop(), waits()),
+        (B, one(), margin.clone()),
+        (B, one(), rests(23)),
+    ];
+    let after = [
+        (B, one(), rests(17)),
+        (B, one(), margin),
+        (A, stop(), waits()),
+    ];
+    for (acts, new) in [(before, 23), (after, 17)] {
+        let e = &mut seeded(&json!([]), 5);
+        let b = block(11, &acts, &json!([new_diff(B, new, "1.0")]));
+        let out = run(e, &b);
+        e.resync_block(&b, &out);
+        assert_eq!(answer(e, 12, cancel(19)).0, never_placed());
+        assert_eq!(answer(e, 13, cancel(20)).0, cancelled());
+        assert_eq!(answer(e, 14, by_cloid(CLOID)).0, never_placed());
+    }
+}
+
+/// Two printed oids with more between them than the answers spend: one of the
+/// orders ran elsewhere, so the trigger's oid stays unknown.
+#[test]
+fn printed_oids_that_do_not_add_up_name_no_trigger() {
+    let waits = statuses("order", &json!(["waitingForTrigger"]));
+    let one = || orders(&[order(true, "Gtc", None)], &json!("na"));
+    let rests = |oid: u64| statuses("order", &json!([{"resting":{"oid":oid}}]));
+    let e = &mut seeded(&json!([]), 5);
+    let b = block(
+        11,
+        &[
+            (B, one(), rests(20)),
+            (A, orders(&[trigger(CLOID)], &json!("na")), waits),
+            (B, one(), rests(25)),
+        ],
+        &json!([new_diff(B, 20, "1.0"), new_diff(B, 25, "1.0")]),
+    );
+    let out = run(e, &b);
+    e.resync_block(&b, &out);
+    let later = block(
+        12,
+        &[(A, by_cloid(CLOID), refused()), (A, cancel(21), refused())],
+        &json!([]),
+    );
+    let r = run(e, &later).results;
+    assert_eq!(r, [ActionResult::Unsupported, ActionResult::Unsupported]);
+    // Native cancels it: the cloid is free, and known to be.
+    let b = block(
+        13,
+        &[(A, by_cloid(CLOID), statuses("cancel", &json!(["success"])))],
+        &json!([]),
+    );
+    let out = run(e, &b);
+    e.resync_block(&b, &out);
+    assert_eq!(answer(e, 14, by_cloid(CLOID)).0, never_placed());
 }
 
 /// A trigger order of the snapshot is cancelled as native does it, once, and
@@ -409,6 +583,69 @@ fn a_modify_that_changes_the_reduce_only_flag_is_unsupported() {
     let out = run(&mut e, &b);
     assert_eq!(out.results, [ActionResult::Unsupported]);
     assert_eq!(out.book_diffs, []);
+}
+
+/// The same with an oid printed after them: the modifies took the two before
+/// it, in their order, so each cloid has its order.
+#[test]
+fn a_printed_oid_tells_look_alike_modifies_apart() {
+    let mut e = seeded(&json!([bid(A, 1, &json!({})), bid(A, 2, &json!({}))]), 5);
+    let ok = json!({"status":"ok","response":{"type":"default"}});
+    let other = "0x00000000000000000000000000000001";
+    let to = |oid: u64, c: &str| modify(oid, &order(true, "Gtc", Some(c)));
+    let gone = |oid: u64| json!({"user":A,"oid":oid,"coin":"BTC","px":"100.0","side":"B","raw_book_diff":"remove"});
+    let next = orders(&[order(true, "Gtc", None)], &json!("na"));
+    let acts = [
+        (A, to(1, CLOID), ok.clone()),
+        (A, to(2, other), ok),
+        (B, next, statuses("order", &json!([{"resting":{"oid":10}}]))),
+    ];
+    let diffs = json!([
+        gone(1),
+        new_diff(A, 8, "1.0"),
+        gone(2),
+        new_diff(A, 9, "1.0"),
+        new_diff(B, 10, "1.0")
+    ]);
+    let b = block(11, &acts, &diffs);
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let (r, d) = answer(&mut e, 12, by_cloid(CLOID));
+    assert_eq!(r, cancelled());
+    assert_eq!(d[0].oid, 8);
+    assert_eq!(answer(&mut e, 13, by_cloid(CLOID)).0, never_placed());
+}
+
+/// An order whose cloid is not known puts its owner's cancels in doubt while
+/// it rests, and no longer.
+#[test]
+fn the_doubt_about_a_cloid_ends_with_the_order() {
+    let mut e = seeded(&json!([]), 5);
+    let gone =
+        json!({"user":A,"oid":6,"coin":"BTC","px":"100.0","side":"B","raw_book_diff":"remove"});
+    for (h, diffs, known) in [
+        (11, json!([new_diff(A, 6, "1.0")]), false),
+        (13, json!([gone]), true),
+    ] {
+        let b = block(h, &[], &diffs);
+        let out = run(&mut e, &b);
+        e.resync_block(&b, &out);
+        let r = answer(&mut e, h + 1, by_cloid(CLOID)).0;
+        assert_eq!(r == never_placed(), known, "{r:?}");
+    }
+}
+
+/// The order inside a `multiSig` says its cloid like any other.
+#[test]
+fn an_order_inside_a_multi_sig_is_explained() {
+    let mut e = seeded(&json!([]), 5);
+    let inner = orders(&[order(true, "Gtc", Some(CLOID))], &json!("na"));
+    let act = json!({"type":"multiSig","payload":{"multiSigUser":A,"action":inner}});
+    let rests = statuses("order", &json!([{"resting":{"oid":6}}]));
+    let b = block(11, &[(A, act, rests)], &json!([new_diff(A, 6, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    assert_eq!(answer(&mut e, 12, by_cloid(CLOID)).0, cancelled());
 }
 
 /// Native gives every leg past the static checks an oid. An order we do not

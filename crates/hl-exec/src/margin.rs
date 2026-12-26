@@ -107,6 +107,37 @@ impl Figures {
     }
 }
 
+/// What an account can spend on an order that matches at once. Native fills
+/// lot by lot and drops the rest of the order at the first lot whose margin at
+/// the mark, or loss past the mark, is not there; the fee does not count. Read
+/// from 199 orders of mainnet blocks 1232430001..=1232440000 that came near
+/// their account's limit: the same size as native in 48 of 65 it cut short of
+/// what the book had, and no cut in 77 of 83 it filled whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Budget {
+    free: i128,
+    buy: bool,
+    mark: i128,
+    lev: i128,
+    lots: i128,
+}
+
+impl Budget {
+    /// How many of `lots` at `px` it covers, which are then spent.
+    pub fn take(&mut self, px: u64, lots: u64) -> u64 {
+        let past = loss(self.buy, i128::from(px), self.mark, 1);
+        // The most z with floor(mark * (lots + z) / lev) <= free - past * z.
+        let over = mul(self.lev, self.free.saturating_add(1));
+        let over = over.saturating_sub(mul(self.mark, self.lots));
+        let each = self.mark.saturating_add(mul(self.lev, past)).max(1);
+        let most = u64::try_from(fdiv(over.saturating_sub(1), each).max(0));
+        let z = lots.min(most.unwrap_or(u64::MAX));
+        self.lots = self.lots.saturating_add(i128::from(z));
+        self.free = self.free.saturating_sub(mul(past, i128::from(z)));
+        z
+    }
+}
+
 /// The margin check's answer for one leg.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -127,6 +158,110 @@ pub enum Mode {
     Unified,
     /// Portfolio margin: never answered.
     Portfolio,
+}
+
+/// What an `updateIsolatedMargin` is answered from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsoFigures {
+    /// Lots, long above 0.
+    pub s: i64,
+    /// Isolated.
+    pub iso: bool,
+    /// Leverage.
+    pub lev: u32,
+    /// The position at the mark.
+    pub value: i128,
+    /// Its margin with its profit, before the update.
+    pub equity: i128,
+    /// What the account has free in the asset's dex.
+    pub free: i128,
+    /// What its open orders reserve there; not part of `free`.
+    pub reserved: i128,
+}
+
+/// Native's answer to an `updateIsolatedMargin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsoAnswer {
+    /// Done.
+    Accepted,
+    /// "Cannot update margin for empty position."
+    Empty,
+    /// "Account does not have sufficient margin available for increase."
+    NoIncrease,
+    /// "Position does not have sufficient margin for reduction."
+    NoReduction,
+}
+
+impl IsoFigures {
+    /// The answer to moving `ntli` millionths into the position; `None` where
+    /// it was not recorded or is too near the limit to tell. An increase needs
+    /// that much free. A reduction must leave the position's value over its
+    /// leverage. By these two limits, mainnet blocks 1232430001..=1232440000
+    /// have all 102 refusals and 1,150 of 1,163 accepted updates; in the other
+    /// 13 our figures fall short of the limit (10 increases, 3 reductions).
+    #[must_use]
+    pub fn answer(&self, ntli: i128) -> Option<IsoAnswer> {
+        if !self.iso || ntli == 0 {
+            return None;
+        }
+        if self.s == 0 {
+            return Some(IsoAnswer::Empty);
+        }
+        if ntli > 0 {
+            let short = ntli.saturating_sub(self.free);
+            // Whether orders give their part back was not seen.
+            return match short {
+                ..=0 => Some(IsoAnswer::Accepted),
+                _ if short > self.reserved => Some(IsoAnswer::NoIncrease),
+                _ => None,
+            };
+        }
+        let needed = fdiv(self.value, i128::from(self.lev.max(1)));
+        let room = self.equity.saturating_add(ntli).saturating_sub(needed);
+        if room < 0 && mul(room.saturating_neg(), 5_000) < self.value {
+            // Our mark is off by that much now and then.
+            return None;
+        }
+        Some(if room < 0 {
+            IsoAnswer::NoReduction
+        } else {
+            IsoAnswer::Accepted
+        })
+    }
+}
+
+/// One thing an action or a fill does to an account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The asset's last trade.
+    Traded(Asset, u64),
+    /// One side of a fill; `fee` in millionths.
+    Fill {
+        /// Whose.
+        uid: u32,
+        /// Of what.
+        asset: Asset,
+        /// Bought.
+        buy: bool,
+        /// Ticks.
+        px: u64,
+        /// Lots.
+        sz: u64,
+        /// Paid.
+        fee: i128,
+    },
+    /// Not followed any more.
+    Lose(u32),
+    /// Not followed any more if its spot balance is part of its margin.
+    LoseShared(u32),
+    /// [`Margin::leverage`].
+    Leverage(u32, Asset, u32, bool),
+    /// [`Margin::isolated_margin`].
+    Isolated(u32, Asset, i128),
+    /// [`Margin::pay`].
+    Pay(u32, Purse, i128),
+    /// Child vaults whose positions were netted on these assets.
+    Netting(Vec<u32>, Vec<Asset>),
 }
 
 /// An account's position and leverage on one asset.
@@ -239,6 +374,10 @@ pub struct Margin {
     orders: HashMap<u64, (u32, Asset), Fx>,
     user_journal: Vec<(u32, Acct)>,
     order_journal: Vec<(u64, Option<(u32, Asset)>)>,
+    /// Last trade prices from before the block, first change last.
+    last_journal: Vec<(Asset, u64)>,
+    /// The block's isolated margin updates, in order.
+    asked: Vec<((u32, Asset, i128), Option<IsoFigures>)>,
     epoch: u32,
     on: bool,
     funding: bool,
@@ -438,12 +577,15 @@ impl Margin {
     pub fn begin(&mut self) {
         self.user_journal.clear();
         self.order_journal.clear();
+        self.last_journal.clear();
+        self.asked.clear();
         self.on = true;
         self.epoch = self.epoch.wrapping_add(1);
     }
 
-    /// Put accounts and orders back where the block started. Marks and last
-    /// trade prices stay: they are prices, not ours or native's answers.
+    /// Put accounts, orders and last trade prices back where the block
+    /// started. Marks stay: native's of this block cannot be made again, and
+    /// ours are nearer to them than those of the block before.
     pub fn undo(&mut self) {
         while let Some((uid, old)) = self.user_journal.pop() {
             self.users.insert(uid, old);
@@ -453,6 +595,11 @@ impl Margin {
                 Some(v) => self.orders.insert(oid, v),
                 None => self.orders.remove(&oid),
             };
+        }
+        while let Some((asset, last)) = self.last_journal.pop() {
+            if let Some(a) = self.assets.get_mut(&asset) {
+                a.last = last;
+            }
         }
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -590,6 +737,9 @@ impl Margin {
     /// A trade happened at `px`.
     pub fn traded(&mut self, asset: Asset, px: u64) {
         if let Some(a) = self.assets.get_mut(&asset) {
+            if self.on && a.last != px {
+                self.last_journal.push((asset, a.last));
+            }
             a.last = px;
         }
     }
@@ -710,6 +860,83 @@ impl Margin {
         }
     }
 
+    /// Books what an action of the block does, at its place.
+    pub fn act(&mut self, change: &Change) {
+        if let Change::Isolated(uid, asset, ntli) = *change {
+            let f = self.iso_figures(uid, asset);
+            self.asked.push(((uid, asset, ntli), f));
+            let answer = f.and_then(|f| f.answer(ntli));
+            if answer.is_some_and(|a| a != IsoAnswer::Accepted) {
+                return;
+            }
+        }
+        self.apply(change);
+    }
+
+    /// The figures of the block's next `updateIsolatedMargin` like this.
+    pub fn asked(&mut self, uid: u32, asset: Asset, ntli: i128) -> Option<IsoFigures> {
+        let key = (uid, asset, ntli);
+        let at = self.asked.iter().position(|x| x.0 == key)?;
+        self.asked.remove(at).1
+    }
+
+    fn iso_figures(&self, uid: u32, asset: Asset) -> Option<IsoFigures> {
+        let am = self.assets.get(&asset).filter(|a| a.known && !self.blind)?;
+        let acct = self.users.get(&uid).filter(|a| a.followed)?;
+        if self.funding || acct.mode == Mode::Portfolio {
+            return None;
+        }
+        let p = acct.pos(asset).copied();
+        let p = p.unwrap_or(self.default_pos(asset));
+        let worth = mul(i128::from(p.s), i128::from(am.mark));
+        let coll = self.collateral(am.dex)?;
+        let unified = acct.mode == Mode::Unified;
+        let shares = |d: u32| d == am.dex || (unified && self.collateral(d) == Some(coll));
+        let there = acct.trk.iter().filter(|x| shares(self.asset(x.0).dex));
+        let reserved = there.fold(0i128, |sum, x| sum.saturating_add(x.1.reserved));
+        Some(IsoFigures {
+            s: p.s,
+            iso: p.iso,
+            lev: p.lev.max(1),
+            value: worth.saturating_abs(),
+            equity: p.iu.saturating_add(worth),
+            free: self.free_and_gross(acct, am.dex, 0)?.0,
+            reserved,
+        })
+    }
+
+    /// Books one change.
+    pub fn apply(&mut self, change: &Change) {
+        match *change {
+            Change::Traded(asset, px) => self.traded(asset, px),
+            Change::Fill {
+                uid,
+                asset,
+                buy,
+                px,
+                sz,
+                fee,
+            } => self.fill(uid, asset, buy, px, sz, fee),
+            Change::Lose(uid) => self.unfollow(uid),
+            Change::LoseShared(uid) => self.spot_moved(uid),
+            Change::Leverage(uid, asset, lev, cross) => self.leverage(uid, asset, lev, cross),
+            Change::Isolated(uid, asset, ntli) => self.isolated_margin(uid, asset, ntli),
+            Change::Pay(uid, purse, micro) => self.pay(uid, purse, micro),
+            Change::Netting(ref kids, ref assets) => {
+                // Netting itself was never seen to change a position.
+                let sign = |k: u32, a: Asset| self.position(k, a).map_or(0, |p| p.s.signum());
+                let opposite = assets.iter().any(|&a| {
+                    kids.iter().any(|&k| sign(k, a) > 0) && kids.iter().any(|&k| sign(k, a) < 0)
+                });
+                if opposite {
+                    for &k in kids {
+                        self.unfollow(k);
+                    }
+                }
+            }
+        }
+    }
+
     /// The account did something we cannot book: no answer for it any more.
     pub fn unfollow(&mut self, uid: u32) {
         if let Some(a) = self.user_mut(uid) {
@@ -765,6 +992,13 @@ impl Margin {
     /// The state missed what a block did: no leg gets an answer from here on.
     pub fn lose_track(&mut self) {
         self.blind = true;
+    }
+
+    /// An asset's mark, unless a mark was missed.
+    #[must_use]
+    pub fn known_mark(&self, asset: Asset) -> Option<u64> {
+        let a = self.assets.get(&asset).filter(|a| a.known && !self.blind)?;
+        Some(a.mark).filter(|&m| m > 0)
     }
 
     /// An asset's mark, 0 when there is none.
@@ -874,6 +1108,31 @@ impl Margin {
         })
     }
 
+    /// What the account can spend on an order that matches at once. `None`
+    /// where the rule was not seen to hold: the order reduces a position, adds
+    /// to an isolated one or adds no reservation, or there are no figures.
+    #[must_use]
+    pub fn budget(&self, uid: u32, asset: Asset, side: Side) -> Option<Budget> {
+        let mark = self.assets.get(&asset)?.mark;
+        let one = self.figures(uid, asset, side, mark, 1, true)?;
+        let acct = self.users.get(&uid)?;
+        let own = acct.pos(asset).copied();
+        let own = own.unwrap_or(self.default_pos(asset));
+        let buy = side == Side::Bid;
+        let reduces = own.s != 0 && (own.s > 0) != buy;
+        if !one.gate || reduces || (own.iso && own.s != 0) {
+            return None;
+        }
+        let (mark, lev) = (i128::from(mark), i128::from(own.lev.max(1)));
+        Some(Budget {
+            free: one.room.saturating_add(fdiv(mark, lev)),
+            buy,
+            mark,
+            lev,
+            lots: 0,
+        })
+    }
+
     /// Free margin of the dexes that share `dex`'s balance, with `back` (the
     /// leg's asset's own reservation) given back, and the sum of the
     /// position values there. Isolated positions count in the second only.
@@ -913,6 +1172,21 @@ impl Margin {
             }
         }
         Some((free, gross))
+    }
+
+    /// Why [`Margin::check`] abstained.
+    #[must_use]
+    pub fn why(&self, uid: u32) -> &'static str {
+        match self.users.get(&uid) {
+            _ if self.blind => "margin: fills of a block were not given",
+            None => "margin: account not in the state file",
+            Some(a) if !a.followed => "margin: account not followed any more",
+            Some(a) if a.mode == Mode::Portfolio => "margin: portfolio margin",
+            Some(a) if self.funding && a.pos.iter().any(|x| x.1.s != 0) => {
+                "margin: funding was settled"
+            }
+            Some(_) => "margin: too near the limit, or a market we do not know",
+        }
     }
 
     /// The margin check of one leg that is not a trigger order and not a
@@ -1195,12 +1469,21 @@ mod tests {
         m.pay(U, Purse::Dex(0), -5);
         m.unfollow(U);
         m.traded(BTC, 99);
+        m.traded(BTC, 98);
+        let new_mark = MarkInput {
+            asset: BTC,
+            cands: [97 * MARK_SCALE; 8],
+            n: 1,
+            main: true,
+        };
+        m.mark_from(&new_mark, None, None);
         m.undo();
         let mut after = m.users[&U].clone();
         after.stamp = before.stamp;
         assert_eq!(after, before);
         assert_eq!(m.orders.len(), 1);
-        assert_eq!(m.asset(BTC).last, 99);
+        // A trade of ours that native did not have is no last trade.
+        assert_eq!((m.asset(BTC).last, m.mark(BTC)), (100, 97));
         // A second run of the same block undoes again.
         m.gone(1);
         m.undo();

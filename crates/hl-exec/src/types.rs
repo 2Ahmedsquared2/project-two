@@ -174,6 +174,14 @@ pub enum UserAction<'a> {
     /// With them the prices an asset's mark is made of
     /// ([`crate::margin::MarkInput`]), for the margin check.
     ReferencePrices(&'a [(Asset, Option<Sz>)], &'a [crate::margin::MarkInput]),
+    /// Not an order: what it does to accounts, for the margin of the legs
+    /// after it in the block.
+    Accounts {
+        /// In order.
+        changes: &'a [crate::margin::Change],
+        /// Whether the caller has the action's answer.
+        answered: bool,
+    },
     /// Orders without an answer that take their oids all the same.
     SpendOids {
         /// How many.

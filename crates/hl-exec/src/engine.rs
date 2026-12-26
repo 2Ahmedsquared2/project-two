@@ -245,7 +245,10 @@ fn exec_class(a: &UserAction<'_>) -> u8 {
             u8::from(modifies.iter().any(|m| taker(m.order.tif))) * 2
         }
         UserAction::SpendOids { taker, .. } => u8::from(taker) * 2,
-        UserAction::ReferencePrices(..) | UserAction::Noop | UserAction::Unsupported(_) => 0,
+        UserAction::ReferencePrices(..)
+        | UserAction::Accounts { .. }
+        | UserAction::Noop
+        | UserAction::Unsupported(_) => 0,
     }
 }
 
@@ -402,17 +405,44 @@ impl<H: AccountHook> Engine<H> {
         Some(undecided.map_or(refused, OrderStatus::Undecided))
     }
 
-    /// Why the minimum value rule has no answer for an order that fills at
-    /// once; `None`: run it. Never a refusal: see [`Undecided::TakerAtRef`].
-    fn too_small_to_take(&self, b: u32, o: &OrderReq) -> Option<Undecided> {
+    /// The minimum value's answer for an order that fills at once; `None`:
+    /// run it. `whole` as in [`Self::place_taker`].
+    ///
+    /// A perp order counts at the mark, and one of exactly the size that
+    /// closes the position has no minimum. Mainnet blocks
+    /// 1232430001..=1232440000: 805 refused below, 2,473 not refused at or
+    /// above, 30 not refused below that close the position; none otherwise but
+    /// two that found nothing to match at native. Without a mark there is no
+    /// refusal, see [`Undecided::TakerAtRef`].
+    fn too_small_to_take(
+        &self,
+        b: u32,
+        o: &OrderReq,
+        uid: UserId,
+        whole: bool,
+    ) -> Option<OrderStatus> {
         let rule = self.min_value[ix(b)]?;
-        match self.clear_sz[ix(b)] {
+        if self.own_order {
+            return None;
+        }
+        if let Some(mark) = self.hook.mark_price(o.asset) {
+            if whole || u128::from(mark.0) * u128::from(o.sz.0) >= rule.limit {
+                return None;
+            }
+            return match self.room(uid, b, o.side) {
+                Some(room) if room == o.sz.0 => None,
+                Some(_) => Some(OrderStatus::Rejected(RejectReason::MinValue)),
+                None => Some(OrderStatus::Undecided(Undecided::TakerAtRef)),
+            };
+        }
+        let undecided = match self.clear_sz[ix(b)] {
             None => (value(o) < rule.limit_no_ref).then_some(Undecided::TakerNoRef),
             Some(clear) if o.sz < clear => Some(Undecided::TakerAtRef),
             Some(_) => {
                 (o.tif == Tif::Gtc && value(o) < rule.limit).then_some(Undecided::TakerLimit)
             }
-        }
+        };
+        undecided.map(OrderStatus::Undecided)
     }
 
     /// The book of an asset.
@@ -579,6 +609,7 @@ impl<H: AccountHook> Engine<H> {
                 | UserAction::Cancel { .. }
                 | UserAction::SpendOids { .. }
                 | UserAction::ReferencePrices(..)
+                | UserAction::Accounts { .. }
                 | UserAction::Noop
                 | UserAction::Unsupported(_) => {}
             }
@@ -635,6 +666,11 @@ impl<H: AccountHook> Engine<H> {
                 }
                 UserAction::Noop => {}
                 UserAction::ReferencePrices(list, marks) => self.reference_prices(list, marks),
+                UserAction::Accounts { changes, answered } => {
+                    self.hook.changed(changes);
+                    unsupported = !answered;
+                    self.out.has_unsupported |= !answered;
+                }
                 UserAction::SpendOids { legs, .. } => {
                     self.next_oid = self.next_oid.saturating_add(u64::from(legs));
                     unsupported = true;
@@ -865,6 +901,40 @@ impl<H: AccountHook> Engine<H> {
         }
     }
 
+    /// The lots of an order that its account's margin covers, when that is
+    /// less than what the book would fill.
+    fn covered(&self, b: u32, uid: UserId, user: User, o: &OrderReq) -> Option<u64> {
+        let mut budget = self.hook.budget(uid, o)?;
+        let book = &self.books[ix(b)];
+        let opp = o.side.opposite();
+        let mut filled = 0;
+        for px in book.levels(opp) {
+            let reach = match o.side {
+                Side::Bid => px <= o.px,
+                Side::Ask => px >= o.px,
+            };
+            if !reach {
+                break;
+            }
+            for maker in book.queue(opp, px) {
+                // An own order is cancelled, not filled.
+                if self.config.stp && maker.user == user {
+                    continue;
+                }
+                let want = maker.sz.0.min(o.sz.0 - filled);
+                let got = budget.take(px.0, want);
+                filled += got;
+                if got < want {
+                    return Some(filled);
+                }
+                if filled == o.sz.0 {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
     /// A GTC or IOC order. `whole`: it is reduce-only and takes all there is
     /// to reduce, so it has no minimum value when it rests.
     fn place_taker(
@@ -882,13 +952,28 @@ impl<H: AccountHook> Engine<H> {
             return OrderStatus::Rejected(RejectReason::ReduceOnlyIncrease);
         }
         if crosses {
-            if let Some(u) = self.too_small_to_take(b, o) {
-                return OrderStatus::Undecided(u);
+            if let Some(s) = self.too_small_to_take(b, o, tag.uid, whole) {
+                return s;
             }
         } else if o.tif == Tif::Gtc && !whole {
             if let Some(s) = self.too_small_to_rest(b, o) {
                 return s;
             }
+        }
+        let covered = if crosses {
+            self.covered(b, tag.uid, user, o)
+        } else {
+            None
+        };
+        if covered == Some(0) {
+            // Native ended all 94 TWAPs of an account without margin at their
+            // first slice, for one oid each. An action's leg has passed the
+            // one-lot check: not recorded.
+            return if self.own_order {
+                OrderStatus::Rejected(RejectReason::InsufficientMargin)
+            } else {
+                OrderStatus::Unsupported
+            };
         }
         let book = &mut self.books[ix(b)];
         if o.tif == Tif::Gtc && !book.has_room(o.side, o.px, o.sz.0) {
@@ -902,7 +987,7 @@ impl<H: AccountHook> Engine<H> {
                 user,
                 side: o.side,
                 px: o.px,
-                sz: o.sz,
+                sz: covered.map_or(o.sz, Sz),
                 stp: self.config.stp,
             },
             &mut self.out.diffs,
@@ -1612,6 +1697,12 @@ impl<H: AccountHook> Engine<H> {
             Some((oid, i)) => Err(ResyncError::FilledNotRemoved(i, oid)),
             None => Ok(()),
         }
+    }
+
+    /// Whether the order is on a book.
+    #[must_use]
+    pub fn is_resting(&self, oid: Oid) -> bool {
+        self.oids.contains_key(&oid)
     }
 
     /// Marks a resting order as reduce-only (native's raw book diffs, which

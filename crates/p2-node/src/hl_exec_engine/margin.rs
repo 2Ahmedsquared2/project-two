@@ -12,12 +12,13 @@
 use std::collections::HashMap;
 
 use hl_exec::hook::Rules;
-use hl_exec::margin::{Margin, MarkInput, Mode, Pos, Purse};
+use hl_exec::margin::{Change, Margin, MarkInput, Mode, Pos, Purse};
 use hl_exec::{Asset, Side};
 use serde_json::Value;
 
 use super::{lots_of, parse_fixed, parse_user, AssetGrid, HlExecEngine};
 use crate::accounts::{MarginSeed, NativeFill};
+use crate::engine::UserAction;
 use crate::replay::ReplayBlock;
 
 /// Decimals of a dollar amount in millionths.
@@ -52,7 +53,7 @@ const MODELLED: [&str; 6] = [
 /// Bridge and paid actions: the tested model ignored them (about 250 in
 /// 7,000 blocks); until their effect is tested, whoever they name is not
 /// followed any more.
-const NAMED_LOSE: [&str; 7] = [
+const NAMED_LOSE: [&str; 9] = [
     "l1ValidatorVoteBridgeDeposit",
     "VoteEthDepositAction",
     "VoteEthFinalizedWithdrawalAction",
@@ -60,6 +61,17 @@ const NAMED_LOSE: [&str; 7] = [
     "sendToEvmWithData",
     "gossipPriorityBid",
     "reserveRequestWeight",
+    "priorityBid",
+    "topUpIsolatedOnlyMargin",
+];
+/// Orders: native's fills and book changes say what they do.
+const NO_MONEY: [&str; 6] = [
+    "order",
+    "cancel",
+    "cancelByCloid",
+    "modify",
+    "batchModify",
+    "noop",
 ];
 
 /// What the driver keeps for the margin rule.
@@ -73,28 +85,6 @@ pub(super) struct Driver {
     ran: bool,
     /// The hour of the last block's time.
     hour: Option<u64>,
-}
-
-/// One thing native's block did to an account.
-#[derive(Clone, Debug)]
-enum Op {
-    Traded(Asset, u64),
-    Fill {
-        uid: u32,
-        asset: Asset,
-        buy: bool,
-        px: u64,
-        sz: u64,
-        fee: i128,
-    },
-    Lose(u32),
-    /// Not followed any more if its spot balance is part of its margin.
-    LoseShared(u32),
-    Leverage(u32, Asset, u32, bool),
-    Isolated(u32, Asset, i128),
-    Pay(u32, Purse, i128),
-    /// Child vaults whose positions were netted on these assets.
-    Netting(Vec<u32>, Vec<Asset>),
 }
 
 /// The dex of a perp asset index.
@@ -329,6 +319,17 @@ impl HlExecEngine {
         Some(coins.into_iter().flatten().filter_map(one).collect())
     }
 
+    /// What an action does to the accounts if native accepts it, for the
+    /// legs after it in its block.
+    pub(super) fn margin_changes(&self, a: &UserAction<'_>) -> Vec<Change> {
+        let mut out = Vec::new();
+        if self.inner.hook().margin().is_some() {
+            let who = a.vault_address.or(a.user);
+            self.action_ops(a.action_type, a.action, who, false, &mut out);
+        }
+        out
+    }
+
     /// After a block and its correction, if it needed one (`corrected`):
     /// puts what native's block did in the place of our own answers.
     /// `fills`: native's, in order; without them nothing can be answered
@@ -338,6 +339,8 @@ impl HlExecEngine {
             return;
         }
         self.margin.learned = true;
+        // Then our own answers are still in the state.
+        let unread = corrected && self.last_resync_error.is_some();
         if !corrected {
             self.inner.replay_hook();
         }
@@ -355,38 +358,11 @@ impl HlExecEngine {
         let Some(m) = self.inner.hook_mut().margin_mut() else {
             return;
         };
-        if fills.is_none() {
+        if fills.is_none() || unread {
             m.lose_track();
         }
-        for op in ops {
-            match op {
-                Op::Traded(asset, px) => m.traded(asset, px),
-                Op::Fill {
-                    uid,
-                    asset,
-                    buy,
-                    px,
-                    sz,
-                    fee,
-                } => m.fill(uid, asset, buy, px, sz, fee),
-                Op::Lose(uid) => m.unfollow(uid),
-                Op::LoseShared(uid) => m.spot_moved(uid),
-                Op::Leverage(uid, asset, lev, cross) => m.leverage(uid, asset, lev, cross),
-                Op::Isolated(uid, asset, ntli) => m.isolated_margin(uid, asset, ntli),
-                Op::Pay(uid, purse, micro) => m.pay(uid, purse, micro),
-                Op::Netting(kids, assets) => {
-                    // Netting itself was never seen to change a position.
-                    let sign = |k: u32, a: Asset| m.position(k, a).map_or(0, |p| p.s.signum());
-                    let opposite = assets.iter().any(|&a| {
-                        kids.iter().any(|&k| sign(k, a) > 0) && kids.iter().any(|&k| sign(k, a) < 0)
-                    });
-                    if opposite {
-                        for &k in &kids {
-                            m.unfollow(k);
-                        }
-                    }
-                }
-            }
+        for op in &ops {
+            m.apply(op);
         }
     }
 
@@ -424,27 +400,27 @@ impl HlExecEngine {
     }
 
     /// One side of one of native's fills. The fee is native's own.
-    fn fill_ops(&self, f: &NativeFill, ops: &mut Vec<Op>) {
+    fn fill_ops(&self, f: &NativeFill, ops: &mut Vec<Change>) {
         let Some(g) = self.grid_by_coin(&f.coin) else {
-            ops.extend(self.uid(&f.user).map(Op::Lose));
+            ops.extend(self.uid(&f.user).map(Change::Lose));
             return;
         };
         let uid = self.uid(&f.user);
         if !g.is_perp() {
             // A spot trade moves the balance a unified account margins with.
-            ops.extend(uid.map(Op::LoseShared));
+            ops.extend(uid.map(Change::LoseShared));
             return;
         }
         let read = parse_fixed(&f.px, g.px_decimals)
             .zip(lots_of(&f.sz, g))
             .zip(f.fee.as_deref().and_then(|t| scaled(t, MICRO)));
         let Some(((px, sz), fee)) = read else {
-            ops.extend(uid.map(Op::Lose));
+            ops.extend(uid.map(Change::Lose));
             return;
         };
-        ops.push(Op::Traded(g.asset, px));
+        ops.push(Change::Traded(g.asset, px));
         if let Some(uid) = uid {
-            ops.push(Op::Fill {
+            ops.push(Change::Fill {
                 uid,
                 asset: g.asset,
                 buy: f.side == "B",
@@ -456,7 +432,7 @@ impl HlExecEngine {
         if let Some(l) = &f.liquidation {
             // What a liquidation does to the account is not modelled.
             let hit = text(l, "liquidatedUser").and_then(|u| self.uid(u));
-            ops.extend(hit.or(uid).map(Op::Lose));
+            ops.extend(hit.or(uid).map(Change::Lose));
         }
     }
 
@@ -478,7 +454,10 @@ impl HlExecEngine {
     /// Every account whose address is anywhere in `x`.
     fn mentioned(&self, x: &Value, out: &mut Vec<u32>) {
         match x {
-            Value::String(s) => out.extend(self.uid(s)),
+            // `usdClassTransfer`: "<amount> subaccount:<address>".
+            Value::String(s) => {
+                out.extend(self.uid(s.rsplit_once(':').map_or(s.as_str(), |(_, a)| a)));
+            }
             Value::Array(l) => l.iter().for_each(|v| self.mentioned(v, out)),
             Value::Object(o) => o.values().for_each(|v| self.mentioned(v, out)),
             _ => {}
@@ -497,7 +476,7 @@ impl HlExecEngine {
 
     /// The ops of a transfer whose effect is modelled; `None` when it does
     /// not read as one.
-    fn transfer(&self, ty: &str, x: &Value, who: u32) -> Option<Vec<Op>> {
+    fn transfer(&self, ty: &str, x: &Value, who: u32) -> Option<Vec<Change>> {
         let amount = || scaled(x.get("amount")?.as_str()?, MICRO).filter(|a| *a >= 0);
         let to = |key: &str| text(x, key).and_then(|a| self.uid(a));
         let main = Purse::Dex(0);
@@ -508,20 +487,20 @@ impl HlExecEngine {
                 let token = x.get("token")?.as_str()?.split(':').next()?;
                 if token != "USDC" {
                     let both = from.into_iter().chain(dst);
-                    return Some(both.map(Op::LoseShared).collect());
+                    return Some(both.map(Change::LoseShared).collect());
                 }
                 let src = self.purse(x.get("sourceDex")?.as_str()?)?;
                 let into = self.purse(x.get("destinationDex")?.as_str()?)?;
                 let amt = amount()?;
-                let out = from.map(|u| Op::Pay(u, src, -amt));
+                let out = from.map(|u| Change::Pay(u, src, -amt));
                 out.into_iter()
-                    .chain(dst.map(|u| Op::Pay(u, into, amt)))
+                    .chain(dst.map(|u| Change::Pay(u, into, amt)))
                     .collect()
             }
             "usdSend" => {
                 let amt = amount()?;
-                let dst = to("destination").map(|u| Op::Pay(u, main, amt));
-                std::iter::once(Op::Pay(who, main, -amt))
+                let dst = to("destination").map(|u| Change::Pay(u, main, amt));
+                std::iter::once(Change::Pay(who, main, -amt))
                     .chain(dst)
                     .collect()
             }
@@ -533,8 +512,8 @@ impl HlExecEngine {
                     -amt
                 };
                 vec![
-                    Op::Pay(who, main, amt),
-                    Op::Pay(who, Purse::Spot(USDC), -amt),
+                    Change::Pay(who, main, amt),
+                    Change::Pay(who, Purse::Spot(USDC), -amt),
                 ]
             }
             "subAccountTransfer" => {
@@ -544,8 +523,8 @@ impl HlExecEngine {
                 } else {
                     -amt
                 };
-                let sub = to("subAccountUser").map(|u| Op::Pay(u, main, amt));
-                std::iter::once(Op::Pay(who, main, -amt))
+                let sub = to("subAccountUser").map(|u| Change::Pay(u, main, amt));
+                std::iter::once(Change::Pay(who, main, -amt))
                     .chain(sub)
                     .collect()
             }
@@ -554,7 +533,7 @@ impl HlExecEngine {
                 let kids = kids.iter().filter_map(Value::as_str);
                 let assets = x.get("assets")?.as_array()?.iter();
                 let assets = assets.filter_map(|a| u32::try_from(a.as_u64()?).ok());
-                vec![Op::Netting(
+                vec![Change::Netting(
                     kids.filter_map(|k| self.uid(k)).collect(),
                     assets.collect(),
                 )]
@@ -565,9 +544,20 @@ impl HlExecEngine {
 
     /// What an action native accepted does to the accounts. `multi`: a
     /// multi-sig sent it, for which no transfer is modelled.
-    fn action_ops(&self, ty: &str, x: &Value, who: Option<&str>, multi: bool, ops: &mut Vec<Op>) {
+    fn action_ops(
+        &self,
+        ty: &str,
+        x: &Value,
+        who: Option<&str>,
+        multi: bool,
+        ops: &mut Vec<Change>,
+    ) {
         let me = who.and_then(|w| self.uid(w));
-        let lose = |ops: &mut Vec<Op>| ops.extend(self.parties(x, who).into_iter().map(Op::Lose));
+        let lose = |ops: &mut Vec<Change>| {
+            let mut all = self.parties(x, who);
+            self.mentioned(x, &mut all);
+            ops.extend(all.into_iter().map(Change::Lose));
+        };
         let perp = || {
             let a = u32::try_from(x.get("asset")?.as_u64()?).ok()?;
             self.grid(a).filter(|g| g.is_perp()).map(|g| g.asset)
@@ -585,21 +575,21 @@ impl HlExecEngine {
                 let cross = x.get("isCross").and_then(Value::as_bool);
                 match (me, perp(), lev, cross) {
                     (Some(uid), Some(asset), Some(lev), Some(cross)) => {
-                        ops.push(Op::Leverage(uid, asset, lev, cross));
+                        ops.push(Change::Leverage(uid, asset, lev, cross));
                     }
-                    _ => ops.extend(me.map(Op::Lose)),
+                    _ => ops.extend(me.map(Change::Lose)),
                 }
             }
             "updateIsolatedMargin" => {
                 let ntli = x.get("ntli").and_then(Value::as_i64);
                 match (me, perp(), ntli) {
                     (Some(uid), Some(asset), Some(n)) => {
-                        ops.push(Op::Isolated(uid, asset, i128::from(n)));
+                        ops.push(Change::Isolated(uid, asset, i128::from(n)));
                     }
-                    _ => ops.extend(me.map(Op::Lose)),
+                    _ => ops.extend(me.map(Change::Lose)),
                 }
             }
-            "userSetAbstraction" | "agentSetAbstraction" => ops.extend(me.map(Op::Lose)),
+            "userSetAbstraction" | "agentSetAbstraction" => ops.extend(me.map(Change::Lose)),
             _ if MODELLED.contains(&ty) && !multi => {
                 match me.and_then(|u| self.transfer(ty, x, u)) {
                     Some(mut moves) => ops.append(&mut moves),
@@ -610,7 +600,7 @@ impl HlExecEngine {
                 let named = ["destination", "subAccountUser"];
                 let named = named.iter().filter_map(|k| text(x, k));
                 let all = who.into_iter().chain(named);
-                ops.extend(all.filter_map(|a| self.uid(a)).map(Op::LoseShared));
+                ops.extend(all.filter_map(|a| self.uid(a)).map(Change::LoseShared));
             }
             _ if NOT_MODELLED.contains(&ty)
                 || SPOT_ONLY.contains(&ty)
@@ -621,9 +611,12 @@ impl HlExecEngine {
             _ if NAMED_LOSE.contains(&ty) => {
                 let mut all: Vec<u32> = me.into_iter().collect();
                 self.mentioned(x, &mut all);
-                ops.extend(all.into_iter().map(Op::Lose));
+                ops.extend(all.into_iter().map(Change::Lose));
             }
-            _ => {}
+            // Its sender got or gave spot funds, if anyone did.
+            "evmRawTx" => ops.extend(me.map(Change::LoseShared)),
+            _ if NO_MONEY.contains(&ty) || crate::checks::is_harmless(ty) => {}
+            _ => lose(ops),
         }
     }
 }

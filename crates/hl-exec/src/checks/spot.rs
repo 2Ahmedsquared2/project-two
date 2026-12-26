@@ -84,6 +84,10 @@ pub struct Cell {
     pub total: i128,
     /// Held by resting orders.
     pub hold: i128,
+    /// The most that native's fees for fills of ours may take off `total`.
+    pub owed: i128,
+    /// The most that its rebates may add.
+    pub rebate: i128,
 }
 
 /// What does not change with a block's undo.
@@ -106,8 +110,6 @@ struct Facts {
 /// Block state of one account.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Flags {
-    /// A fill of ours moved its balance; native's fee for it is not known.
-    fee_owed: bool,
     /// A fill took more than we knew of: there was a credit we did not see.
     short: bool,
     /// A number did not fit.
@@ -125,6 +127,11 @@ struct Held {
 }
 
 type CellKey = (u32, u16);
+
+/// A fee is at most one part in this many of what the side got.
+const FEE_PART: i128 = 50;
+/// A rebate is at most one part in this many of the fill.
+const REBATE_PART: i128 = 1_000;
 
 /// The rule's state.
 #[derive(Clone, Debug, Default)]
@@ -445,6 +452,42 @@ impl SpotBalances {
 
     /// Moves the two tokens of one side of a fill. `paid`: in the quote
     /// token's wei.
+    /// What native's fee for a fill of ours may be, until its block says. In
+    /// the 9,384 sides filled in blocks 1232430001..=1232440000 it was at
+    /// most 0.86% of what the side got, in the token it got (on an outcome
+    /// market always in the quote token). Only makers got rebates (361),
+    /// all of 0.003%.
+    fn owe_fee(&mut self, uid: UserId, market: Market, side: Side, f: &Fill, maker: bool) {
+        let Market::Pair {
+            base,
+            quote,
+            base_wei,
+            outcome,
+        } = market
+        else {
+            return;
+        };
+        let paid = i128::try_from(u128::from(f.px.0) * u128::from(f.sz.0));
+        let (Ok(paid), Some(lots)) = (paid, amount(u128::from(base_wei), f.sz.0)) else {
+            self.flag(uid, |f| f.broken = true);
+            return;
+        };
+        let (token, got) = match side {
+            Side::Bid if !outcome => (base, lots),
+            _ => (quote, paid),
+        };
+        let mut c = self.cell(uid, token);
+        c.owed = c.owed.saturating_add(got / FEE_PART + 1);
+        self.put(uid, token, c);
+        if maker {
+            for (token, all) in [(base, lots), (quote, paid)] {
+                let mut c = self.cell(uid, token);
+                c.rebate = c.rebate.saturating_add(all / REBATE_PART + 1);
+                self.put(uid, token, c);
+            }
+        }
+    }
+
     fn trade(&mut self, uid: UserId, market: Market, side: Side, paid: u128, lots: u64) {
         let Market::Pair {
             base,
@@ -482,7 +525,7 @@ impl SpotBalances {
         }
         let market = book.map_or(Market::Unknown, |b| self.market(b));
         let sides = [(taker, f.taker_side), (maker, f.taker_side.opposite())];
-        for (uid, side) in sides {
+        for (i, (uid, side)) in sides.into_iter().enumerate() {
             let Some(uid) = uid else { continue };
             match market {
                 Market::Perp => self.mark_perp(uid),
@@ -495,7 +538,7 @@ impl SpotBalances {
                         u128::from(f.px.0) * u128::from(f.sz.0),
                         f.sz.0,
                     );
-                    self.flag(uid, |x| x.fee_owed = true);
+                    self.owe_fee(uid, market, side, f, i == 1);
                 }
             }
         }
@@ -555,11 +598,21 @@ impl SpotBalances {
     /// Every fill of ours in this block was native's too and has had its
     /// fee ([`super::Checks::native_fee`]): nothing is owed any more.
     pub fn fees_paid(&mut self) {
-        for uid in self.flags.changed() {
-            let mut f = self.flags.get(uid);
-            if f.fee_owed {
-                f.fee_owed = false;
-                self.flags.set(uid, f);
+        for i in 0..self.cell_journal.len() {
+            let Some(&((uid, token), _)) = self.cell_journal.get(i) else {
+                break;
+            };
+            let c = self.cell(UserId(uid), token);
+            if (c.owed, c.rebate) != (0, 0) {
+                self.put(
+                    UserId(uid),
+                    token,
+                    Cell {
+                        owed: 0,
+                        rebate: 0,
+                        ..c
+                    },
+                );
             }
         }
     }
@@ -608,9 +661,6 @@ impl SpotBalances {
         if facts.evm {
             return Err("spot: account sent an EVM transaction");
         }
-        if flags.fee_owed {
-            return Err("spot: fee of a fill of ours not known");
-        }
         let (token, per_lot) = self
             .holds(leg.book, o.side, o.px)
             .ok_or("spot: tokens of the market not known")?;
@@ -624,11 +674,12 @@ impl SpotBalances {
         }
         // Native holds no more than there is: a hold above our total shows a
         // credit we did not see.
-        if c.total.max(c.hold) - c.hold >= need {
+        if c.total.max(c.hold) - c.hold - c.owed >= need {
             return Ok(Verdict::Pass);
         }
         let above = self.above.get(&(leg.uid.0, token)).copied();
         let most = c.total.saturating_add(above.unwrap_or(0));
+        let most = most.saturating_add(c.rebate);
         let open = facts.gained || flags.short || c.hold > c.total;
         if open || most - c.hold >= need {
             return Err("spot: only the least balance is known, and it is too small");
@@ -724,7 +775,8 @@ mod tests {
             r.cell(U, 0),
             Cell {
                 total: 1000,
-                hold: 700
+                hold: 700,
+                ..Cell::default()
             }
         );
         for tif in [Tif::Alo, Tif::Gtc] {
@@ -742,7 +794,8 @@ mod tests {
             r.cell(U, 5),
             Cell {
                 total: 1000,
-                hold: 400
+                hold: 400,
+                ..Cell::default()
             }
         );
         assert_eq!(
@@ -881,25 +934,44 @@ mod tests {
         r.rested(0, M, Oid(1), Side::Ask, Px(7), Sz(10));
         r.begin();
         r.own_fill(Some(0), &fill(4), Some(U), Some(M));
-        assert_eq!(r.cell(U, 0), Cell { total: 72, hold: 0 });
+        assert_eq!(
+            r.cell(U, 0),
+            Cell {
+                total: 72,
+                hold: 0,
+                ..Cell::default()
+            }
+        );
         assert_eq!(
             r.cell(U, 5),
             Cell {
                 total: 400,
-                hold: 0
+                hold: 0,
+                owed: 9,
+                ..Cell::default()
             }
         );
         assert_eq!(
             r.cell(M, 5),
             Cell {
                 total: 600,
-                hold: 600
+                hold: 600,
+                rebate: 1,
+                ..Cell::default()
             }
         );
-        assert_eq!(r.cell(M, 0), Cell { total: 28, hold: 0 });
-        // The fee native took is not known: no answer for either.
         assert_eq!(
-            verdict(&r, &order(Side::Ask, 9, 1, Tif::Gtc)),
+            r.cell(M, 0),
+            Cell {
+                total: 28,
+                hold: 0,
+                owed: 1,
+                rebate: 1,
+            }
+        );
+        // The fee native took is not known: no answer for all of it.
+        assert_eq!(
+            verdict(&r, &order(Side::Ask, 9, 4, Tif::Gtc)),
             Verdict::Abstain
         );
         // The rest of the maker's order leaves: only what is left is released.
@@ -908,7 +980,9 @@ mod tests {
             r.cell(M, 5),
             Cell {
                 total: 600,
-                hold: 0
+                hold: 0,
+                rebate: 1,
+                ..Cell::default()
             }
         );
         r.undo();
@@ -916,14 +990,16 @@ mod tests {
             r.cell(U, 0),
             Cell {
                 total: 100,
-                hold: 0
+                hold: 0,
+                ..Cell::default()
             }
         );
         assert_eq!(
             r.cell(M, 5),
             Cell {
                 total: 1000,
-                hold: 1000
+                hold: 1000,
+                ..Cell::default()
             }
         );
         assert_eq!(verdict(&r, &order(Side::Ask, 9, 1, Tif::Gtc)), REFUSED);
@@ -962,6 +1038,28 @@ mod tests {
             verdict(&r, &order(Side::Ask, 9, 1, Tif::Gtc)),
             Verdict::Abstain
         );
+    }
+
+    /// Within the block the fee is a bound: a buyer of 400 owes up to 9 of
+    /// them, a maker who got 28 of the quote up to 1 and may get 1 back.
+    #[test]
+    fn a_fee_not_known_yet_leaves_only_what_it_may_be_open() {
+        let mut r = rule();
+        r.set_total(M, 5, 1000);
+        r.set_total(U, 0, 100);
+        r.rested(0, M, Oid(1), Side::Ask, Px(7), Sz(10));
+        r.begin();
+        r.own_fill(Some(0), &fill(4), Some(U), Some(M));
+        let owes = |c: Cell| (c.total, c.owed, c.rebate);
+        assert_eq!(owes(r.cell(U, 5)), (400, 9, 0));
+        assert_eq!(owes(r.cell(U, 0)), (72, 0, 0));
+        assert_eq!(owes(r.cell(M, 0)), (28, 1, 1));
+        let sell = |n| order(Side::Ask, 9, n, Tif::Gtc);
+        assert_eq!(verdict(&r, &sell(3)), Verdict::Pass);
+        assert_eq!(verdict(&r, &sell(4)), Verdict::Abstain);
+        assert_eq!(verdict(&r, &sell(5)), REFUSED);
+        r.undo();
+        assert_eq!(owes(r.cell(U, 5)), (0, 0, 0));
     }
 
     #[test]

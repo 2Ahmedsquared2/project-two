@@ -293,7 +293,8 @@ fn an_order_short_of_free_balance_is_refused_spends_two_oids_and_does_not_rest()
         quote_of_a(&mut e),
         Cell {
             total: 1000,
-            hold: 1000
+            hold: 1000,
+            ..Cell::default()
         }
     );
     assert!(e.check_invariants());
@@ -328,7 +329,8 @@ fn a_cancel_frees_the_hold_and_a_modify_frees_its_old_order_first() {
         quote_of_a(&mut e),
         Cell {
             total: 1000,
-            hold: 0
+            hold: 0,
+            ..Cell::default()
         }
     );
 }
@@ -346,33 +348,43 @@ fn a_fill_moves_the_balances_and_the_maker_s_hold() {
         spot.cell(a, 0),
         Cell {
             total: 800,
-            hold: 0
+            hold: 0,
+            ..Cell::default()
         }
     );
     assert_eq!(
         spot.cell(a, 5),
         Cell {
             total: 2000,
-            hold: 0
+            hold: 0,
+            owed: 41,
+            ..Cell::default()
         }
     );
     assert_eq!(
         spot.cell(b, 5),
         Cell {
             total: 8000,
-            hold: 1000
+            hold: 1000,
+            rebate: 3,
+            ..Cell::default()
         }
     );
     assert_eq!(
         spot.cell(b, 0),
         Cell {
             total: 200,
-            hold: 0
+            hold: 0,
+            owed: 5,
+            rebate: 1,
         }
     );
-    // Native's fee for the fill is not known: no answer for either account.
-    let more = [req(SPOT, Side::Bid, 9, 1, Tif::Alo)];
-    assert_eq!(run(&mut e, &[order(A, &more)]), [OrderStatus::Unsupported]);
+    // Native's fee for the fill is not known: A may not have all 20 lots.
+    let all = [req(SPOT, Side::Ask, 11, 20, Tif::Alo)];
+    let most = [req(SPOT, Side::Ask, 11, 19, Tif::Alo)];
+    let st = run(&mut e, &[order(A, &all), order(A, &most)]);
+    assert_eq!(st[0], OrderStatus::Unsupported);
+    assert!(matches!(st[1], OrderStatus::Placed { .. }));
 }
 
 #[test]
@@ -400,7 +412,8 @@ fn a_correction_undoes_balances_and_holds_and_takes_native_s_instead() {
         quote_of_a(&mut e),
         Cell {
             total: 1000,
-            hold: 70
+            hold: 70,
+            ..Cell::default()
         }
     );
     let a = id(&mut e, A);
@@ -426,7 +439,8 @@ fn a_correction_undoes_balances_and_holds_and_takes_native_s_instead() {
         quote_of_a(&mut e),
         Cell {
             total: 1000,
-            hold: 28
+            hold: 28,
+            ..Cell::default()
         }
     );
 }
