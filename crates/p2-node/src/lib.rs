@@ -6,6 +6,7 @@
 //! AND its book diffs equal native's exactly. Timing is reported over
 //! reproduced blocks only; everything else is coverage.
 
+pub mod accounts;
 pub mod bins;
 pub mod engine;
 pub mod engines;
