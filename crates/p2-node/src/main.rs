@@ -868,6 +868,25 @@ fn run_trial(a: &Args) -> Result<String, (u8, String)> {
     Ok(out)
 }
 
+/// Refuses an output that is one of the inputs: the same file, also by a link or
+/// another spelling of its path. An output that does not exist yet is fine.
+fn refuse_input_as_output<'a>(
+    out: &str,
+    inputs: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    match std::fs::metadata(out) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("--out {out}: {e}")),
+    }
+    for input in inputs {
+        if same_file::is_same_file(input, out).map_err(|e| format!("{input}: {e}"))? {
+            return Err(format!("--out {out} is the input {input}"));
+        }
+    }
+    Ok(())
+}
+
 /// `grids`: the `--grids` file from saved info answers (see `p2_node::grids`).
 fn grids(a: &Args) -> ExitCode {
     let mut paths = Vec::new();
@@ -890,6 +909,13 @@ fn grids(a: &Args) -> ExitCode {
             }
             dex_metas.push((name.to_owned(), read(file)?));
         }
+        let dex_files = a.get("--dex-meta").into_iter().flat_map(|v| v.split(','));
+        let inputs = paths[..3]
+            .iter()
+            .copied()
+            .chain(dex_files.filter_map(|i| i.split_once('=').map(|(_, f)| f)))
+            .chain(a.get("--check-snapshot"));
+        refuse_input_as_output(paths[3], inputs)?;
         let mut g = p2_node::grids::build(
             &read(paths[0])?,
             &read(paths[1])?,

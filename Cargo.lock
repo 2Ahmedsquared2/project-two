@@ -1301,6 +1301,7 @@ dependencies = [
  "hl-warm",
  "proptest",
  "rmp",
+ "same-file",
  "serde",
  "serde_json",
  "thiserror",

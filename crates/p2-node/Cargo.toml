@@ -22,6 +22,7 @@ serde.workspace = true
 # MessagePack markers for the state-file reader; exact pin, already in the lockfile.
 rmp = "=0.8.15"
 thiserror.workspace = true
+same-file = "1"
 
 [dev-dependencies]
 criterion = { workspace = true }
