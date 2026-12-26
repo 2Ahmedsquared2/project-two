@@ -162,6 +162,10 @@ row.
   70 ms). Native runs each block once, with idle time in between; this is the
   same schedule. Loading does decode every line once, to check that it lines up
   with native's files, so the decoder has seen each block; the engine has not.
+  During the pass a line is decoded once, inside the timed span. The pass reads
+  one block ahead, between two spans: the next raw line, not decoded, and
+  native's diffs for it. The block we compare with is built after the clock
+  stops. A pass whose blocks are not the ones loading saw ends with an error.
 - **Its warm-up** is the first `--window-blocks` blocks of the same pass, run
   through the same engine on the same schedule, so the state at the first
   counted block is right and no block runs twice. They are in no bin. The run
@@ -245,14 +249,12 @@ the join with native's times, the seed and the whole-book end check. Missing:
   the tool. The report names them as not checked.
 
 The coverage printed under the bins is blocks that count and have a native time,
-over all blocks of the window. Under 99 %, or without `--native-times`, the
-table carries "NOT a like-for-like claim". No report says "faster".
+over all blocks of the window. Under 99 %, without `--native-times`, or when the
+end check failed or was not run, the table carries "NOT a like-for-like claim"
+with the reason. No report says "faster".
 
 The end check runs the blocks once more, untimed, from the same start and
 compares that book. It is not the book of the paced pass itself.
-
-Not chosen yet: the number of warm-up blocks for a counted run. It is fixed
-before the run it applies to, like every other rule here.
 
 ### Other latency pages measure other things
 

@@ -9,7 +9,7 @@
 //! with it (execution only, or more) is not documented: the report names the
 //! field, not an interpretation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -64,14 +64,14 @@ pub fn parse_line(line: &str) -> Result<NativeTime, NativeTimeError> {
     })
 }
 
-/// Every line of a `node_fast_block_times` file, by height; blank lines are
-/// skipped.
+/// Every line of a `node_fast_block_times` file, by height, and the heights
+/// written more than once; blank lines are skipped. Which of two times is the
+/// block's is not ours to pick, so such a height is not in the map.
 ///
 /// # Errors
-/// A line that does not parse, or a height written twice: which of the two
-/// times is the block's is not ours to pick.
-pub fn by_height(text: &str) -> Result<HashMap<u64, NativeTime>, String> {
-    let mut m = HashMap::new();
+/// A line that does not parse.
+pub fn by_height(text: &str) -> Result<(HashMap<u64, NativeTime>, BTreeSet<u64>), String> {
+    let (mut m, mut twice) = (HashMap::new(), BTreeSet::new());
     for (i, l) in text.lines().enumerate() {
         if l.trim().is_empty() {
             continue;
@@ -79,10 +79,11 @@ pub fn by_height(text: &str) -> Result<HashMap<u64, NativeTime>, String> {
         let t = parse_line(l).map_err(|e| format!("line {}: {e}", i + 1))?;
         let height = t.height;
         if m.insert(height, t).is_some() {
-            return Err(format!("line {}: height {height} twice", i + 1));
+            twice.insert(height);
         }
     }
-    Ok(m)
+    m.retain(|h, _| !twice.contains(h));
+    Ok((m, twice))
 }
 
 /// Native's `apply_duration` for each (height, block time in ns) of `blocks`;

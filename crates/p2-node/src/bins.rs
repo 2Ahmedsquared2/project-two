@@ -59,6 +59,8 @@ pub struct Table {
     pub bins: Vec<Bin>,
     /// Native's times were given.
     pub with_native: bool,
+    /// The whole-book end check of the run: passed or not, `None` = not run.
+    pub end_state: Option<bool>,
 }
 
 /// Cuts the window into the load bins. Sizes round down, so a window too small
@@ -75,7 +77,11 @@ pub fn table(window: &[Sample], with_native: bool) -> Table {
         bin("burst", &burst(&v), with_native),
         bin("all", &v, with_native),
     ];
-    Table { bins, with_native }
+    Table {
+        bins,
+        with_native,
+        end_state: None,
+    }
 }
 
 /// Blocks inside the busiest 1 % of the whole seconds that hold a block, by
@@ -122,6 +128,14 @@ fn bin(name: &'static str, blocks: &[&Sample], with_native: bool) -> Bin {
 }
 
 impl Table {
+    /// The table with the result of the run's end check. Until it is given the
+    /// check counts as not run.
+    #[must_use]
+    pub fn with_end_state(mut self, end_state: Option<bool>) -> Self {
+        self.end_state = end_state;
+        self
+    }
+
     /// The report: coverage for every bin, percentiles where there are enough
     /// blocks. It never claims "faster": it names what was not checked here.
     #[must_use]
@@ -158,6 +172,11 @@ impl Table {
         let mut why = Vec::new();
         if !self.with_native {
             why.push("no --native-times, so nothing to compare with".to_owned());
+        }
+        match self.end_state {
+            None => why.push("no end check, so the final book is not confirmed".to_owned()),
+            Some(false) => why.push("the end check failed".to_owned()),
+            Some(true) => {}
         }
         for b in self.bins.iter().filter(|b| b.name == "all") {
             if b.blocks == 0 || b.n * 100 < b.blocks * 99 {
