@@ -631,6 +631,7 @@ pub struct Accounts {
     spot: Slab<SpotCell>,
     assets: Dense<AssetState>,
     info: Vec<AssetInfo>,
+    checks: crate::checks::Checks,
 }
 
 impl Accounts {
@@ -648,7 +649,19 @@ impl Accounts {
             spot: Slab::with_capacity(cap.spot_cells, journal),
             assets: st,
             info: vec![AssetInfo::default(); n],
+            checks: crate::checks::Checks::default(),
         }
+    }
+
+    /// The state of the rules in [`crate::checks`].
+    #[must_use]
+    pub fn checks(&self) -> &crate::checks::Checks {
+        &self.checks
+    }
+
+    /// The state of the rules in [`crate::checks`], for writing.
+    pub fn checks_mut(&mut self) -> &mut crate::checks::Checks {
+        &mut self.checks
     }
 
     /// Start a block: forget the journal. Every change from here on can be
@@ -658,6 +671,7 @@ impl Accounts {
         self.positions.begin();
         self.spot.begin();
         self.assets.begin();
+        self.checks.begin();
     }
 
     /// Put every cell, slot and free list back where the block started.
@@ -666,6 +680,7 @@ impl Accounts {
         self.positions.undo();
         self.spot.undo();
         self.assets.undo();
+        self.checks.undo();
     }
 
     /// Journal entries of the current block, all tables.

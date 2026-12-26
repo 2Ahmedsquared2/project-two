@@ -204,6 +204,8 @@ pub struct HlExecEngine {
     known: Option<KnownAddresses>,
     /// For the margin rule.
     margin: margin::Driver,
+    /// The driver's side of `hl_exec::checks`.
+    checks: crate::checks::Driver,
 }
 
 mod margin;
@@ -339,6 +341,7 @@ impl HlExecEngine {
             forgotten: None,
             known: None,
             margin: margin::Driver::default(),
+            checks: crate::checks::Driver::default(),
         };
         e.set_rules();
         e
@@ -378,6 +381,12 @@ impl HlExecEngine {
     /// builder approval so far: name, count.
     pub fn undecided_legs(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
         self.undecided.iter().map(|(&k, &n)| (k, n))
+    }
+
+    /// Legs the account rules of `hl_exec::checks` left without an answer so
+    /// far: reason, count.
+    pub fn abstained_legs(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.inner.hook().abstained().iter().copied()
     }
 
     /// Seeds one approval: `user` lets `builder` take up to `max_fee`, in the
@@ -437,6 +446,9 @@ impl HlExecEngine {
         })?;
         if let Some(m) = &seed.margin {
             self.seed_margin(m)?;
+        }
+        if let Some(c) = &seed.checks {
+            self.checks = crate::checks::Driver::seed(&mut self.inner, &self.grids, c)?;
         }
         self.seed_twaps(&seed.twaps)
     }
@@ -633,6 +645,21 @@ impl HlExecEngine {
                 self.inner.set_positions_known(user, false);
             }
         }
+    }
+
+    /// What native's fills of the block moved, every side of every fill,
+    /// after [`Engine::resync_block`]. Without this call no balance and no
+    /// traded volume is known from the next block on.
+    pub fn learn_amounts(&mut self, fills: &[crate::checks::FillAmounts]) {
+        self.checks.learn(&mut self.inner, &self.grids, fills);
+    }
+
+    /// After a block equal to native's: the fees native took for its fills.
+    /// `same_fills`: our fills of the block were native's. Without this
+    /// call the accounts that traded get no answer on their spot balance.
+    pub fn learn_fees(&mut self, fills: &[crate::checks::FillAmounts], same_fills: bool) {
+        self.checks
+            .learn_fees(&mut self.inner, &self.grids, fills, same_fills);
     }
 
     /// `fills`: this block's, because they add to the volume that is printed.
@@ -1538,6 +1565,7 @@ impl HlExecEngine {
             seed_height: Some(snap.height),
             forgotten: None,
             known: None,
+            checks: crate::checks::Driver::default(),
         };
         e.unheld = unheld;
         for (oid, user, asset, of) in waiting {
@@ -1791,6 +1819,8 @@ impl Engine for HlExecEngine {
         let both = b.user_actions().into_iter().zip(b.native_responses());
         let of = both.filter_map(|(a, native)| Some((Self::owner(&a)?, a.action, native)));
         self.system.learn(of);
+        self.checks
+            .settle(&mut self.inner, &b.user_actions(), b.native_responses());
         self.resync_diffs(b.native_diffs(), &placed);
         if self.last_resync_error.is_none() {
             for (&oid, _) in placed.iter().filter(|(_, p)| p.reduce_only) {
@@ -1826,6 +1856,7 @@ impl HlExecEngine {
         }
         self.system.begin();
         self.forgotten = Some(Vec::new());
+        self.checks.note(&mut self.inner, actions);
         for a in actions {
             self.forget_approvals(a);
             if let Some(known) = &mut self.known {
@@ -2439,6 +2470,17 @@ fn static_refusal(r: RejectReason, asset: Asset) -> Option<String> {
         // 51,519 legs of mainnet blocks 1232430001..=1232432000.
         RejectReason::InsufficientMargin => {
             Some(format!("Insufficient margin to place order. asset={asset}"))
+        }
+        // 11,119, 366, 171 and 12,641 legs of blocks 1232430001..=1232437000.
+        RejectReason::TooManyOpenOrders => Some(format!("Too many open orders asset={asset}")),
+        RejectReason::OiCapIncrease => Some(format!(
+            "Cannot increase position when open interest is at cap. asset={asset}"
+        )),
+        RejectReason::OiCapFlip => Some(format!(
+            "Cannot flip position when open interest is at cap. asset={asset}"
+        )),
+        RejectReason::InsufficientSpotBalance => {
+            Some(format!("Insufficient spot balance asset={asset}"))
         }
         _ => None,
     }

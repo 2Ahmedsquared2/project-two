@@ -8,6 +8,7 @@
 
 pub mod accounts;
 pub mod bins;
+pub mod checks;
 pub mod engine;
 pub mod engines;
 mod evm_pool;

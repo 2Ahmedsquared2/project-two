@@ -14,6 +14,7 @@ use std::io::{BufRead, BufReader, Write};
 use hl_node_convert::node::{BlockBatches, BookDiff};
 use hl_node_convert::snapshot::L4Snapshot;
 use p2_node::accounts::NativeFill;
+use p2_node::checks::FillAmounts;
 use p2_node::engine::{bundle_lens, ActionResult, BlockOutcome, Engine, UserAction};
 use p2_node::hl_exec_engine::{AssetGrid, FillText, HlExecEngine, NextOid};
 use p2_node::replay::{compare, ReplayBlock};
@@ -453,6 +454,25 @@ fn pass_of(x: &UserAction<'_>) -> u8 {
     ) * 2
 }
 
+/// The refusals of `hl_exec::checks`, by a part of native's text.
+const RULES: [&str; 4] = [
+    "Too many open orders",
+    "Cannot increase position when open interest is at cap",
+    "Cannot flip position when open interest is at cap",
+    "Insufficient spot balance",
+];
+
+/// Legs of one rule: what native said against what we said.
+#[derive(Clone, Copy, Default)]
+struct RuleLegs {
+    native: u64,
+    same: u64,
+    other_answer: u64,
+    no_answer: u64,
+    wrong_accepted: u64,
+    wrong_other_refusal: u64,
+}
+
 /// One block after our run of it.
 struct Run<'a> {
     height: u64,
@@ -490,12 +510,63 @@ struct Totals {
     unsupported_blocks: BTreeMap<String, u64>,
     first_difference: BTreeMap<String, u64>,
     all_differences: BTreeMap<String, u64>,
+    rules: [RuleLegs; 4],
+    rule_misses: BTreeMap<String, u64>,
 }
 
 impl Run<'_> {
     fn answers(&self) -> impl Iterator<Item = (&UserAction<'_>, &Value, &ActionResult)> {
         let both = self.acts.iter().zip(self.block.native_responses());
         both.zip(&self.out.results).map(|((x, n), o)| (x, n, o))
+    }
+
+    /// Counts, per rule, the legs native refused for it and the legs we did.
+    fn rule_legs(
+        &self,
+        rules: &mut [RuleLegs; 4],
+        misses: &mut BTreeMap<String, u64>,
+    ) -> Vec<String> {
+        let mut lines = Vec::new();
+        let text = |s: &Value| s["error"].as_str().map(str::to_owned);
+        // The answer without the asset, or the kind of an accepted leg.
+        let kind = |s: Option<&Value>| -> String {
+            let Some(s) = s else {
+                return "nothing".to_owned();
+            };
+            let e = s["error"]
+                .as_str()
+                .map(|e| e.split(" asset=").next().unwrap_or(e).to_owned());
+            let key = s.as_object().and_then(|o| o.keys().next().cloned());
+            e.or(key).unwrap_or_else(|| s.to_string())
+        };
+        for (_, n, o) in self.answers() {
+            let native = listed(n);
+            let ours = match o {
+                ActionResult::Response(v) => Some(listed(v)),
+                ActionResult::Unsupported => None,
+            };
+            for (i, s) in native.iter().enumerate() {
+                let theirs = text(s);
+                let our = ours.and_then(|l| l.get(i)).and_then(text);
+                for (rule, t) in RULES.iter().zip(rules.iter_mut()) {
+                    let refused = theirs.as_ref().is_some_and(|e| e.contains(rule));
+                    let we = our.as_ref().is_some_and(|e| e.contains(rule));
+                    t.native += u64::from(refused);
+                    t.same += u64::from(refused && we);
+                    t.other_answer += u64::from(refused && !we && ours.is_some());
+                    t.no_answer += u64::from(refused && ours.is_none());
+                    t.wrong_accepted += u64::from(we && theirs.is_none());
+                    t.wrong_other_refusal += u64::from(we && !refused && theirs.is_some());
+                    if ours.is_some() && refused != we {
+                        let o = kind(ours.and_then(|l| l.get(i)));
+                        let line = format!("native: {}; ours: {o}", kind(Some(s)));
+                        *misses.entry(line.clone()).or_default() += 1;
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        lines
     }
 
     /// The place of the first book change that differs.
@@ -758,6 +829,24 @@ impl Totals {
             &self.all_differences,
             40,
         );
+        for (rule, t) in RULES.iter().zip(&self.rules) {
+            println!(
+                "rule {rule}: native refused {} legs: same answer {}, another answer of ours {}, no answer {}; \
+                 our refusals native did not give: {} where it accepted, {} where it refused otherwise",
+                t.native, t.same, t.other_answer, t.no_answer, t.wrong_accepted, t.wrong_other_refusal
+            );
+        }
+        top(
+            "legs of the account rules answered otherwise than native, by legs",
+            &self.rule_misses,
+            40,
+        );
+        let legs = e.abstained_legs().map(|(k, v)| (k.to_owned(), v));
+        top(
+            "legs an account rule left unanswered, by legs",
+            &legs.collect(),
+            40,
+        );
         let legs = e.undecided_legs().map(|(k, v)| (k.to_owned(), v));
         top("undecided legs, by legs", &legs.collect(), 40);
     }
@@ -785,23 +874,30 @@ fn start_group(pairs: &[(u64, u64)], no_cause: bool, book_wrong: bool) -> (&'sta
     (group, at_first)
 }
 
+/// The matches of a block as text, each side of them, and their amounts.
+type BlockFills = (Vec<Option<FillText>>, Vec<NativeFill>, Vec<FillAmounts>);
+
 /// Native's matches of block `h`, the next line of its fills file, and
 /// each side of them.
 fn next_fills(
     lines: &mut impl Iterator<Item = std::io::Result<String>>,
     h: u64,
-) -> Result<(Vec<Option<FillText>>, Vec<NativeFill>), Err> {
+) -> Result<BlockFills, Err> {
     let v: Value = serde_json::from_str(&lines.next().ok_or("fills ended")??)?;
     if v["block_number"].as_u64() != Some(h) {
         return Err(format!("fills at {} for block {h}", v["block_number"]).into());
     }
     let mut sides = Vec::new();
+    let mut amounts = Vec::new();
     for x in v["events"].as_array().into_iter().flatten() {
         let mut f = NativeFill::deserialize(&x[1])?;
         x[0].as_str().unwrap_or_default().clone_into(&mut f.user);
+        let mut a = FillAmounts::deserialize(&x[1])?;
+        a.user.clone_from(&f.user);
         sides.push(f);
+        amounts.push(a);
     }
-    Ok((native_fills(&v), sides))
+    Ok((native_fills(&v), sides, amounts))
 }
 
 /// The files and switches of one pass.
@@ -812,9 +908,32 @@ struct Pass<W> {
     at: Vec<u64>,
     ceiling: bool,
     totals: Totals,
+    /// The engine's abstentions before this block.
+    abstained: BTreeMap<&'static str, u64>,
 }
 
 impl<W: Write> Pass<W> {
+    /// The rows of the account rules for one block: answers that are not
+    /// native's, and the legs left without one.
+    fn rule_rows(&mut self, e: &HlExecEngine, h: u64, run: &Run<'_>) -> Result<(), Err> {
+        for line in run.rule_legs(&mut self.totals.rules, &mut self.totals.rule_misses) {
+            writeln!(self.tsv, "{h}\trule miss\t{line}")?;
+        }
+        let now: BTreeMap<&'static str, u64> = e.abstained_legs().collect();
+        let new: Vec<String> = now
+            .iter()
+            .filter_map(|(k, n)| {
+                let d = n - self.abstained.get(k).copied().unwrap_or(0);
+                (d > 0).then(|| format!("{k} = {d}"))
+            })
+            .collect();
+        if !new.is_empty() {
+            writeln!(self.tsv, "{h}\tabstained\t{}", new.join("; "))?;
+        }
+        self.abstained = now;
+        Ok(())
+    }
+
     fn block(&mut self, e: &mut HlExecEngine, h: u64, rb: &ReplayBlock) -> Result<(), Err> {
         let acts = rb.user_actions();
         let natives = rb.native_responses();
@@ -848,8 +967,9 @@ impl<W: Write> Pass<W> {
         let mut fills = "not compared";
         let mut native = Vec::new();
         let mut sides = Vec::new();
+        let mut amounts = Vec::new();
         if let Some(lines) = self.fills.as_mut() {
-            (native, sides) = next_fills(lines, h)?;
+            (native, sides, amounts) = next_fills(lines, h)?;
             let same = native.iter().map(Option::as_ref).eq(ours.iter().map(Some));
             fills = if same { "fills equal" } else { "fills differ" };
             let c = e.compare_slices(&sides);
@@ -868,6 +988,7 @@ impl<W: Write> Pass<W> {
         if h <= self.trace_to {
             run.trace_book(&mut self.tsv)?;
         }
+        self.rule_rows(e, h, &run)?;
         let mut causes = run.causes(&mut self.totals);
         let equal = compare(rb, &out).is_none();
         let (verdict, first) = self.totals.count(h, equal, fills, &mut causes);
@@ -894,10 +1015,14 @@ impl<W: Write> Pass<W> {
             rb.native_diffs().len(),
             native.len()
         )?;
+        if equal && self.fills.is_some() {
+            e.learn_fees(&amounts, fills == "fills equal");
+        }
         if !equal {
             e.resync_block(rb, &out);
             if self.fills.is_some() {
                 e.learn_fills(&sides);
+                e.learn_amounts(&amounts);
             }
             if let Some(why) = &e.last_resync_error {
                 writeln!(self.tsv, "{h}\tcorrection failed\t{why}")?;
@@ -954,6 +1079,7 @@ fn main() -> Result<(), Err> {
             Some(x) => return Err(format!("unknown CEILING {x}").into()),
         },
         totals: Totals::default(),
+        abstained: BTreeMap::new(),
     };
     let mut h = h0;
     for line in std::io::stdin().lock().lines() {

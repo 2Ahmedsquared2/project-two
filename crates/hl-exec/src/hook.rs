@@ -6,10 +6,10 @@
 //! calls [`AccountHook::maker_filled`] once per fill, in fill order, after
 //! the taker's run.
 //!
-//! [`Rules`] is the engine's own hook. Its one rule is the perp margin
-//! refusal ([`crate::margin`]), and only once margin facts are loaded
-//! ([`Rules::with_margin`]): without them every check passes, so an engine
-//! answers as it did without accounts.
+//! [`Rules`] is the engine's own hook: the three rules of [`crate::checks`]
+//! and the perp margin refusal ([`crate::margin`]). Each is off until the
+//! driver turns it on or loads its facts: until then every check passes, so
+//! an engine answers as it did without accounts.
 
 use crate::account::{Accounts, StateCheck, UserId};
 use crate::margin::{Margin, MarkInput, Verdict};
@@ -24,21 +24,12 @@ pub struct StateLeg<'a> {
     pub book: u32,
     /// The order.
     pub order: &'a OrderReq,
-    /// The book's best bid now.
-    pub best_bid: Option<Px>,
-    /// The book's best ask now.
-    pub best_ask: Option<Px>,
-}
-
-impl StateLeg<'_> {
-    /// Whether the leg would match at once.
-    #[must_use]
-    pub fn crosses(&self) -> bool {
-        match self.order.side {
-            Side::Bid => self.best_ask.is_some_and(|a| self.order.px >= a),
-            Side::Ask => self.best_bid.is_some_and(|b| self.order.px <= b),
-        }
-    }
+    /// The best price on the other side if the order would match at once.
+    pub crossing: Option<Px>,
+    /// Every perp position of the signer is in the account tables.
+    pub positions_known: bool,
+    /// An order native sends itself, a TWAP's slice, not a leg of an action.
+    pub own_order: bool,
 }
 
 /// An order that came to rest.
@@ -93,10 +84,11 @@ pub trait AccountHook {
     fn mark(&mut self, _prices: &MarkInput, _bid: Option<Px>, _ask: Option<Px>) {}
 }
 
-/// The rules the engine knows.
+/// The rules the engine knows, and how often each had no answer.
 #[derive(Clone, Debug, Default)]
 pub struct Rules {
     margin: Option<Box<Margin>>,
+    abstained: Vec<(&'static str, u64)>,
 }
 
 impl Rules {
@@ -105,7 +97,15 @@ impl Rules {
     pub fn with_margin(margin: Margin) -> Self {
         Self {
             margin: Some(Box::new(margin)),
+            abstained: Vec::new(),
         }
+    }
+
+    /// Legs left without an answer so far, by reason. A block that is
+    /// undone keeps its counts.
+    #[must_use]
+    pub fn abstained(&self) -> &[(&'static str, u64)] {
+        &self.abstained
     }
 
     /// The margin state, when loaded.
@@ -128,7 +128,7 @@ impl Rules {
             return Ok(());
         };
         let o = leg.order;
-        let crosses = leg.crosses();
+        let crosses = leg.crossing.is_some();
         if o.tif == Tif::Alo && crosses {
             return Ok(());
         }
@@ -146,27 +146,45 @@ impl AccountHook for Rules {
         &mut self,
         check: StateCheck,
         leg: &StateLeg<'_>,
-        _accounts: &Accounts,
+        accounts: &Accounts,
     ) -> Result<(), OrderStatus> {
-        match check {
-            StateCheck::OpenOrders
-            | StateCheck::ReduceOnly
-            | StateCheck::OiCap
-            | StateCheck::SpotBalance => Ok(()),
-            StateCheck::PerpMargin => self.perp_margin(leg),
+        let checks = accounts.checks();
+        // The rules were read from the legs of actions only.
+        if leg.own_order {
+            return Ok(());
+        }
+        let judged = match check {
+            StateCheck::OpenOrders => checks.judge_open_orders(leg),
+            StateCheck::OiCap => checks.cap.judge_leg(leg, accounts),
+            StateCheck::SpotBalance => checks.spot.judge(leg),
+            StateCheck::ReduceOnly => return Ok(()),
+            StateCheck::PerpMargin => return self.perp_margin(leg),
+        };
+        match judged {
+            Ok(v) => v.status(),
+            Err(why) => {
+                match self.abstained.iter_mut().find(|(k, _)| *k == why) {
+                    Some((_, n)) => *n += 1,
+                    None => self.abstained.push((why, 1)),
+                }
+                Err(OrderStatus::Unsupported)
+            }
         }
     }
 
     /// Books both sides of our own fill, without the fee: native's fills
     /// replace this after the block.
     fn maker_filled(&mut self, fill: &Fill, accounts: &mut Accounts) {
+        let taker = accounts.lookup(&fill.taker_user);
+        let maker = accounts.lookup(&fill.maker_user);
+        accounts.checks_mut().filled(fill, taker, maker);
         let Some(m) = &mut self.margin else {
             return;
         };
         m.traded(fill.asset, fill.px.0);
         let buys = fill.taker_side == Side::Bid;
-        for (user, buy) in [(fill.taker_user, buys), (fill.maker_user, !buys)] {
-            if let Some(uid) = accounts.lookup(&user) {
+        for (uid, buy) in [(taker, buys), (maker, !buys)] {
+            if let Some(uid) = uid {
                 m.fill(uid.0, fill.asset, buy, fill.px.0, fill.sz.0, 0);
             }
         }

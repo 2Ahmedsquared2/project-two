@@ -44,6 +44,10 @@ pub struct AccountSeed {
     /// answers as it did before.
     #[serde(default)]
     pub margin: Option<MarginSeed>,
+    /// What three refusals need: open orders, open interest cap, spot
+    /// balance. Without it none of them is given.
+    #[serde(default)]
+    pub checks: Option<crate::checks::ChecksSeed>,
 }
 
 /// What native's state says of the margin of the accounts we follow. Prices
