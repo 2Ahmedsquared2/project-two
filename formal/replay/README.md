@@ -85,10 +85,10 @@ Each defaults to the earlier behaviour.
 | `Compare` | `record`: `blocks += 1` `replay.rs:351`; `compare(b, out)` `replay.rs:372` -> `replay.rs:269-320`; absent native diffs compared as `&[]` `replay.rs:306` (`native_diffs()` `replay.rs:98-102`); `reproduced += 1` `replay.rs:374` |
 | `Reproduced` | `None =>` arm `replay.rs:373-376`; `timing.rs:198-205` |
 | `Resync` | `Some(m) =>` arm, `engine.resync(b.height, b.native_diffs())` `replay.rs:377-385`; contract `crates/p2-node/src/engine.rs:67-71` |
-| `EndCheck` (`endState`) | not in code yet. `Replay.end_state` (`replay.rs:243-246`) is "set by the caller" and no caller sets it at 9219ae7. |
+| `EndCheck` (`endState`) | not in code yet. `Replay.end_state` (`replay.rs:243-246`) is "set by the caller" and no caller sets it at 9219ae7. Since then `p2-node replay --end-snapshot` sets it (`HlExecEngine::end_check`); that code is not compared with the model yet. |
 | `EndCheck` (`claimsSI`, the label) | `verdict_label` `replay.rs:175-194`, used by `to_text` `replay.rs:390-393`, the timing summary `timing.rs:360-363` and the CLI `main.rs:244`. It never prints "state identical". |
 | `ResyncEarly`, `StopOnMismatch` | mutations only |
-| k / N | `Replay.reproduced` / `Replay.blocks` `replay.rs:248-250`; `Timed.outputs_matched = (min reproduced, blocks)` `timing.rs:150-153`; like-for-like gate `main.rs:232-239` (needs `end_state == Some(true)`, which no caller sets, so every row is "not like-for-like") |
+| k / N | `Replay.reproduced` / `Replay.blocks` `replay.rs:248-250`; `Timed.outputs_matched = (min reproduced, blocks)` `timing.rs:150-153`; like-for-like gate `main.rs:232-239` (needs `end_state == Some(true)`, which no caller sets at 9219ae7, so every row there is "not like-for-like"; since then `--end-snapshot` sets it) |
 
 Covered files: `crates/p2-node/src/replay.rs`, `crates/p2-node/src/timing.rs`,
 `crates/p2-node/src/engine.rs`, `crates/p2-node/src/main.rs` (slice
@@ -362,7 +362,8 @@ check can both fail and pass after a resync.
   the last one, `replay.rs:21`), and a replica file from a different chain or
   fork.
 - Loading the snapshot into the engine, and the translation of native's state
-  for the end check (A5): neither exists in code yet.
+  for the end check (A5). Neither existed at 9219ae7; both are in the code now
+  (`HlExecEngine::from_snapshot`, `HlExecEngine::end_check`) and not modelled.
 - Which book fields `BookDiff` leaves out, and whether lane 1's engine can emit
   diffs that disagree with its own book: these decide whether `SilentDiverge`
   can happen in practice.

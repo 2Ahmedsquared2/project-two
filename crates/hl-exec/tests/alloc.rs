@@ -5,9 +5,10 @@
 //! call on this thread).
 #![allow(clippy::unwrap_used, missing_docs)]
 
+use hl_exec::account::AccountCapacity;
 use hl_exec::{
-    CancelReq, Capacity, Cloid, Engine, EngineConfig, ModifyReq, Oid, OrderRef, OrderReq, Px, Side,
-    Sz, Tif, User, UserAction,
+    CancelReq, Capacity, Cloid, Engine, EngineConfig, ModifyReq, Oid, OrderRef, OrderReq, Px,
+    RestingOrder, Side, Sz, Tif, User, UserAction,
 };
 
 fn req(side: Side, px: u64, sz: u64, tif: Tif, cloid: u128) -> OrderReq {
@@ -180,4 +181,43 @@ fn account_cells_written_and_undone_do_not_allocate_after_warmup() {
     assert_eq!(e.accounts().position_count(), held.len());
     assert_eq!(e.accounts().spot_count(), 0);
     assert_eq!(e.accounts().user(ids[0]).unwrap().perp_usdc, 0);
+}
+
+/// Growing the user table takes milliseconds at mainnet's size, so a loaded
+/// snapshot leaves room for as many new users as it holds.
+#[test]
+fn a_snapshot_leaves_room_for_as_many_new_users_as_it_holds() {
+    fn address(n: u64) -> User {
+        let mut a = [0u8; 20];
+        a[..8].copy_from_slice(&n.to_be_bytes());
+        User(a)
+    }
+    // At a power-of-two table's limit (7/8 full), where the next user grows it.
+    const USERS: u64 = 1792;
+    let config = EngineConfig {
+        accounts: AccountCapacity {
+            users: 16,
+            ..AccountCapacity::default()
+        },
+        ..EngineConfig::default()
+    };
+    let orders = (0..USERS).map(|n| RestingOrder {
+        asset: 0,
+        user: address(n),
+        oid: Oid(n),
+        side: Side::Bid,
+        px: Px(10),
+        sz: Sz(1),
+        cloid: None,
+        t_ms: 0,
+        prio: None,
+        reduce_only: false,
+    });
+    let mut e = Engine::from_l4_snapshot(&[0], orders, None, Capacity::default(), config).unwrap();
+    let mut n = USERS;
+    hl_alloc_gate::assert_no_alloc_after_warmup("new users", 0, USERS, |_| {
+        e.accounts_mut().user_id(address(n)).unwrap();
+        n += 1;
+    });
+    assert_eq!(e.accounts().user_count(), 3584);
 }

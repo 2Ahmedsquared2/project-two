@@ -11,6 +11,8 @@ Run with `python3 -I scripts/margin_scan.py <command> ...`:
   census FILE [--limit N]
       For each leg kind (order, modify, batchModify, cancel, cancelByCloid):
       total legs, refused legs, and every folded refusal text with n and share.
+      Actions of several legs that got one error are one leg in every command;
+      census prints how many there are and how many legs that leaves out.
   rules --meta DIR --fit FILE --report FILE [--limit N]
       Test the rules that need only the order itself (tick, lot, minimum value,
       expiry) against every leg, then print one table of recorded refusals
@@ -47,9 +49,10 @@ KINDS = ("order", "modify", "batchModify", "cancel", "cancelByCloid")
 class Leg:
     """One order, modify or cancel leg and the answer native gave it."""
 
-    __slots__ = ("kind", "order", "cancel", "err", "level", "time_ms", "expires_ms", "vault", "grouping", "user", "target", "status")
+    __slots__ = ("kind", "order", "cancel", "err", "level", "time_ms", "expires_ms", "vault", "grouping", "user", "target", "status", "unanswered")
 
-    def __init__(self, kind, order, cancel, err, level, time_ms, expires_ms, vault, grouping, user=None, target=None, status=None):
+    def __init__(self, kind, order, cancel, err, level, time_ms, expires_ms, vault, grouping, user=None, target=None, status=None, unanswered=0):
+        self.unanswered = unanswered  # further legs of the action that got no answer of their own
         self.user = user  # the account native answered for (the vault when one is named)
         self.target = target  # oid or cloid a modify leg replaces
         self.status = status  # native's raw status of the leg, None for a whole-action answer
@@ -78,10 +81,29 @@ def block_time_ms(s):
     return secs * 1000 + int((frac + "000")[:3])
 
 
+def paired(items, answers, what):
+    """`zip` for lists that must have one entry each: a cut or damaged file is an
+    error here, not a few legs fewer in every count."""
+    if len(items) != len(answers):
+        raise ValueError(f"{len(items)} {what} but {len(answers)} answers")
+    return zip(items, answers)
+
+
 def _status_err(s):
     if isinstance(s, dict) and "error" in s:
         return s["error"]
     return None
+
+
+def answered(items, statuses):
+    """The legs with their answers, and the number of legs left without one.
+
+    Native answers some actions of several legs with one error. Which legs it
+    looked at is not in the answer, so the error counts for the first leg only.
+    Any other difference in length is an error."""
+    if len(items) > 1 and len(statuses) == 1 and _status_err(statuses[0]) is not None:
+        return [(items[0], statuses[0])], len(items) - 1
+    return list(paired(items, statuses, "legs")), 0
 
 
 def legs(b):
@@ -89,8 +111,8 @@ def legs(b):
     t_ms = block_time_ms(b["abci_block"]["time"])
     bundles = b["abci_block"]["signed_action_bundles"]
     resps = b["resps"]["Full"]
-    for (_, bd), (_, rs) in zip(bundles, resps):
-        for sa, r in zip(bd["signed_actions"], rs):
+    for (_, bd), (_, rs) in paired(bundles, resps, "bundles"):
+        for sa, r in paired(bd["signed_actions"], rs, "actions"):
             act = sa["action"]
             kind = act.get("type")
             if kind not in KINDS:
@@ -120,8 +142,9 @@ def legs(b):
             if statuses is None:
                 # modify answers {"type": "default"}: the single leg was accepted
                 statuses = [None] * len(items)
-            for (o, c), s, tg in zip(items, statuses, targets):
-                yield Leg(kind, o, c, _status_err(s), "leg", t_ms, expires, vault, grouping, user, tg, s)
+            pairs, unanswered = answered(items, statuses)
+            for ((o, c), s), tg in zip(pairs, targets):
+                yield Leg(kind, o, c, _status_err(s), "leg", t_ms, expires, vault, grouping, user, tg, s, unanswered)
 
 
 def blocks(path, limit=None):
@@ -138,6 +161,8 @@ class Census:
         self.total = collections.Counter()
         self.refused = collections.Counter()
         self.texts = collections.Counter()
+        self.one_error = collections.Counter()  # actions of several legs with one error
+        self.unanswered = collections.Counter()  # their legs after the first, not in total
         self.blocks = 0
         self.first = self.last = None  # (height, time) of the first and last block
 
@@ -150,6 +175,9 @@ def census(block_iter):
         c.first = c.first or c.last
         for leg in legs(b):
             c.total[leg.kind] += 1
+            if leg.unanswered:
+                c.one_error[leg.kind] += 1
+                c.unanswered[leg.kind] += leg.unanswered
             if leg.err is not None:
                 c.refused[leg.kind] += 1
                 c.texts[(leg.kind, fold(leg.err))] += 1
@@ -165,6 +193,7 @@ def print_census(c, out=sys.stdout):
             continue
         ref = c.refused[kind]
         print(f"{kind}\tlegs={tot}\trefused={ref}\tshare={100 * ref / tot:.4f}%", file=out)
+        print(f"{kind}\tone error for several legs: actions={c.one_error[kind]}\tlegs without an answer, not in legs={c.unanswered[kind]}", file=out)
         rows = sorted(((n, t) for (k, t), n in c.texts.items() if k == kind), reverse=True)
         for n, t in rows:
             print(f"  n={n}\tshare={100 * n / tot:.4f}%\t{t}", file=out)
@@ -470,8 +499,8 @@ def oid_gaps(b):
     oids = set()
     refused = 0
     bundles = b["abci_block"]["signed_action_bundles"]
-    for (_, bd), (_, rs) in zip(bundles, b["resps"]["Full"]):
-        for sa, r in zip(bd["signed_actions"], rs):
+    for (_, bd), (_, rs) in paired(bundles, b["resps"]["Full"], "bundles"):
+        for sa, r in paired(bd["signed_actions"], rs, "actions"):
             if r["res"]["status"] != "ok" or sa["action"].get("type") not in ("order", "batchModify"):
                 continue
             data = r["res"]["response"].get("data") or {}

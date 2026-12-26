@@ -124,21 +124,22 @@ counted once the snapshot is loaded. Pairs of stateless checks can be counted to
 | 2 | The user is known and may sign (blocker `shape:user-null`) | none | GUESS | GUESS. Not in tasks 3, 4, 5, 7 |
 | 3 | Abstraction limit: `Too many abstraction operations. ...` | R14, R14b, R14c | OBSERVED text, GUESS cause | whole action: OBSERVED (`M&L` section 3 counts these as whole actions). Before or after 4: GUESS; decided by the pair count on (3, 4) |
 | 4 | Payload checks: empty batch, TP/SL that is not reduce-only, price too far from the reference (step 4b), "some tick checks" | R37 | VERIFIED | VERIFIED that they come before the per-order checks (`D/for-developers/api/error-responses`, quoted in `M&L` R37) |
-| 4b | Price band: `Order price cannot be more than 95% away from the reference price` | R30, R31 | OBSERVED text and percent, GUESS reference | part of 4 by R37. OBSERVED before minimum value (R38: A 75, B 77) |
+| 4b | Price band: `Order price cannot be more than 95% away from the reference price`. Each leg's price is tested; one leg outside refuses the whole order, with one answer | R30, R30b, R31 | OBSERVED text, GUESS bounds and reference (see 5.3) | one answer for the order: OBSERVED (60 of 60 ungrouped orders with more than one leg, blocks 1232430001 to 1232440000). Before minimum value: OBSERVED (R38: A 75, B 77) |
 
 **B. Per leg, from the order alone (no oid is taken)**
 
 | # | Check | Rule | Label of the rule | Label of the position |
 |---|---|---|---|---|
 | 5 | `Invalid TP/SL price.` | R39 | OBSERVED | before 6: OBSERVED (A 109, B 147 off-tick legs got this text) |
-| 6 | **TICK slot.** `Price must be divisible by tick size.` (over 5 significant figures) and `Order has invalid price.` (too many decimals, price 0) | R22, R23 | VERIFIED rule, OBSERVED fit | before 7: OBSERVED with 3 legs against (R39: A 94, B 92 for; A 1, B 2 against). Before every state check (9 to 16): OBSERVED only through the oid: a tick refusal takes no oid (gap 0) and state refusals take one (`engine.rs` header and `place_admitted`, counted on earlier blocks of our own node, not on A or B). GUESS for A and B until the pair count on (6, each of 9 to 16) |
-| 7 | **LOT slot.** `Order has invalid size.` | R24 | VERIFIED rule | before the state checks: GUESS. No count. Same kind of check as 6, so placed with it. Decided by: does a lot refusal take an oid (`margin_scan.py oids`, C4, split by refusal text, which C4 does not do today) |
-| 8 | Zero size: `Order has zero size.` Not for trigger orders (R25). A reduce-only leg of size 0 can be accepted (R25c) | R25, R25b, R25c, R25d | OBSERVED, R25d GUESS | GUESS. If size 0 means "the whole position" (R25d), this check needs the position and belongs after 10. Decided by: the 14 (A) and 19 (B) accepted legs of R25c, replayed with positions |
+| 6 | `Order has invalid price.` (too many decimals, price 0) | R22, R23 | VERIFIED rule, OBSERVED fit | before 7: OBSERVED (R39: A 94, B 92 legs of a bad size got this text). Before every state check (9 to 16): OBSERVED only through the oid: a tick refusal takes no oid (gap 0) and state refusals take one (`engine.rs` header and `place_admitted`, counted on earlier blocks of our own node, not on A or B). GUESS for A and B until the pair count on (6, each of 9 to 16) |
+| 7 | **LOT slot.** `Order has invalid size.` | R24 | VERIFIED rule | before 7b: OBSERVED with 3 legs (R39: A 1, B 2 off-tick legs got this text). Before the state checks: GUESS. No count. Same kind of check as 6, so placed with it. Decided by: does a lot refusal take an oid (`margin_scan.py oids`, C4, split by refusal text, which C4 does not do today) |
+| 7b | **TICK slot.** `Price must be divisible by tick size.` (over 5 significant figures) | R22, R23 | VERIFIED rule, OBSERVED fit | after 5 and 7: OBSERVED (R39). Before the state checks: as 6 |
+| 8 | Zero size: `Order has zero size.` Not for trigger orders (R25). A reduce-only leg of size 0 can be accepted (R25c) | R25, R25b, R25c, R25d | OBSERVED, R25d GUESS | Against 7b: not recorded, a leg that is off the tick and of size 0 has no known answer. The rest: GUESS. If size 0 means "the whole position" (R25d), this check needs the position and belongs after 10. Decided by: the 14 (A) and 19 (B) accepted legs of R25c, replayed with positions |
 
-The engine's adapter does not produce steps 6 and 7 today: a leg off the grid is Unsupported
-(blockers `ref:tick` on 2,740 / 3,344 blocks and `ref:lot` on 46 / 49 blocks of A / B, lead's count
-with `scripts/block_count.py count`, not rerun). They are not part of tasks 3, 4, 5, 7. Their slots
-are fixed here so that the account checks are built after them.
+The engine's adapter answers steps 6, 7, 7b and 8 in this order (`grid_fault` in
+`crates/p2-node/src/hl_exec_engine.rs`), on `order` legs; on modify legs only zero size in a
+`batchModify` has a recorded answer. A leg that is both off the tick and of size 0 is Unsupported. The
+account checks are built after these steps.
 
 **C. The oid is taken here.** OBSERVED that some refusals use an oid (R41); which ones is a GUESS
 (R41b). The engine's rule today: every leg past B takes one.
@@ -232,7 +233,7 @@ At the fill (step 17): a reduce-only maker never fills more than `|p|` at that m
 | `szi` per (user, perp asset), every dex | GUESS yes: a node restarts from `periodic_abci_states`, so the file must hold positions. Its layout is not in the docs | `clearinghouseState` `assetPositions[].position.szi` (VERIFIED field; **per user and per dex only**, no request for all users) | `node_fills` `startPosition` (named in `M&L` section 4) gives the position before each fill: every user is known from their first fill in the window on. Legs before that first fill are Unsupported |
 | `entry_ntl` | GUESS yes | `entryPx` (a rounded decimal string: not exact) | start at 0 and take `closedPnl` from `node_fills` on trust until the position has been flat once |
 | resting reduce-only orders with size | L4 snapshot, field `reduceOnly` (exists in `snapshot.rs`) | `frontendOpenOrders` (per user) | n/a, the L4 file has it |
-| trigger orders | L4 snapshot **only when asked with `includeTriggerOrders: true`**; session 1 asks with `false` (`snapshot.rs` header) | `frontendOpenOrders` (per user) | task 3 can start without; task 7's count cannot be exact |
+| trigger orders | L4 snapshot **only when asked with `includeTriggerOrders: true`**; session 1 takes one, `triggers`, right after the first snapshot (SESSION1.md). Its other snapshots leave them out | `frontendOpenOrders` (per user) | task 3 can start without; task 7's count cannot be exact |
 
 Missing `szi`: task 3 still starts, on the `startPosition` fallback, and the pass line of 2.5 is then
 counted only over legs after the user's first fill. Missing L4 `reduceOnly`: nothing to fall back on,
@@ -290,7 +291,7 @@ Per user (`UserAcct`, dense):
 
 | Field | Type | Unit | Bound |
 |---|---|---|---|
-| `perp_usdc` | `i64` | micro-USDC; the cross balance (docs field `crossMarginSummary.totalRawUsd`, 6 decimals in the example, VERIFIED) | 0.1 |
+| `perp_usdc` | `i64` | micro-USDC; the cross balance before the profit of open positions. It moves by `pnl`, fees and funding only, never by the notional of a position (3.2). The docs field `crossMarginSummary.totalRawUsd` (6 decimals in the example, VERIFIED) may be another number, see the note in 3.3 | 0.1 |
 | `mode` | `u8` | `Standard`, `Unified`, `PortfolioMargin`, `DexAbstraction`, `Unknown` | n/a |
 | `positions_head` | `u32` | slab index | 0.3 |
 | `fee_taker_ppm`, `fee_maker_ppm` | `i32` each | parts per million of notional; a maker rate can be negative | a rate is far below 100 % = 10^6 |
@@ -301,7 +302,7 @@ Per (user, perp asset), added to `Position`:
 |---|---|---|---|
 | `leverage` | `u8` | 1 to the asset's maximum (an integer, VERIFIED `D/trading/margining`) | the docs' example maximum is 50; `u8` holds 255, asserted at load |
 | `is_cross` | `bool` | | |
-| `iso_usdc` | `i64` | micro-USDC of isolated margin (docs field `leverage.rawUsd`, VERIFIED field, meaning GUESS) | 0.1 |
+| `iso_usdc` | `i64` | micro-USDC of isolated margin (docs field `leverage.rawUsd`, VERIFIED field, meaning GUESS: it may have the entry notional taken off already, see the note in 3.3) | 0.1 |
 | `open_bid`, `open_ask` | `u64` each | lots of resting orders that are not reduce-only, per side | the book's level totals are `u64` |
 | `open_bid_ntl`, `open_ask_ntl` | `u128` each | ticks x lots of the same orders | a sum of at most 2^20 orders (`Capacity.orders`) of below `2^127`... see note |
 
@@ -353,6 +354,14 @@ from 3.1, as `AccountRules.margin_model`:
   is checked again at each match, which would make a reservation unnecessary).
 - **M4**: as M1 plus the taker fee of the order.
 
+UNVERIFIED, possible double subtraction: `value` takes `entry_ntl` off, which is right only when
+`perp_usdc` does not have it taken off already. If `totalRawUsd` (or `leverage.rawUsd`) is a balance
+from which the notional of open positions was paid, a cell seeded from it already lacks `entry_ntl`,
+and M1 would subtract it twice. No document in this repository settles it. Test before the fit: for a user with an
+open position, is `accountValue` equal to `totalRawUsd + sum(szi * mark)` (then it was taken off: seed
+`perp_usdc = totalRawUsd + sum(entry_ntl)`), or to `totalRawUsd + sum(szi * mark - entry_ntl)`? The
+same test decides what the state file's balance is.
+
 Isolated: the same comparison with `perp_usdc` alone on the left (the new margin must be moved out of
 the cross balance) and only this asset on the right. Unrealised profit of cross positions counts as
 margin (VERIFIED: "automatically be available as initial margin for new positions").
@@ -372,7 +381,7 @@ re-read) and the taker goes on to the next order.
 
 | Field | In the node's state file | In a public info answer | If nowhere |
 |---|---|---|---|
-| `perp_usdc` per user, per dex | GUESS yes | `clearinghouseState` `crossMarginSummary.totalRawUsd` (per user, per dex) | **nothing replaces it. Task 4 cannot start.** A ledger roll-forward needs a start |
+| `perp_usdc` per user, per dex | GUESS yes | `clearinghouseState` `crossMarginSummary.totalRawUsd` (per user, per dex; UNVERIFIED that it is this number, see the note in 3.3) | **nothing replaces it. Task 4 cannot start.** A ledger roll-forward needs a start |
 | `leverage`, `is_cross`, `iso_usdc` per (user, asset), also for assets with no position | GUESS yes | with a position: `clearinghouseState` `position.leverage{type,value,rawUsd}`. Without: `activeAssetData` (per user **and per coin**) | the asset default (GUESS), then learned from each `updateLeverage` in the window. Users with an order before their first `updateLeverage` and no position are wrong by an unknown amount |
 | `mode` per user | GUESS yes | `userAbstraction` (per user) | `Unknown`; learned at the user's `userSetAbstraction`. Until then the user's legs are Unsupported |
 | fee rates per user | GUESS yes | `userFees` (per user) | derive from the first fill of each user in `node_fills` (`fee / notional`), GUESS that the rate is constant in the window |
@@ -496,7 +505,7 @@ Guesses inside it, each a value in `AccountRules`:
 | `total` per (user, token) | GUESS yes | `spotClearinghouseState` `balances[].total` (per user; a decimal string, so exact only if printed with all `weiDecimals` digits: GUESS) | **nothing replaces it. Task 5 cannot start.** |
 | `hold` per (user, token) | GUESS yes | same answer, `hold` | recomputed from the L4 snapshot's resting spot orders with 4.2. The comparison of that sum with the file's `hold` is the first test of R13 and costs no replay |
 | resting spot orders with user | L4 snapshot (exists) | | n/a |
-| `spotMeta` (tokens, pairs, decimals) at the window start | maybe | `spotMeta` (no user) | n/a; session 1 must save it next to `meta` (check that it does: SESSION1.md names only `meta`) |
+| `spotMeta` (tokens, pairs, decimals) at the window start | maybe | `spotMeta` (no user) | n/a; session 1 must save it next to `meta` (SESSION1.md names both) |
 | spot fee rates per user | GUESS yes | `userFees` | from the first fill, as 3.4 |
 
 ### 4.5 Tests from recorded data
@@ -592,17 +601,22 @@ and B today (5.5); if it holds, the counter itself is only needed for users who 
 inside the window.
 
 **Open-interest cap (step 11).** With `p` the position and the leg's signed size `d`:
-- the asset is at cap and `|p + d| > |p|` with the same sign: `Cannot increase position when open
-  interest is at cap. asset=<asset>`;
-- at cap and the sign changes: `Cannot flip position when open interest is at cap. asset=<asset>`;
+- the asset is at cap and `|p + d| > |p|` with the same sign, or the position is flat (`p == 0`, so
+  any order opens; GUESS): `Cannot increase position when open interest is at cap. asset=<asset>`;
+- at cap, `p != 0` and the sign changes: `Cannot flip position when open interest is at cap. asset=<asset>`;
 - a reduction is allowed (R34 GUESS). Whether "at cap" is tested before the leg or with the leg's
   size added, and whether resting orders count: GUESS.
 The docs' two other texts (price too aggressive at the cap; open interest rising too quickly) are
 in neither file (`M&L` R34): no slot.
 
-**Price band (step 4b, whole payload by R37).** Refuse when `|px - ref_px| * 100 > 95 * ref_px`
-(R30 OBSERVED: 95 in all 333 + 339 legs). `>` or `>=`: GUESS. Only a price below 5 % of the
-reference or above 195 % can fail, so most failures should be buys far below or sells far above.
+**Price band (step 4b).** Only the text is OBSERVED (R30: 95 in all 333 + 339 legs), not the bounds. The
+formula the text suggests, `|px - ref_px| * 100 > 95 * ref_px`, does not fit the recorded blocks: it
+refuses everything above 195 % of the reference, and there legs at up to 16.4 times the market were
+accepted. OBSERVED in blocks 1232430001 to 1232440000, against the best bid and ask as the block
+begins: every leg from 0.053 to 16.4 times the market was accepted, and all 169 legs below 0.023 or
+above 23.5 times were refused. Between those there is no leg to tell from. A band of 20 times either
+way fits (GUESS); the reference is not known (R31). The adapter must leave a leg in the gap
+Unsupported. The price of each leg is tested, and one leg outside refuses the whole order.
 Text has no `asset=`.
 
 ### 5.4 What the snapshot must hold
@@ -610,7 +624,7 @@ Text has no `asset=`.
 | Field | In the node's state file | In a public info answer | If nowhere |
 |---|---|---|---|
 | `open_orders` per user | not needed: counted from the L4 snapshot | | n/a |
-| `open_triggers` per user | L4 snapshot with `includeTriggerOrders: true` (session 1 asks `false`) | `frontendOpenOrders` (`isTrigger`, per user) | the limit is exact only if triggers do not count. Ask session 1 for one more snapshot with triggers; it is one request |
+| `open_triggers` per user | L4 snapshot with `includeTriggerOrders: true` (session 1 takes one, `triggers`) | `frontendOpenOrders` (`isTrigger`, per user) | the limit is exact only if triggers do not count |
 | `cum_vlm` per user | GUESS yes | `userRateLimit` `cumVlm` (per user; GUESS that it is the same volume the order limit uses) | assume `limit = 1000` for every user, and list users whose `open_orders` in L4 exceeds 1000: for them the limit is at least that count |
 | `abs_ops`, `abs_day` per user | GUESS yes | none found | the fallback of 5.3 |
 | `mode` per user | GUESS yes | `userAbstraction` (per user) | 3.4 |
@@ -620,8 +634,8 @@ Text has no `asset=`.
 
 ### 5.5 Tests from recorded data
 
-- **Today, no snapshot** (each is one small function added to `scripts/margin_scan.py`, with a test on
-  made-up blocks):
+- **Today, no snapshot** (the four counts are in `scripts/margin_scan.py`: `counts`, or `sticky`, `band`,
+  `oicap`, `openorders` alone, with tests on made-up blocks. They were not run for this page):
   1. Abstraction stickiness: per user, after the first `Too many abstraction operations`, how many
      later order and batchModify actions got another answer. Pass line for the fallback: none in A and none in B.
   2. Band direction: of the 333 + 339 band legs, how many are buys and how many sells; and for each
@@ -650,8 +664,9 @@ Text has no `asset=`.
 | asset at cap, position +2 | buy 1 | `Cannot increase position when open interest is at cap. asset=0` |
 | asset at cap, position +2 | sell 3 | `Cannot flip position when open interest is at cap. asset=0` |
 | asset at cap, position +2 | sell 2 | passes this check |
-| `ref_px` 100 | buy at 4.99 | action error `Order price cannot be more than 95% away from the reference price` |
-| `ref_px` 100 | buy at 5.01, sell at 194.99 | pass |
+| market 100 | buy at 2.2, or sell at 2,360 | action error `Order price cannot be more than 95% away from the reference price` |
+| market 100 | buy at 5.4, sell at 1,630 | pass |
+| market 100 | buy at 3, sell at 2,000 | Unsupported: no recorded answer |
 
 ### 5.6 Guesses of this task
 
@@ -660,31 +675,29 @@ Text has no `asset=`.
 | G7.1 An ordinary order is refused at `open_orders >= limit` (R29b), and what counts as open | replay with the L4 count: every refusal at `count >= limit`, none below |
 | G7.2 The abstraction text is the 50,000 daily limit (R14c), what counts, when it resets | test 1 of 5.5 today; then `abs_ops` in the state file |
 | G7.3 `userRateLimit.cumVlm` is the volume of the order limit | users with over 1,000 resting orders in L4: is `1000 + cumVlm / 5M` at least their count |
-| G7.4 The band's reference price (R31) | test 2 of 5.5, then the marks and oracles of 3.4: one of them puts all 672 legs outside 95 % and no accepted leg outside |
+| G7.4 The band's reference price (R31) | test 2 of 5.5, then the marks and oracles of 3.4: one of them, with one pair of bounds, puts all 672 legs outside and no accepted leg outside |
 | G7.5 OI cap: unit of the cap, when "at cap" is true, reductions allowed (R33b, R34) | test 3 of 5.5; then open interest and caps from the state file |
 | G7.6 Where each limit sits in the order of checks | pair counts on (3, 4), (9, 10), (9, 13), (11, 13) |
 | G7.7 Maker volume counts in `cum_vlm` | `cumVlm` of a user before and after a known maker fill |
 
 ## 6. Build order
 
-Models follow the lead's rule: thinking and review on Fable, building on Opus, simple jobs on Sonnet.
-`cfo/routing.md` was not read for this page. Every step is one PR, test first, through the gate and
-the latency review (steps that touch `engine.rs` or the book slot are hot path: before and after
-numbers on a quiet machine, not on the Mac). Session 1 is AWS and needs Ahmed's yes; no step here
-runs AWS.
+Every step is one PR, test first, reviewed for correctness and for latency (steps that touch
+`engine.rs` or the book slot are hot path: before and after numbers on a quiet machine). No step here
+needs a cloud machine; session 1 does.
 
-| Step | What | Needs | Files | Who | Done when |
-|---|---|---|---|---|---|
-| B0 | Today's counts of 5.5 (four functions and their tests) | nothing | `scripts/margin_scan.py`, its test | python, Sonnet | the four counts are in `M&L` with commands; the abstraction fallback is kept or dropped |
-| B1 | Ids and tables: `UserId`, `AccountRules`, `UserAcct`, `Position`, `SpotCell`, `AssetState`, slabs, journal and undo. No rule yet | nothing | new `crates/hl-exec/src/account.rs`; `types.rs` (`Capacity`); `engine.rs` only to own the struct and call undo | rust, Opus | unit tests of alloc, free, undo; zero allocation after warm-up shown by the existing allocation test |
-| B2 | The hook: `admit_state` called from `place_admitted` and `modify`, the maker hook at a fill, `reduce_only` and `UserId` in the book slot; all checks answer "pass" | B1 | `engine.rs`, book code | rust, Opus | every existing test passes unchanged; replay output identical on the test window |
-| B3 | Abstraction fallback and the price band with a reference price fed from outside | B0, B2 | new `limits.rs`, adapter texts | rust, Opus | unit tests of 5.5; `block_count.py count` before and after |
-| B4 | State-file reader: the day the snapshot arrives (section 7). Python first, to a flat file of cells | the snapshot | new `scripts/state_dump.py` | python, Opus; Fable reads the layout | the three reads of section 7 answered in a note; cells per table counted |
-| B5 | Task 3: positions from fills, reduce-only check, seed from B4 or from `startPosition` | B2; B4 or `node_fills` | new `position.rs`, adapter (`leg` no longer drops `r: true`), `from_snapshot` | rust, Opus | pass line of 2.5 |
-| B6 | `margin_fit.py`: candidates M1 to M4 scored | B4, `node_fills`, the mark key (G4.3) | new script | python, Opus; Fable reviews the fit for honesty (fit half, report half) | one candidate with zero wrong answers on the report half, or a written "none fits" with the residue |
-| B7 | Task 4 in Rust: the winner of B6, `updateLeverage`, `updateIsolatedMargin`, fees | B5, B6 | new `margin.rs`, adapter (two action types) | rust, Opus | pass line of 3.5 |
-| B8 | Task 5: spot cells, holds, the check | B2, B4 | new `spot.rs`, adapter texts | rust, Opus | hold-sum test of 4.5, then its pass line |
-| B9 | Task 7, rest: open-order limit, OI cap | B2; B5 for the OI cap; B4 for `cum_vlm` | `limits.rs` | rust, Opus | pass line of 5.5 |
+| Step | What | Needs | Files | Done when |
+|---|---|---|---|---|
+| B0 | Today's counts of 5.5 (four functions and their tests) | nothing | `scripts/margin_scan.py`, its test | the four counts are in `M&L` with commands; the abstraction fallback is kept or dropped |
+| B1 | Ids and tables: `UserId`, `AccountRules`, `UserAcct`, `Position`, `SpotCell`, `AssetState`, slabs, journal and undo. No rule yet | nothing | new `crates/hl-exec/src/account.rs`; `types.rs` (`Capacity`); `engine.rs` only to own the struct and call undo | unit tests of alloc, free, undo; zero allocation after warm-up shown by the existing allocation test |
+| B2 | The hook: `admit_state` called from `place_admitted` and `modify`, the maker hook at a fill, `reduce_only` and `UserId` in the book slot; all checks answer "pass" | B1 | `engine.rs`, book code | every existing test passes unchanged; replay output identical on the test window |
+| B3 | Abstraction fallback and the price band with a reference price fed from outside | B0, B2 | new `limits.rs`, adapter texts | unit tests of 5.5; `block_count.py count` before and after |
+| B4 | State-file reader: the day the snapshot arrives (section 7). Python first, to a flat file of cells | the snapshot | new `scripts/state_dump.py` | the three reads of section 7 answered in a note; cells per table counted |
+| B5 | Task 3: positions from fills, reduce-only check, seed from B4 or from `startPosition` | B2; B4 or `node_fills` | new `position.rs`, adapter (`leg` no longer drops `r: true`), `from_snapshot` | pass line of 2.5 |
+| B6 | `margin_fit.py`: candidates M1 to M4 scored | B4, `node_fills`, the mark key (G4.3) | new script | one candidate with zero wrong answers on the report half, or a written "none fits" with the residue |
+| B7 | Task 4 in Rust: the winner of B6, `updateLeverage`, `updateIsolatedMargin`, fees | B5, B6 | new `margin.rs`, adapter (two action types) | pass line of 3.5 |
+| B8 | Task 5: spot cells, holds, the check | B2, B4 | new `spot.rs`, adapter texts | hold-sum test of 4.5, then its pass line |
+| B9 | Task 7, rest: open-order limit, OI cap | B2; B5 for the OI cap; B4 for `cum_vlm` | `limits.rs` | pass line of 5.5 |
 
 Parallel, with no shared file: **B0, B1** now. After B2: **B3**, and after the snapshot **B4, then B5,
 B8** side by side (`position.rs` and `spot.rs`; each adds its own arm to the adapter's text table,
@@ -699,7 +712,7 @@ Risks:
   and 5 have no start (3.4, 4.4). Fallback: public per-user answers for the users of one 500-block
   window, taken near the snapshot height; inexact, good for a fit, not for a pass line.
 - Clean room: the state file is an output the node writes, like the blocks. Reading its keys is
-  reading data. If the lead rules that it is not allowed, the fallback above is the only source.
+  reading data. If that turns out not to be allowed, the fallback above is the only source.
 - Mark prices: if no price action matches the saved `markPx`, margin and the band stay inexact.
 - Unmodelled events (transfers, funding, liquidation) spoil the accounts of the users they touch.
   The design marks such users `Unknown` and reports how many legs that costs; it never guesses.

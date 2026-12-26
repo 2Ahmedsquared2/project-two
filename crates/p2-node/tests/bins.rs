@@ -127,6 +127,23 @@ fn twenty_blocks_or_none_print_no_percentile() {
         .contains("NOT a like-for-like claim"));
 }
 
+/// The end check covers the whole run, so a table without a passed one is no
+/// claim, however many blocks are compared.
+#[test]
+fn a_failed_or_missing_end_check_is_named_in_the_table() {
+    let t = table(&window(20_000), true);
+    let text = |end| t.clone().with_end_state(end).to_text();
+    assert!(!text(Some(true)).contains("NOT a like-for-like claim"));
+    for (end, why) in [
+        (Some(false), "the end check failed"),
+        (None, "no end check"),
+    ] {
+        let words = format!("NOT a like-for-like claim: {why}");
+        assert!(text(end).contains(&words), "{}", text(end));
+    }
+    assert!(t.to_text().contains("no end check"), "missing until given");
+}
+
 #[test]
 fn under_99_percent_is_a_coverage_report() {
     const WORDS: &str = "NOT a like-for-like claim";
@@ -134,17 +151,18 @@ fn under_99_percent_is_a_coverage_report() {
     for s in w.iter_mut().take(200) {
         s.counted = false;
     }
-    let text = table(&w, true).to_text();
+    let text = table(&w, true).with_end_state(Some(true)).to_text();
     assert!(!text.contains(WORDS), "{text}");
     // Never a claim of its own: what this tool did not check is named.
     assert!(text.contains("node_fills"), "{text}");
     w[200].counted = false;
-    let text = table(&w, true).to_text();
+    let text = table(&w, true).with_end_state(Some(true)).to_text();
     assert!(text.contains(WORDS), "{text}");
     // A height native did not time is not compared either.
     w[200].counted = true;
     w[200].native_ns = None;
-    assert!(table(&w, true).to_text().contains(WORDS));
+    let t = table(&w, true).with_end_state(Some(true));
+    assert!(t.to_text().contains(WORDS));
 }
 
 #[test]
@@ -172,12 +190,13 @@ const AT: [(u64, u64); 3] = [
 
 #[test]
 fn native_times_join_by_height() {
-    let all = by_height(TIMES).unwrap();
+    let (all, twice) = by_height(TIMES).unwrap();
+    assert!(twice.is_empty());
     let j = join(&AT, &all).unwrap();
     assert_eq!(j, [Some(2_629_160), Some(12_478_919), Some(26_845_330)]);
     // Line order does not matter; a height native did not write is a gap.
     let lines: Vec<&str> = TIMES.lines().collect();
-    let two = by_height(&[lines[2], "", lines[0]].join("\n")).unwrap();
+    let (two, _) = by_height(&[lines[2], "", lines[0]].join("\n")).unwrap();
     assert_eq!(
         join(&AT, &two).unwrap(),
         [Some(2_629_160), None, Some(26_845_330)]
@@ -185,13 +204,24 @@ fn native_times_join_by_height() {
 }
 
 #[test]
-fn a_repeated_height_or_another_block_is_an_error() {
+fn a_height_written_twice_has_no_native_time_and_is_named() {
     let first = TIMES.lines().next().unwrap();
-    let e = by_height(&format!("{TIMES}\n{first}\n")).unwrap_err();
-    assert!(e.contains("height 1232430001 twice"), "{e}");
+    // Also when it is there a third time.
+    for more in [first.to_owned(), format!("{first}\n{first}")] {
+        let (m, twice) = by_height(&format!("{TIMES}\n{more}\n")).unwrap();
+        assert_eq!(twice.into_iter().collect::<Vec<_>>(), [1_232_430_001]);
+        assert_eq!(
+            join(&AT, &m).unwrap(),
+            [None, Some(12_478_919), Some(26_845_330)]
+        );
+    }
+}
+
+#[test]
+fn a_bad_line_or_another_block_is_an_error() {
     assert!(by_height("{}").unwrap_err().starts_with("line 1"));
     // Heights shifted by one: the block times say so.
     let shifted = AT.map(|(h, t)| (h + 1, t));
-    let e = join(&shifted, &by_height(TIMES).unwrap()).unwrap_err();
+    let e = join(&shifted, &by_height(TIMES).unwrap().0).unwrap_err();
     assert!(e.contains("1232430002") && e.contains("block time"), "{e}");
 }

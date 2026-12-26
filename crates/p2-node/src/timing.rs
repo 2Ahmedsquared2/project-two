@@ -28,7 +28,7 @@ use hl_warm::{GateConfig, Phase, WarmGate};
 
 use crate::engine::{Engine, UserAction};
 use crate::replay::{validate, Replay, ReplayBlock, ReplayError};
-use crate::source::{Slices, Source, SourceError};
+use crate::source::{same_as_scan, Slices, Source, SourceError};
 use crate::stats::{not_measured, Stats};
 
 /// Pass settings.
@@ -284,8 +284,10 @@ fn wait_until(release: Instant, wait: Wait) -> u64 {
     }
 }
 
-/// One pass over `src`. The next block is read and prepared right after the
-/// current one's timers stop (a read-ahead of one), never inside a span.
+/// One pass over `src`. The next line and native's diffs for it are read right
+/// after the current block's timers stop (a read-ahead of one). The line is not
+/// decoded there: its first decode in the pass is the timed one, and the block
+/// it is compared as is built from that decode after the stamps.
 fn one_pass<E: Engine>(
     engine: &mut E,
     src: &dyn Source,
@@ -304,15 +306,17 @@ fn one_pass<E: Engine>(
         rows: Vec::with_capacity(src.len()),
         ..Pass::default()
     };
-    let mut items = src.open()?;
+    let mut items = src.open_raw()?;
     let mut cur = items.next().transpose()?;
-    let first_ns = cur.as_ref().map_or(0, |it| it.rb.block().time_ns);
+    let first_ns = src.id(0).map_or(0, |id| id.1);
     let start = Instant::now();
     let mut i = 0usize;
     while let Some(item) = cur.take() {
-        let (line, rb) = (&item.line, &item.rb);
+        let line = &item.line;
+        // From the scan: this pass has not decoded the line yet.
+        let due_ns = src.id(i).map_or(first_ns, |id| id.1);
         let lag_ns = pace.map_or(0, |wait| {
-            let offset = rb.block().time_ns.saturating_sub(first_ns);
+            let offset = due_ns.saturating_sub(first_ns);
             wait_until(start + Duration::from_nanos(offset), wait)
         });
         let t_parse = Instant::now();
@@ -325,22 +329,27 @@ fn one_pass<E: Engine>(
         let exec_ns = ns(t_exec);
         let parse_exec_ns = ns(t_parse);
         drop(acts);
-        // Read-ahead of one: block i + 1 is read and prepared here, after the
-        // stamps and before its release, so no span holds a read or a decode
-        // that is not the engine's.
+        // Read-ahead of one: line i + 1 is read here, after the stamps and
+        // before its release, so no span holds a read. It is not decoded: the
+        // span would then time a line that was decoded a moment before.
         cur = items.next().transpose()?;
         // F1 / CI/CD #3: the executed line must be the compared block in full
         // (every action, nonce, signer and native response), checked after
         // the timers stop so the check is not in the timed span; a mismatch
-        // aborts the pass, so its time is never recorded.
-        if &block != rb.block() {
+        // aborts the pass, so its time is never recorded. A streamed line has
+        // no such block; it must have the height and time the scan saw.
+        let line_ns = block.time_ns;
+        let held = item.held();
+        let Some(item) = item.prepare(block)? else {
             return Err(TimingError::Mismatch {
                 index: i,
-                height: rb.height(),
-                line_ns: block.time_ns,
-                block_ns: rb.block().time_ns,
+                height: held.map_or(0, ReplayBlock::height),
+                line_ns,
+                block_ns: held.map_or(0, |b| b.block().time_ns),
             });
-        }
+        };
+        let rb: &ReplayBlock = &item.rb;
+        same_as_scan(src, i, Some((rb.height(), line_ns)))?;
         let phase = gate.on_event(0);
         let before = pass.replay.reproduced;
         pass.replay.record(rb, &out, engine);
@@ -365,6 +374,7 @@ fn one_pass<E: Engine>(
         });
         i += 1;
     }
+    same_as_scan(src, i, None)?;
     pass.reproduced = pass.replay.reproduced;
     Ok(pass)
 }
@@ -478,7 +488,7 @@ impl Summary {
         }
         let _ = writeln!(
             s,
-            "per-block outputs matched {}/{} over the fastest pass; the verdict line above says whether the run is like-for-like",
+            "per-block outputs matched {}/{} in the pass with the fewest matches; the verdict line above says whether the run is like-for-like",
             self.outputs_matched.0, self.outputs_matched.1
         );
         s

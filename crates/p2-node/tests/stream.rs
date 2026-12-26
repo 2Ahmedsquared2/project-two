@@ -189,3 +189,59 @@ fn a_height_without_native_diffs_is_refused() {
         "{e}"
     );
 }
+
+/// Three generated blocks, scanned; `edit` then changes the lines of the
+/// blocks file and of the diffs file, and every kind of pass runs over them.
+fn after_an_edit(name: &str, edit: impl Fn(&mut Vec<String>, &mut Vec<String>)) -> [String; 3] {
+    let (blocks, diffs) = p2_node::gen::generate(3, 1, 7);
+    let (b, d) = (
+        tmp(&format!("{name}-b"), &blocks),
+        tmp(&format!("{name}-d"), &diffs),
+    );
+    let files = Files::scan(&b, &d, 0, false).unwrap();
+    let own = |s: &str| s.lines().map(str::to_owned).collect::<Vec<_>>();
+    let (mut bl, mut dl) = (own(&blocks), own(&diffs));
+    edit(&mut bl, &mut dl);
+    std::fs::write(&b, bl.join("\n")).unwrap();
+    std::fs::write(&d, dl.join("\n")).unwrap();
+    let text = |r: Result<(), String>| r.err().unwrap_or_else(|| "no error".to_owned());
+    let timed = run_passes_from(&mut || NullEngine, &files, 0, &CFG).map(|_| ());
+    let paced = paced_pass_from(&mut NullEngine, &files, 0, 1, Wait::Spin).map(|_| ());
+    let plain = Replay::run_from(&mut NullEngine, &files, 0).map(|_| ());
+    [
+        text(timed.map_err(|e| e.to_string())),
+        text(paced.map_err(|e| e.to_string())),
+        text(plain.map_err(|e| e.to_string())),
+    ]
+}
+
+/// The read-ahead takes the raw line only: a line that does not decode is
+/// found by the timed decode, so nothing decoded it just before.
+#[test]
+fn the_first_decode_of_a_line_in_a_pass_is_the_timed_one() {
+    let [timed, paced, _] = after_an_edit("undecodable", |b, _| b[1] = "{}".to_owned());
+    for e in [timed, paced] {
+        assert!(e.contains("line 2 failed to decode in a timed pass"), "{e}");
+    }
+}
+
+/// The files are read again for every pass. A pass over other blocks than the
+/// scan checked is an error, not a shorter or shifted table.
+#[test]
+fn a_pass_that_differs_from_the_scan_is_an_error() {
+    let fewer = after_an_edit("fewer", |b, _| drop(b.pop()));
+    let (more_b, more_d) = p2_node::gen::generate(4, 1, 7);
+    let more = after_an_edit("more", |b, d| {
+        b.push(more_b.lines().nth(3).unwrap().to_owned());
+        d.push(more_d.lines().nth(3).unwrap().to_owned());
+    });
+    // 1 ns later: still the millisecond of native's diffs.
+    let time = after_an_edit("time", |b, _| {
+        b[2] = b[2].replacen(".210000000", ".210000001", 1);
+    });
+    for (what, got) in [("fewer", fewer), ("more", more), ("time", time)] {
+        for e in got {
+            assert!(e.contains("changed since the scan"), "{what}: {e}");
+        }
+    }
+}

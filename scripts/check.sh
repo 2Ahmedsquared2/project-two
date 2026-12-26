@@ -27,10 +27,13 @@ cargo run -q -p book-check -- golden/l2.jsonl --candidate hl-exec
 # A check that compared no book must fail, not pass: strip the book records.
 nobooks="$(mktemp)"
 grep -v '"kind":"l[24]_book"' golden/basic.jsonl > "$nobooks"
-if cargo run -q -p book-check -- "$nobooks" 2> /dev/null; then
-  rm -f "$nobooks"; echo "book-check passed a dataset with no book records"; exit 1
-fi
+# Exit 1 with its own message, so that a crash does not count as caught.
+nobooks_exit=0
+nobooks_err="$(cargo run -q -p book-check -- "$nobooks" 2>&1 > /dev/null)" || nobooks_exit=$?
 rm -f "$nobooks"
+if [ "$nobooks_exit" != 1 ] || [[ "$nobooks_err" != *"FAIL: compared 0 books"* ]]; then
+  echo "book-check on a dataset with no book records: exit $nobooks_exit, not the expected failure: $nobooks_err"; exit 1
+fi
 for bad in golden/basic-corrupt-*.jsonl golden/l2-corrupt-*.jsonl; do
   if cargo run -q -p book-check -- "$bad"; then
     echo "golden corrupt vector $bad was NOT caught"; exit 1
@@ -59,6 +62,8 @@ if cargo run -q -p book-check -- "$node_out/bad.jsonl"; then
 fi
 echo "== python probe scripts (stdlib unittest)"
 python3 -m unittest discover -s scripts/tests
+echo "== python scan scripts (stdlib unittest)"
+python3 -m unittest discover -s scripts
 echo "== hl-order golden vectors (testnet signer vs Python SDK)"
 cargo test -q -p hl-order --test golden
 # Regenerate the vectors and diff them when the pinned SDK is importable
@@ -68,5 +73,20 @@ if PYTHONPATH="${HL_PYSDK:-$HOME/pysdk}" python3 -c "import hyperliquid.utils.si
     || { echo "golden/hl-order/vectors.json drifted from the SDK generator"; exit 1; }
 else
   echo "(python SDK not installed: skipping hl-order vector regeneration diff)"
+fi
+echo "== commands of docs/bench/SESSION1.md against host/session1.sh"
+bash host/session1_page_test.sh
+echo "== tests of host/session1.sh (stand-ins only)"
+# They take about 8 minutes, so they run only when something they read differs from
+# main, committed or not. Without origin/main to compare with they always run.
+s1_reads=(host docs/bench/SESSION1.md .gitignore scripts/check.sh)
+for tool in p2-node hl-node-convert book-check hl-block; do s1_reads+=("crates/$tool/src/main.rs"); done
+s1_base="$(git merge-base origin/main HEAD 2> /dev/null || true)"
+if [ -n "$s1_base" ] && git diff --quiet "$s1_base" -- "${s1_reads[@]}" &&
+  [ -z "$(git ls-files --others --exclude-standard -- "${s1_reads[@]}")" ]; then
+  echo "(nothing they read differs from main: skipped)"
+else
+  bash host/session1_test.sh | { grep -v '^ok ' || true; } # pipefail keeps the exit of the tests
+  echo "(passed)"
 fi
 echo "all checks passed"

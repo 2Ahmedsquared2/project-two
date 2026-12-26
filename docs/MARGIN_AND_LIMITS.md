@@ -70,7 +70,9 @@ curl -s -X POST https://api.hyperliquid.xyz/info -H 'Content-Type: application/j
 A leg is one order in an `order` action, one modify, one leg of a `batchModify`, one cancel or one
 `cancelByCloid`. When a whole action is refused (status `err`) every leg of it carries that text.
 Numbers, asset ids and hex strings are folded: `<n>`, `<asset>`, `<hex>`. Share = n divided by all
-legs of that kind in the same file. Both files: 10,000 blocks.
+legs of that kind in the same file. Both files: 10,000 blocks. An action of several legs that native
+answers with one error counts as one leg, the first; C1 prints how many there are and how many legs
+that leaves out.
 
 #### order
 
@@ -211,7 +213,8 @@ resting). Texts that carry account state are the ones in section 2.
 | R28 | Open-order limit = 1000 + 1 per 5 M USDC of volume, capped at 5000; with at least 1000 open orders a reduce-only or trigger order is rejected | VERIFIED | `D/for-developers/api/rate-limits-and-user-limits` |
 | R29 | The refusal `Too many open orders` also hits ordinary orders, not only reduce-only and trigger orders as R28's source says | OBSERVED | A 4,166 ALO, 62 GTC, 6 trigger that are not reduce-only, and 530 reduce-only trigger; B 2,727 ALO, 51 GTC, 6 trigger, and 526 reduce-only trigger (C3) |
 | R29b | At which open-order count an ordinary order is refused (the capped limit of R28, or another number) | GUESS | no open-order counts in the blocks |
-| R30 | Orders with a price more than 95 % away from the reference price are refused: `Order price cannot be more than 95% away from the reference price` | OBSERVED | the percent is 95 in all 333 legs of A and all 339 of B (C3 `numbers` line); legs A 333 (0.0091 %), B 339 (0.0098 %) |
+| R30 | Orders are refused with the text `Order price cannot be more than 95% away from the reference price` | OBSERVED | the text says 95 in all 333 legs of A and all 339 of B (C3 `numbers` line); legs A 333 (0.0091 %), B 339 (0.0098 %) |
+| R30b | The band is 20 times the reference price either way, not 95 % either way; each leg's price is tested | GUESS | in blocks 1232430001 to 1232440000 every leg from 0.053 to 16.4 times the market was accepted and all 169 below 0.023 or above 23.5 were refused, so 95 % upward (1.95 times) is ruled out; no leg lies between those bounds |
 | R31 | What the reference price is (oracle, mark, last trade, book mid) | GUESS | the docs' own name is `Order price too far from oracle` (`D/for-developers/api/error-responses`); our text says "reference price" |
 | R32 | Open-interest cap refusals: `Cannot increase position when open interest is at cap.` and `Cannot flip position when open interest is at cap.` | OBSERVED | increase A 178, B 360; flip A 86, B 3 (C1). Docs list other names (`PositionIncreaseAtOpenInterestCap` and others, `D/for-developers/api/error-responses`) |
 | R33 | A per-asset open-interest cap exists for builder perps and is readable | OBSERVED | the `perpDexs` info answer holds `assetToStreamingOiCap` per builder dex (curl above) |
@@ -229,7 +232,7 @@ resting). Texts that carry account state are the ones in section 2.
 |---|---|---|---|
 | R37 | Checks that need only the payload (empty batch, non-reduce-only TP/SL, price too far from the reference, some tick checks) run first and return one error for the whole payload; per-order checks run after and give one answer per order | VERIFIED | `D/for-developers/api/error-responses` |
 | R38 | Native gives these answers to legs that are also under the minimum value, so their checks seem to come first: invalid price, gone order id on modify, post-only cross, reduce-only increase, 95 % band, IOC no-match, spot balance, zero size, unexpected trigger type | OBSERVED | legs our value rule refuses and native refused with that text (C2 `masked_by`), same order: A 224, 157, 131, 122, 75, 57, 36, 33, 6; B 190, 136, 54, 116, 77, 26, 43, 28, 6 |
-| R39 | `Invalid TP/SL price.` is answered before the tick check; `Order has invalid price.` before the size check | OBSERVED | off-tick legs answered `Invalid TP/SL price.`: A 109, B 147; bad-size legs answered `Order has invalid price.`: A 94, B 92. Against it: off-tick legs answered `Order has invalid size.`: A 1, B 2 (C2 `masked_by`), so the order is not the same for every leg |
+| R39 | `Invalid TP/SL price.` is answered before the tick check; then the order is `Order has invalid price.`, `Order has invalid size.`, `Price must be divisible by tick size.` | OBSERVED | off-tick legs answered `Invalid TP/SL price.`: A 109, B 147; bad-size legs answered `Order has invalid price.`: A 94, B 92; off-tick legs answered `Order has invalid size.`: A 1, B 2 (C2 `masked_by`). The last pair rests on 3 legs |
 | R40 | Where the margin check sits (before or after minimum value, price band, post-only) | GUESS | 3 legs in B and none in A are under the minimum value and were answered `Insufficient margin` (C2 `masked_by`), which hints that margin is checked before value; 3 legs are too few to build on |
 | R41 | Some refused legs use up an order id | OBSERVED | blocks with no refused order or batchModify leg have no holes in the ids handed out (A 1,408 blocks, B 1,487); in the other blocks A has 1,616,487 holes for 2,082,716 refused legs and B 1,578,608 for 2,063,602 (C4) |
 | R41b | Which refusal kinds use an id | GUESS | not every kind does: in A the holes are fewer than the 1,802,378 refused legs of `order` actions alone (C1). The script does not see ids before the first or after the last one in a block, nor ids given by `modify`, whose answer carries none |

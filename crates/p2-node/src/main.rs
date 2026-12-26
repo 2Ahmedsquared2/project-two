@@ -1,6 +1,6 @@
 //! `p2-node replay` and `p2-node gen`; see `--help` text in `USAGE`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -430,7 +430,7 @@ fn replay(a: &Args) -> ExitCode {
     // Before any other pass: the process must not have executed these blocks.
     // (Loading decoded them, to check that they line up with native's files.)
     let paced = match wait.map(|w| {
-        let native_ns = native_column(a.get("--native-times"), files.ids())?;
+        let (native_ns, twice) = native_column(a.get("--native-times"), files.ids())?;
         let pass = match engine {
             "echo" => paced_pass_from(
                 &mut EchoEngine::new(native.to_vec()),
@@ -445,13 +445,8 @@ fn replay(a: &Args) -> ExitCode {
         // Only a whole native snapshot is a confirmed state to start from.
         let confirmed = engine == "hl-exec" && seed.as_ref().is_some_and(|s| s.1.skipped() == 0);
         let pass = pass.map_err(|e| e.to_string())?;
-        Ok::<_, String>(paced_window(
-            &pass,
-            files.ids(),
-            &native_ns,
-            confirmed,
-            window,
-        ))
+        let samples = paced_window(&pass, files.ids(), &native_ns, confirmed, window)?;
+        Ok::<_, String>((samples, twice))
     }) {
         None => None,
         Some(Ok(samples)) => Some(samples),
@@ -516,7 +511,7 @@ fn replay(a: &Args) -> ExitCode {
     report.push_str(&seed_text);
     report.push_str(&first.to_text());
     report.push_str(&end_text);
-    if let Some(samples) = &paced {
+    if let Some((samples, twice)) = &paced {
         let late = samples.iter().filter(|s| s.lag_ns > 1_000_000).count();
         let _ = writeln!(
             report,
@@ -527,7 +522,20 @@ fn replay(a: &Args) -> ExitCode {
             samples.iter().map(|s| s.lag_ns).max().unwrap_or(0)
         );
         let with_native = a.get("--native-times").is_some();
-        report.push_str(&p2_node::bins::table(samples, with_native).to_text());
+        let table = p2_node::bins::table(samples, with_native).with_end_state(first.end_state);
+        report.push_str(&table.to_text());
+        let twice: Vec<String> = samples
+            .iter()
+            .filter(|s| twice.contains(&s.height))
+            .map(|s| s.height.to_string())
+            .collect();
+        if !twice.is_empty() {
+            let _ = writeln!(
+                report,
+                "heights native wrote twice, so without a native time: {}",
+                twice.join(", ")
+            );
+        }
     }
     report.push_str(&timed.summary().to_text());
     if engine != "hl-exec" || timed.outputs_matched.0 != timed.outputs_matched.1 {
@@ -544,7 +552,7 @@ fn replay(a: &Args) -> ExitCode {
             .and_then(|()| std::fs::write(out.join("blocks.csv"), timed.to_csv()))
             .and_then(|()| std::fs::write(out.join("warm.txt"), &warm))
             .and_then(|()| match &paced {
-                Some(samples) => {
+                Some((samples, _)) => {
                     std::fs::write(out.join("paced.csv"), p2_node::bins::to_csv(samples))
                 }
                 None => Ok(()),
@@ -563,28 +571,43 @@ fn replay(a: &Args) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Native's `apply_duration` for each block, all `None` without a file.
-fn native_column(path: Option<&str>, ids: &[(u64, u64)]) -> Result<Vec<Option<u64>>, String> {
+/// Native's `apply_duration` for each block, all `None` without a file, and the
+/// heights native wrote twice.
+fn native_column(
+    path: Option<&str>,
+    ids: &[(u64, u64)],
+) -> Result<(Vec<Option<u64>>, BTreeSet<u64>), String> {
     let Some(path) = path else {
-        return Ok(vec![None; ids.len()]);
+        return Ok((vec![None; ids.len()], BTreeSet::new()));
     };
     std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
         .and_then(|t| p2_node::native_times::by_height(&t))
-        .and_then(|m| p2_node::native_times::join(ids, &m))
+        .and_then(|(m, twice)| Ok((p2_node::native_times::join(ids, &m)?, twice)))
         .map_err(|e| format!("--native-times {path}: {e}"))
 }
 
 /// The paced pass after its `warmup` blocks. No block counts when the engine
-/// did not start from a `confirmed` state.
+/// did not start from a `confirmed` state. An error when the three lists are
+/// not one entry per block of the scan, in the scan's order.
 fn paced_window(
     pass: &Pass,
     ids: &[(u64, u64)],
     native_ns: &[Option<u64>],
     confirmed: bool,
     warmup: u64,
-) -> Vec<p2_node::bins::Sample> {
-    pass.rows
+) -> Result<Vec<p2_node::bins::Sample>, String> {
+    let heights = pass.rows.iter().map(|r| r.height);
+    if native_ns.len() != ids.len() || !heights.eq(ids.iter().map(|id| id.0)) {
+        return Err(format!(
+            "the paced pass ran {} blocks, not the {} of the scan with {} native times, or other heights",
+            pass.rows.len(),
+            ids.len(),
+            native_ns.len()
+        ));
+    }
+    Ok(pass
+        .rows
         .iter()
         .zip(ids)
         .zip(native_ns)
@@ -599,7 +622,7 @@ fn paced_window(
             parse_exec_ns: r.parse_exec_ns,
             native_ns,
         })
-        .collect()
+        .collect())
 }
 
 /// Reads `--seed-snapshot` and picks the oid counter. `None` without the flag.
@@ -943,7 +966,15 @@ fn native_times(a: &Args) -> ExitCode {
         }
     };
     let mut v: Vec<_> = match p2_node::native_times::by_height(&text) {
-        Ok(m) => m.into_values().collect(),
+        Ok((m, twice)) if twice.is_empty() => m.into_values().collect(),
+        // This command counts samples and compares nothing, so it has no gap
+        // to print a height in: it refuses.
+        Ok((_, twice)) => {
+            for h in twice {
+                eprintln!("{path}: height {h} twice");
+            }
+            return ExitCode::from(1);
+        }
         Err(e) => {
             eprintln!("{path}: {e}");
             return ExitCode::from(1);
@@ -970,4 +1001,41 @@ fn native_times(a: &Args) -> ExitCode {
         None => println!("apply_duration: {}", p2_node::stats::not_measured(v.len())),
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::{paced_window, Pass};
+    use p2_node::timing::{paced_pass, Wait};
+
+    #[test]
+    fn a_paced_pass_over_other_blocks_than_the_scan_has_no_window() {
+        let (b, d) = p2_node::gen::generate(3, 1, 5);
+        let mut diffs = p2_node::replay::load_native_diffs(d.as_bytes()).unwrap();
+        let lines: Vec<String> = b.lines().map(str::to_owned).collect();
+        let blocks: Vec<_> = (1..)
+            .zip(&lines)
+            .map(|(h, l)| {
+                let block = hl_block::decode_block(l).unwrap();
+                p2_node::replay::ReplayBlock::new(h, block, diffs.remove(&h)).unwrap()
+            })
+            .collect();
+        let mut null = p2_node::engines::NullEngine;
+        let pass: Pass = paced_pass(&mut null, &lines, &blocks, 0, 1, Wait::Spin).unwrap();
+        let ids: Vec<_> = blocks
+            .iter()
+            .map(|b| (b.height(), b.block().time_ns))
+            .collect();
+        let shifted: Vec<_> = ids.iter().map(|&(h, t)| (h + 1, t)).collect();
+        let run = |ids: &[_], native: &[_]| paced_window(&pass, ids, native, true, 1);
+        assert_eq!(run(&ids, &[None; 3]).unwrap().len(), 2);
+        for (ids, native) in [
+            (&ids[..2], &[None; 3][..]),
+            (&ids[..], &[None; 2][..]),
+            (&shifted[..], &[None; 3][..]),
+        ] {
+            assert!(run(ids, native).is_err());
+        }
+    }
 }

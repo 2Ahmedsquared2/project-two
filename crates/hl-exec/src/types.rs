@@ -37,6 +37,7 @@ pub enum Side {
 impl Side {
     /// The other side.
     #[must_use]
+    #[inline]
     pub fn opposite(self) -> Side {
         match self {
             Side::Bid => Side::Ask,
@@ -419,6 +420,7 @@ impl BlockOutcome {
         })
     }
 
+    #[inline]
     pub(crate) fn clear(&mut self, block_time_ms: u64) {
         self.block_time_ms = block_time_ms;
         self.responses.clear();

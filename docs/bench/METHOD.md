@@ -14,6 +14,16 @@ order book only, with no margin, balances or account limits, and can reproduce
 at most 106 of 2,000 real blocks. A time from it is not comparable with
 native's. This page makes no speed claim.
 
+Host session 1 ([SESSION1.md](SESSION1.md)) does not change that. It records
+native and runs nothing of ours. A comparison needs both sides on one machine, so
+it is not part of that session, and a replay of the recording on another machine
+is void as a comparison (rule 2 below).
+
+The window of session 1 is 20,100 blocks: 100 for the warm-up of a counted run
+(`--window-blocks 100`) and 20,000 after it. Fixed on 2026-12-14, before any run
+it applies to. 20,000 fill the peak bin only when nearly every block counts, and
+may be too few for the burst bin. Such a bin reads "not measured".
+
 The rules below are fixed before anyone measures. A change to one is a commit
 to this page with its reason, made before the run it applies to. Changing a
 rule after seeing that run's times voids the run.
@@ -88,6 +98,10 @@ A block counts only if all of these hold:
    stretch. The next one starts only at a later native snapshot our whole
    state was seeded from or found equal to.
 
+A height that native recorded twice, as it may after a restart, has no native
+sample: which of its two times is the right one cannot be told. It leaves both
+columns and is named, and it lowers the coverage.
+
 A missing native record is a mismatch, and a check that compared nothing is a
 failure. A block that does not count gets no sample in either column and is
 listed under its first cause. State checks on top of the per-block ones: the
@@ -148,6 +162,10 @@ row.
   70 ms). Native runs each block once, with idle time in between; this is the
   same schedule. Loading does decode every line once, to check that it lines up
   with native's files, so the decoder has seen each block; the engine has not.
+  During the pass a line is decoded once, inside the timed span. The pass reads
+  one block ahead, between two spans: the next raw line, not decoded, and
+  native's diffs for it. The block we compare with is built after the clock
+  stops. A pass whose blocks are not the ones loading saw ends with an error.
 - **Its warm-up** is the first `--window-blocks` blocks of the same pass, run
   through the same engine on the same schedule, so the state at the first
   counted block is right and no block runs twice. They are in no bin. The run
@@ -231,14 +249,12 @@ the join with native's times, the seed and the whole-book end check. Missing:
   the tool. The report names them as not checked.
 
 The coverage printed under the bins is blocks that count and have a native time,
-over all blocks of the window. Under 99 %, or without `--native-times`, the
-table carries "NOT a like-for-like claim". No report says "faster".
+over all blocks of the window. Under 99 %, without `--native-times`, or when the
+end check failed or was not run, the table carries "NOT a like-for-like claim"
+with the reason. No report says "faster".
 
 The end check runs the blocks once more, untimed, from the same start and
 compares that book. It is not the book of the paced pass itself.
-
-Not chosen yet: the number of warm-up blocks for a counted run. It is fixed
-before the run it applies to, like every other rule here.
 
 ### Other latency pages measure other things
 

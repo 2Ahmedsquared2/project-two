@@ -12,7 +12,8 @@ Run with `python3 -I scripts/block_count.py <command> ...`:
       known, blocks per blocker, and how the number grows as blockers are
       handled in the order of STEPS. `--meta M` (the folder of
       `docs/MARGIN_AND_LIMITS.md`, section Commands) holds the price and size
-      grids. `--json` writes the blocker keys of every block. `--handled`
+      grids. `--json` writes the blocker keys of every block and, as `unsettled`,
+      what the files cannot settle about it (UNSETTLED). `--handled`
       replaces the HANDLED set, to ask "what if".
   types FILE [--handled KEYS|none] [--limit N]
       Census of every action type that is not order flow. It has no grids, so
@@ -57,11 +58,18 @@ BUILDER = "builder-approval-unknown"
 UNDECIDED = ("minvalue-taker", "minvalue-taker-no-ref", "minvalue-taker-limit", "minvalue-spot-sell", "minvalue-spot-quote")
 # Unsupported in the engine without a name of their own, and wrong answers.
 MIS_GRID, MIS_VALUE = "mis:grid", "mis:minvalue"
-LEFT_OUT = ("modify:grid", "modify:minvalue", "grid-unrecorded", MIS_GRID, MIS_VALUE)
+LEFT_OUT = ("modify:grid", "modify:minvalue", "modify:no-match", "grid-unrecorded", MIS_GRID, MIS_VALUE)
+# Not a blocker, but the recorded answer does not show that there is none.
+UNKNOWN_ASSET, GTC_REFUSED, MODIFY_CROSS = "unknown-asset", "gtc-refused-value", "modify-may-cross"
+UNSETTLED = (
+    (GTC_REFUSED, "a Gtc refused for its value is taken as resting; had it crossed, the engine would leave it undecided"),
+    (MODIFY_CROSS, "a single modify, whose answer hides if it crossed; had it crossed, the engine would leave it undecided"),
+    (UNKNOWN_ASSET, "an order or cancel leg on an asset id not in --meta"),
+)
 
 FLOW = frozenset({*vs.FLOW, "noop"})
 SHAPES = (
-    "shape:vault", "shape:user-null", "shape:tpsl-grouping", "shape:reduce-only-leg",
+    "shape:vault", "shape:vault-user", "shape:user-null", "shape:tpsl-grouping", "shape:reduce-only-leg",
     "shape:trigger-leg", "shape:other-tif", "shape:modify-fill",
 )
 # Refusals the engine gives itself, with native's text: not a blocker.
@@ -89,7 +97,7 @@ STEPS = (
     ("8 trigger legs, TP/SL grouping, other tif", {"shape:trigger-leg", "shape:tpsl-grouping", "shape:other-tif"}),
     ("9 abstraction and open-order limits, OI cap, band",
      {"ref:abstraction", "ref:openorders", "ref:oicap", "ref:band", "act:userSetAbstraction", "act:agentSetAbstraction"}),
-    ("10 unknown user, other refusals", {"shape:user-null", "ref:other"}),
+    ("10 unknown user, other refusals", {"shape:user-null", "shape:vault-user", "ref:other"}),
     ("11 every other action type", None),
 )
 NOT_MEASURED = ("reproduced exactly: not measured (the recorded files hold no book diffs from native "
@@ -124,19 +132,29 @@ def errors(act, r):
             yield s["error"], 1
 
 
+def grouping_ok(g):
+    """`priority_of` in hl_exec_engine.rs: "na", or {"p": N} and nothing else."""
+    if isinstance(g, dict) and len(g) == 1:
+        p = g.get("p")
+        return type(p) is int and 0 <= p < 2**64
+    return g == "na"
+
+
 def action_shapes(sa, r):
     """Blocker keys that the form of one order-flow action gives."""
     act, kind = sa["action"], sa["action"]["type"]
     if r.get("user") is None:
         yield "shape:user-null"
-    if sa.get("vaultAddress") is not None:
+    vault, user = sa.get("vaultAddress"), r.get("user")
+    if vault is not None:
         yield "shape:vault"
+        if user is not None and user.lower() != vault.lower():
+            yield "shape:vault-user"
     expired = r["res"]["status"] != "ok" and "already expired" in str(r["res"]["response"])
     if kind == "order":
         if not expired and act.get("builder") is not None:
             yield BUILDER
-        g = act.get("grouping")
-        if not (g == "na" or (isinstance(g, dict) and "p" in g)):
+        if not grouping_ok(act.get("grouping")):
             yield "shape:tpsl-grouping"
     for o in vs.order_legs(act):
         if o.get("r"):
@@ -208,16 +226,23 @@ def leg_key(kind, o, err, status, rule):
     return None if refused and f"minimum value of {'10 USDC' if spot else '$10'}" in err else MIS_VALUE
 
 
+def modify_may_cross(o, rule):
+    """A single `modify` that worked answers `default`, whether its order rests or
+    fills. True when the engine would leave the order undecided if it filled."""
+    if o["a"] not in rule.meta or o.get("r") or o.get("t", {}).get("limit", {}).get("tif") != "Gtc":
+        return False
+    return taker_key(o, Decimal(o["p"]) * Decimal(o["s"]), rule.reference(o["a"])) is not None
+
+
 class BlockScan:
     """Blocker keys of one block and the facts the report needs about it."""
 
-    __slots__ = ("keys", "other", "gtc_refused", "unknown_asset")
+    __slots__ = ("keys", "other", "unsettled")
 
     def __init__(self):
         self.keys = set()
         self.other = collections.Counter()  # folded `ref:other` text -> legs
-        self.gtc_refused = False  # a Gtc refused for its value, taken as resting: the file does not show if it crossed
-        self.unknown_asset = False  # a leg on an asset id that is not in the meta answers
+        self.unsettled = set()  # names of UNSETTLED
 
 
 def scan_block(b, rule=None):
@@ -235,6 +260,8 @@ def scan_block(b, rule=None):
         out.keys.update(action_shapes(sa, r))
         for text, n in errors(act, r):
             key = refusal_key(text)
+            if kind in ("modify", "batchModify") and "could not immediately match" in text:
+                key = "modify:no-match"  # the engine has this text for an `order` only
             if key:
                 out.keys.add(key)
             if key == "ref:other":
@@ -246,14 +273,20 @@ def scan_block(b, rule=None):
 
 def judge_legs(act, r, rule, out):
     statuses = vs.statuses(r) or ()
+    assets = [c.get("a", c.get("asset")) for c in act.get("cancels", ())]
+    assets += [o["a"] for o in vs.order_legs(act)]
+    if any(a not in rule.meta for a in assets):
+        out.unsettled.add(UNKNOWN_ASSET)
     for i, o in enumerate(vs.order_legs(act)):
-        out.unknown_asset |= o["a"] not in rule.meta
         err = vs.err_of(r, i)
         key = leg_key(act["type"], o, err, statuses[i] if i < len(statuses) else None, rule)
         if key:
             out.keys.add(key)
         elif err is not None and ms.family_of(err) == "minvalue":
-            out.gtc_refused |= o.get("t", {}).get("limit", {}).get("tif") == "Gtc"
+            if o.get("t", {}).get("limit", {}).get("tif") == "Gtc":
+                out.unsettled.add(GTC_REFUSED)
+        elif err is None and act["type"] == "modify" and modify_may_cross(o, rule):
+            out.unsettled.add(MODIFY_CROSS)
 
 
 def remaining(keys, handled):
@@ -292,9 +325,9 @@ def by_count(counter):
 
 def run_count(args):
     rule = rs.ValueRule(ms.load_meta(args.meta))
-    heights, sets, carry = [], [], collections.Counter()
+    heights, sets, unsettled, carry = [], [], [], collections.Counter()
     other_legs, other_blocks = collections.Counter(), collections.Counter()
-    interned, gtc_clear, unknown, unknown_clear = {}, 0, 0, 0
+    interned = {}
     for b in ms.blocks(args.files[0], args.limit):
         s = scan_block(b, rule)
         keys = frozenset(s.keys)
@@ -304,9 +337,7 @@ def run_count(args):
         carry.update(keys)
         other_legs.update(s.other)
         other_blocks.update(s.other.keys())
-        gtc_clear += s.gtc_refused and not remaining(keys, args.handled)
-        unknown += s.unknown_asset
-        unknown_clear += s.unknown_asset and not remaining(keys, args.handled)
+        unsettled.append(frozenset(s.unsettled))
     rows = cumulative(sets, args.handled)
     known = sum(not remaining(s, args.handled | {BUILDER}) for s in sets)
     print(f"blocks read: {len(sets)}")
@@ -324,8 +355,9 @@ def run_count(args):
         for k, n, alone in top[:10]:
             print(f"  {n:6d}  {alone:6d}  {k}")
     print("\nblocks in the count above that these files cannot settle:")
-    print(f"  {gtc_clear:6d}  a Gtc refused for its value is taken as resting; had it crossed, the engine would leave it undecided")
-    print(f"  {unknown_clear:6d}  an order leg on an asset id not in --meta ({unknown} blocks in all)")
+    for name, what in UNSETTLED:
+        clear = sum(name in u and not remaining(s, args.handled) for s, u in zip(sets, unsettled))
+        print(f"  {clear:6d}  {what} ({sum(name in u for u in unsettled)} blocks in all)")
     print("\nblocks with no blocker left, step by step:")
     for n, name in rows:
         print(f"  {n:6d}  {name}")
@@ -334,7 +366,8 @@ def run_count(args):
         print(f"  {n:6d}  {other_blocks[text]:6d}  {text}")
     if args.json:
         with open(args.json, "w") as f:
-            f.write("[" + ",\n".join(json.dumps({"height": h, "blockers": sorted(s)}) for h, s in zip(heights, sets)) + "]\n")
+            rows = ({"height": h, "blockers": sorted(s), "unsettled": sorted(u)} for h, s, u in zip(heights, sets, unsettled))
+            f.write("[" + ",\n".join(map(json.dumps, rows)) + "]\n")
 
 
 # ---- action types ---------------------------------------------------------

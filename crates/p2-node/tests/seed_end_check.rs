@@ -198,7 +198,11 @@ fn a_changed_size_or_queue_place_fails_the_end_check() {
     // Size: native's order 3 has 2.0 left, ours 1.0.
     let c = end(&e, &end_book("2.0"));
     assert!(!c.passed());
-    assert!(c.difference.as_deref().unwrap().contains("oid 3"), "{c:?}");
+    let first = c.difference.as_deref().unwrap();
+    assert!(first.contains("oid 3"), "{first}");
+    // The line lands in report.txt: enough to find the user, not the address.
+    assert!(first.contains("user 0x0303..0303"), "{first}");
+    assert!(!first.contains(&user(3)), "{first}");
     // Queue place: two orders swapped at one price.
     let swapped = snapshot(
         H + 2,
@@ -278,6 +282,39 @@ fn a_zero_book_end_snapshot_fails() {
     let c = end(&e, &format!("[{},[]]", H + 2));
     assert_eq!(c.books, 0);
     assert!(!c.passed());
+}
+
+#[test]
+fn no_grid_at_all_compares_no_book_and_fails() {
+    let s = L4Snapshot::from_json(&format!("[{H},[]]")).unwrap();
+    let (e, _) = HlExecEngine::from_snapshot(&[], &s, H, &NextOid::given(9)).unwrap();
+    let c = end(&e, &format!("[{},[]]", H + 2));
+    assert_eq!((c.books, c.difference.as_ref()), (0, None));
+    assert!(!c.passed());
+    assert!(c.to_text().contains("FAILED: no book was compared"));
+}
+
+#[test]
+fn native_orders_in_a_book_with_no_grid_fail_the_end_check() {
+    let (mut e, _) = seeded(&seed_book("1.0"));
+    Replay::run(&mut e, &blocks(), H).unwrap();
+    let with_eth = |asks: &str| {
+        let mut text = end_book("1.0");
+        text.truncate(text.len() - "]]".len());
+        text + &format!(r#",["ETH",[[],[{asks}]]]]]"#)
+    };
+    let c = end(&e, &with_eth(""));
+    assert!(
+        c.passed(),
+        "a book with no orders has nothing to miss: {c:?}"
+    );
+    let ask = snap_order(&(9, 30, None), "A", "5.0", "1.0", ("", false)).replace("BTC", "ETH");
+    let c = end(&e, &with_eth(&ask));
+    assert!(!c.passed());
+    assert_eq!(
+        c.difference.as_deref(),
+        Some("ETH: 1 native orders in a book with no grid, not compared")
+    );
 }
 
 #[test]

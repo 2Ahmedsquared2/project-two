@@ -377,6 +377,7 @@ fn twenty_paced_blocks_print_not_measured_in_every_bin() {
         "{}",
         o.stdout
     );
+    assert!(o.stdout.contains("claim: no end check"), "{}", o.stdout);
     // An unseeded run starts from no confirmed state: no block counts.
     assert!(
         o.stdout.contains("all       blocks 18, counted 0"),
@@ -390,10 +391,25 @@ fn twenty_paced_blocks_print_not_measured_in_every_bin() {
         .lines()
         .all(|l| l.starts_with("height,") || l.ends_with(",1000000")));
 
+    // A height native wrote twice has no native time; it is named, and the
+    // run goes on. One outside the window is not the window's gap.
+    d.write(
+        "t",
+        &(native_times(1, 20) + &native_times(7, 7) + &native_times(1, 1)),
+    );
+    let o = replay(&[&paced[..], &["--native-times", &times, "--out", &out]].concat());
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    assert!(
+        o.stdout
+            .contains("heights native wrote twice, so without a native time: 7\n"),
+        "{}",
+        o.stdout
+    );
+    let csv = d.read("out/paced.csv");
+    let gaps: Vec<_> = csv.lines().filter(|l| l.ends_with(',')).collect();
+    assert!(gaps.len() == 1 && gaps[0].starts_with("7,"), "{csv}");
+
     // Native's file is checked before a block runs.
-    d.write("t", &(native_times(1, 20) + &native_times(7, 7)));
-    let o = replay(&[&paced[..], &["--native-times", &times]].concat());
-    refused(&o, 1, "height 7 twice");
     d.write(
         "t",
         &native_times(2, 21).replace("\"height\":21,", "\"height\":1,"),

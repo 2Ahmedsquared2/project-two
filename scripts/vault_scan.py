@@ -27,7 +27,11 @@ Tests: `python3 -I scripts/test_vault_scan.py`.
 
 import collections
 import json
+import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from margin_scan import answered, paired  # noqa: E402
 
 FLOW = ("order", "modify", "batchModify", "cancel", "cancelByCloid")
 OK_TIF = ("Gtc", "Alo", "Ioc")
@@ -44,8 +48,8 @@ def blocks(path, limit=None):
 
 def actions(b):
     """Yield (signed_action, response) of every action of a block, in block order."""
-    for (_, bd), (_, rs) in zip(b["abci_block"]["signed_action_bundles"], b["resps"]["Full"]):
-        for sa, r in zip(bd["signed_actions"], rs):
+    for (_, bd), (_, rs) in paired(b["abci_block"]["signed_action_bundles"], b["resps"]["Full"], "bundles"):
+        for sa, r in paired(bd["signed_actions"], rs, "actions"):
             yield sa, r
 
 
@@ -69,6 +73,16 @@ def err_of(r, i):
         return None
     s = st[i]
     return s["error"] if isinstance(s, dict) and "error" in s else None
+
+
+def with_answer(items, r):
+    """The legs native answered, and the number of legs it did not (`answered`).
+    An answer for the whole action is an answer for every leg."""
+    st = statuses(r)
+    if st is None:
+        return items, 0
+    pairs, unanswered = answered(items, st)
+    return [item for item, _ in pairs], unanswered
 
 
 def fold_kind(err):
@@ -99,6 +113,8 @@ class Owner:
         self.by_oid = collections.Counter()  # (relation, answer) -> n
         self.by_cloid = collections.Counter()  # same user only: cloids are per user
         self.user_vs_vault = collections.Counter()  # (kind, relation) -> n
+        self.one_error = collections.Counter()  # kind -> actions of several legs with one error
+        self.unanswered = collections.Counter()  # kind -> their legs after the first, not judged
 
     def add_block(self, b):
         for sa, r in actions(b):
@@ -110,17 +126,20 @@ class Owner:
             v = sa.get("vaultAddress")
             if v is not None:
                 self.user_vs_vault[(kind, "user == vaultAddress" if user == v else "user != vaultAddress")] += 1
+            _, unanswered = with_answer(act.get("orders") or act.get("modifies") or act.get("cancels") or [act], r)
+            if unanswered:
+                self.one_error[kind] += 1
+                self.unanswered[kind] += unanswered
             if kind in ("order", "batchModify"):
                 self._learn(act, r, user, v is not None)
             if kind != "order":
                 self._judge(act, r, user, v is not None)
 
     def _learn(self, act, r, user, vaulted):
-        st = statuses(r)
-        if not st:
+        if statuses(r) is None:
             return
         legs = act["orders"] if act["type"] == "order" else [m["order"] for m in act["modifies"]]
-        for o, s in zip(legs, st):
+        for o, s in answered(legs, statuses(r))[0]:
             if not isinstance(s, dict):
                 continue
             if "resting" in s:
@@ -139,7 +158,7 @@ class Owner:
             refs = [("oid" if isinstance(act["oid"], int) else "cloid", act["oid"])]
         else:
             refs = [("oid" if isinstance(m["oid"], int) else "cloid", m["oid"]) for m in act["modifies"]]
-        for i, (how, ref) in enumerate(refs):
+        for i, (how, ref) in enumerate(with_answer(refs, r)[0]):
             ans = fold_kind(err_of(r, i))
             if how == "oid":
                 placer = self.placed.get(ref)
@@ -162,6 +181,8 @@ def print_owner(o, out=sys.stdout):
             print(f"{name}\t{rel}\t{ans}\tn={n}", file=out)
     for (kind, rel), n in sorted(o.user_vs_vault.items()):
         print(f"response user\t{kind}\t{rel}\tn={n}", file=out)
+    for kind, n in sorted(o.one_error.items()):
+        print(f"one error for several legs\t{kind}\tactions={n}\tlegs without an answer={o.unanswered[kind]}", file=out)
 
 
 def order_legs(act):

@@ -3,7 +3,10 @@
 #![allow(clippy::unwrap_used, missing_docs)]
 
 use hl_exec::account::{AccountCapacity, Accounts, AcctError, AcctMode, AssetIx, TokenIx, UserId};
-use hl_exec::{Capacity, Engine, EngineConfig, Oid, OrderReq, Px, Side, Sz, Tif, User, UserAction};
+use hl_exec::{
+    Capacity, Engine, EngineConfig, ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, Px, Side, Sz,
+    Tif, User, UserAction,
+};
 
 fn accounts() -> Accounts {
     let cap = AccountCapacity {
@@ -248,6 +251,57 @@ fn engine_resync_undoes_account_cells_and_marks_users_unknown() {
     e.execute_block(3, &[]);
     assert_eq!(e.accounts().user(alice).unwrap().perp_usdc, 101);
     assert!(e.check_invariants());
+}
+
+/// A modify takes its user's id from the order it replaces. That id must be
+/// the user's own, also for an order a resync put back and in a clone.
+#[test]
+fn a_modified_order_keeps_its_owners_id_after_an_undo_and_in_a_clone() {
+    let mut e = Engine::new(&[0], Capacity::default(), EngineConfig::default());
+    e.set_next_oid(Oid(1));
+    let legs = [alo(10)];
+    let by = |n: u8| UserAction::Order {
+        user: User([n; 20]),
+        orders: &legs,
+    };
+    let moved = |oid: u64| ModifyReq {
+        target: OrderRef::Oid(Oid(oid)),
+        order: alo(11),
+    };
+    // User 2 has oid 2, rested between two orders of user 1.
+    let second = [moved(2)];
+    let modify = UserAction::Modify {
+        user: User([2; 20]),
+        modifies: &second,
+    };
+    e.execute_block(1, &[by(1), by(2), by(1), modify]);
+    let ids = [1, 2].map(|n| e.accounts().lookup(&User([n; 20])));
+    assert_eq!(ids, [Some(UserId(0)), Some(UserId(1))]);
+    assert!(
+        e.check_invariants(),
+        "a resting order has another user's id"
+    );
+    let undone = e.outcome().diffs.clone();
+    e.resync(&[]).unwrap();
+    let mut other = e.clone();
+    e.execute_block(2, &[by(1), by(3), by(2), by(2), modify]);
+    assert!(e.check_invariants());
+    // Native's diffs name the users again, first as they came.
+    e.resync(&undone).unwrap();
+    assert!(e.check_invariants());
+    let again = [moved(4)];
+    let modify = UserAction::Modify {
+        user: User([2; 20]),
+        modifies: &again,
+    };
+    let out = e.execute_block(3, &[by(1), modify]);
+    assert!(matches!(out.statuses[1], OrderStatus::Placed { .. }));
+    assert!(e.check_invariants());
+    assert_eq!(e.accounts().user_count(), 3);
+    // The clone gives its own next id to the next new address.
+    other.execute_block(2, &[by(4), by(4), by(1)]);
+    assert!(other.check_invariants());
+    assert_eq!(other.accounts().lookup(&User([4; 20])), Some(UserId(2)));
 }
 
 // The tables are sized as rows times these. A field added by accident shows
