@@ -8,9 +8,8 @@
 //!
 //! - an account that is not followed (not loaded, portfolio margin, or one
 //!   that did something whose effect on its balances is not modelled);
-//! - a leg priced past the mark that adds reservation and would pass with
-//!   less than one basis point of the account's gross position value to
-//!   spare;
+//! - a leg priced past the mark that adds reservation and comes within a
+//!   twentieth of [`Figures::charge`] of the limit;
 //! - every account with a position once funding was settled (not recorded).
 //!
 //! Units are integers: prices on the asset's grid, sizes in lots, money in
@@ -86,8 +85,12 @@ pub struct Figures {
     pub room: i128,
     /// The leg's own loss past the mark.
     pub own_loss: i128,
-    /// Sum of the account's position values.
-    pub gross: i128,
+    /// What a leg priced past the mark costs on top: its loss per unit of its
+    /// own reservation, on all the account's other open orders reserve. It
+    /// tells 3,366 of the 3,387 legs of the one account that came near it in
+    /// blocks 1232430001..=1232440000; without it 2,602. 0 for a leg that
+    /// matches at once.
+    pub charge: i128,
 }
 
 impl Figures {
@@ -97,11 +100,12 @@ impl Figures {
         if !self.gate {
             return Verdict::Pass;
         }
-        if self.room < 0 {
-            return Verdict::Refuse;
-        }
-        if self.own_loss > 0 && mul(self.room, 10_000) < self.gross {
+        let left = self.room.saturating_sub(self.charge);
+        if self.room >= 0 && self.charge > 0 && mul(left.saturating_abs(), 20) <= self.charge {
             return Verdict::Abstain;
+        }
+        if left < 0 {
+            return Verdict::Refuse;
         }
         Verdict::Pass
     }
@@ -957,7 +961,7 @@ impl Margin {
             lev: p.lev.max(1),
             value: worth.saturating_abs(),
             equity: p.iu.saturating_add(worth),
-            free: self.free_and_gross(acct, am.dex, 0)?.0,
+            free: self.free_and_held(acct, am.dex, 0)?.0,
             reserved,
         })
     }
@@ -1173,8 +1177,14 @@ impl Margin {
         ntl[ask] = ntl[ask].saturating_add(mul(px.min(mark), measured));
         lots[ask] = lots[ask].saturating_add(measured);
         let after = fdiv(need(ntl, lots, pos, mark), lev);
-        let (free, gross) = self.free_and_gross(acct, am.dex, entry.reserved)?;
+        let (free, held) = self.free_and_held(acct, am.dex, entry.reserved)?;
         let own_loss = loss(buy, px, mark, measured);
+        let charge = if one_lot {
+            0
+        } else {
+            let others = held.saturating_sub(entry.reserved);
+            fdiv(mul(mul(loss(buy, px, mark, 1), lev), others), mark)
+        };
         let resting = entry.orders.iter().filter(|r| r.buy == buy);
         let losses = resting.fold(own_loss, |sum, r| {
             sum.saturating_add(loss(buy, i128::from(r.px), mark, r.tracked))
@@ -1183,7 +1193,7 @@ impl Margin {
             gate: after > before,
             room: free.saturating_sub(after).saturating_sub(losses),
             own_loss,
-            gross,
+            charge,
         })
     }
 
@@ -1208,7 +1218,7 @@ impl Margin {
         let (pos, mark) = (i128::from(own.s), i128::from(am.mark));
         let orders = need(entry.ntl, entry.sz, pos, mark);
         let value = mul(pos.abs(), mark);
-        let (free, _) = self.free_and_gross(acct, am.dex, entry.reserved)?;
+        let (free, _) = self.free_and_held(acct, am.dex, entry.reserved)?;
         let back = fdiv(value, i128::from(own.lev.max(1)));
         let lev = i128::from(lev.max(1));
         let held = fdiv(value, lev).saturating_add(fdiv(orders, lev));
@@ -1241,14 +1251,14 @@ impl Margin {
     }
 
     /// Free margin of the dexes that share `dex`'s balance, with `back` (the
-    /// leg's asset's own reservation) given back, and the sum of the
-    /// position values there. Isolated positions count in the second only.
-    fn free_and_gross(&self, acct: &Acct, dex: u32, back: i128) -> Option<(i128, i128)> {
+    /// leg's asset's own reservation) given back, and the sum of what the
+    /// open orders there reserve.
+    fn free_and_held(&self, acct: &Acct, dex: u32, back: i128) -> Option<(i128, i128)> {
         let coll = self.collateral(dex)?;
         let unified = acct.mode != Mode::Standard;
         let shares = |d: u32| d == dex || (unified && self.collateral(d) == Some(coll));
         let mut free = back;
-        let mut gross = 0i128;
+        let mut held = 0i128;
         let dexes = self.coll.len().max(acct.cash.len());
         let dexes = u32::try_from(dexes).unwrap_or(u32::MAX);
         for d in (0..dexes).filter(|&d| shares(d)) {
@@ -1261,7 +1271,6 @@ impl Margin {
             }
             let (lots, mark) = (i128::from(p.s), i128::from(am.mark));
             let value = mul(lots.abs(), mark);
-            gross = gross.saturating_add(value);
             if !p.iso {
                 free = free
                     .saturating_add(mul(lots, mark))
@@ -1270,7 +1279,7 @@ impl Margin {
         }
         for (asset, entry) in &acct.trk {
             if shares(self.asset(*asset).dex) {
-                free = free.saturating_sub(entry.reserved);
+                held = held.saturating_add(entry.reserved);
             }
         }
         if unified {
@@ -1278,7 +1287,7 @@ impl Margin {
                 free = free.saturating_add(fdiv(spot.1.saturating_sub(spot.2), 100));
             }
         }
-        Some((free, gross))
+        Some((free.saturating_sub(held), held))
     }
 
     /// Free margin of a followed account in the dexes with collateral
@@ -1288,7 +1297,7 @@ impl Margin {
         let acct = self.known(uid)?;
         let dexes = 0..u32::try_from(self.coll.len()).unwrap_or(u32::MAX);
         let mut held = dexes.filter(|&d| self.collateral(d) == Some(token));
-        Some(self.free_and_gross(acct, held.next()?, 0)?.0)
+        Some(self.free_and_held(acct, held.next()?, 0)?.0)
     }
 
     /// Why [`Margin::check`] abstained.
@@ -1459,35 +1468,39 @@ mod tests {
         assert_eq!(m.check(U, BTC, Side::Bid, 106, 100, false), Verdict::Refuse);
     }
 
+    /// The other open orders weigh on a leg priced past the mark.
     #[test]
-    fn abstains_when_a_leg_past_the_mark_passes_by_a_hair() {
-        let mut m = state(Mode::Standard, 1_000_000);
-        m.set_position(
-            U,
-            BTC,
-            Pos {
-                s: 100_000,
-                lev: 20,
-                iso: false,
-                iu: 0,
-            },
-        );
-        // Equity 11,000,000, position margin 500,000: 10,500,000 free.
-        // 100,000 lots at 101: 500,000 reserved, 100,000 lost.
-        let f = m.figures(U, BTC, Side::Bid, 101, 100_000, false);
-        let f = f.map(|f| (f.gate, f.room, f.gross));
-        assert_eq!(f, Some((true, 9_900_000, 10_000_000)));
-        // Room of 900 is under a basis point of the 10,000,000 gross.
-        let f = Figures {
+    fn a_price_past_the_mark_costs_on_what_other_orders_reserve() {
+        let mut m = state(Mode::Unified, 1_000);
+        m.rested(U, ALT, 1, Side::Bid, 50, 160);
+        // Another dex's order reserves 800 of 1,000. One lot at 100 over 20
+        // reserves 5; priced 1% past the mark it costs 1 more, and 20 times
+        // 1% of the 800.
+        let at = |px, crosses| m.figures(U, BTC, Side::Bid, px, 1, crosses);
+        let f = |px, crosses| at(px, crosses).map(|f| (f.room, f.charge));
+        assert_eq!(f(100, false), Some((195, 0)));
+        assert_eq!(f(101, false), Some((194, 160)));
+        assert_eq!(f(101, true), Some((194, 0)));
+        assert_eq!(m.check(U, BTC, Side::Bid, 101, 1, false), Verdict::Pass);
+        assert_eq!(m.check(U, BTC, Side::Bid, 102, 1, false), Verdict::Refuse);
+        assert_eq!(m.check(U, BTC, Side::Bid, 102, 1, true), Verdict::Pass);
+    }
+
+    #[test]
+    fn abstains_when_a_leg_past_the_mark_comes_near_the_limit() {
+        let f = |room, charge| Figures {
             gate: true,
-            room: 900,
+            room,
             own_loss: 1,
-            gross: 10_000_000,
+            charge,
         };
-        assert_eq!(f.verdict(), Verdict::Abstain);
-        assert_eq!(Figures { own_loss: 0, ..f }.verdict(), Verdict::Pass);
-        assert_eq!(Figures { room: 1_000, ..f }.verdict(), Verdict::Pass);
-        assert_eq!(Figures { room: -1, ..f }.verdict(), Verdict::Refuse);
+        assert_eq!(f(1_050, 1_000).verdict(), Verdict::Abstain);
+        assert_eq!(f(1_051, 1_000).verdict(), Verdict::Pass);
+        assert_eq!(f(950, 1_000).verdict(), Verdict::Abstain);
+        assert_eq!(f(949, 1_000).verdict(), Verdict::Refuse);
+        assert_eq!(f(0, 0).verdict(), Verdict::Pass);
+        assert_eq!(f(-1, 0).verdict(), Verdict::Refuse);
+        assert_eq!(f(-1, 10).verdict(), Verdict::Refuse);
     }
 
     #[test]

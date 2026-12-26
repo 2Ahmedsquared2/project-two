@@ -1066,6 +1066,16 @@ impl HlExecEngine {
                 None => return Plan::Unsupported,
             }
         }
+        // One leg out of the band refuses the whole order, with one answer
+        // (60 of 60 orders with more than one leg, none of them grouped).
+        let banned = |l: &OrderReq| l.pre_reject == Some(RejectReason::PriceBand);
+        if out.len() > 1 && out.iter().any(banned) {
+            if grouped {
+                return Plan::Unsupported;
+            }
+            out.retain(banned);
+            out.truncate(1);
+        }
         let why = if grouped && !position && !attached {
             UNMATCHED_GROUP
         } else if fee.is_some_and(|f| !self.builder_approved(a, user, &f)) {
