@@ -275,6 +275,7 @@ fn a_resting_order_carries_its_owners_id() {
         cloid: None,
         t_ms: 0,
         prio: None,
+        reduce_only: false,
     }];
     let mut e =
         Engine::from_l4_snapshot(&[7, 9], snapshot, None, cap(), EngineConfig::default()).unwrap();

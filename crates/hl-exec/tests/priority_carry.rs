@@ -88,6 +88,7 @@ fn snapshot_orders_without_priority_are_counted() {
         cloid: None,
         t_ms: 1000,
         prio,
+        reduce_only: false,
     };
     let e = Engine::from_l4_snapshot(
         &[0],
@@ -98,4 +99,29 @@ fn snapshot_orders_without_priority_are_counted() {
     )
     .unwrap();
     assert_eq!(e.priority_unknown(), 1);
+}
+
+/// A known priority in a snapshot ranks the order: a later ALO that pays less
+/// stays behind it, one that pays more goes in front.
+#[test]
+fn a_snapshot_order_with_a_known_priority_keeps_its_place() {
+    let loaded = RestingOrder {
+        asset: 0,
+        user: User([1; 20]),
+        oid: Oid(0),
+        side: Side::Bid,
+        px: Px(100),
+        sz: Sz(1),
+        cloid: None,
+        t_ms: 1000,
+        prio: Some(7),
+        reduce_only: false,
+    };
+    let mut e =
+        Engine::from_l4_snapshot(&[0], [loaded], None, CAP, EngineConfig::default()).unwrap();
+    assert_eq!(e.priority_unknown(), 0);
+    block(&mut e, 1100, 5);
+    assert_eq!(queue(&e), [0, 1]);
+    block(&mut e, 1200, 9);
+    assert_eq!(queue(&e), [2, 0, 1]);
 }

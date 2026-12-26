@@ -67,6 +67,7 @@ fn block(turns: &[(String, [Value; 3])]) -> Vec<UserAction<'_>> {
             user: Some(user),
             vault_address: None,
             expires_after: None,
+            signature: None,
         }));
     }
     out

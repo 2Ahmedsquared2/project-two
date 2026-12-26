@@ -425,6 +425,7 @@ fn snapshot_next_oid_at_or_below_a_resting_oid_is_an_error() {
             cloid: None,
             t_ms: 0,
             prio: None,
+            reduce_only: false,
         });
         Engine::from_l4_snapshot(&[0], orders, next.map(Oid), CAP, EngineConfig::default())
             .map(|e| e.next_oid())

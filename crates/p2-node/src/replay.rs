@@ -200,6 +200,8 @@ pub struct LabelFacts {
     pub seed_skipped: u64,
     /// The whole-book end check: (passed, height); `None` = not run.
     pub end_state: Option<(bool, u64)>,
+    /// Books and native orders the end check compared.
+    pub compared: (u64, u64),
     /// Blocks mismatched and resynced from native's diffs.
     pub resynced: u64,
     /// Blocks with an action the engine returned `Unsupported` for.
@@ -252,8 +254,9 @@ pub fn verdict_label(k: u64, n: u64, facts: &LabelFacts) -> String {
     let fails = facts.failures();
     if fails.is_empty() {
         let h = facts.end_state.map_or(0, |e| e.1);
+        let (books, orders) = facts.compared;
         format!(
-            "like-for-like: per-block outputs matched {k}/{n}; end state equals native's at height {h}"
+            "like-for-like: per-block outputs matched {k}/{n}; end state equals native's at height {h} ({books} books, {orders} orders compared)"
         )
     } else {
         format!(
@@ -316,6 +319,8 @@ pub struct Replay {
     /// (set by the caller; without it the verdict is "per-block outputs
     /// matched", never "state identical").
     pub end_state: Option<bool>,
+    /// Books and native orders the end check compared (set by the caller).
+    pub compared: (u64, u64),
     /// The engine started from a native snapshot (set by the caller).
     pub seeded: bool,
     /// Seed orders the engine could not hold (set by the caller).
@@ -486,7 +491,7 @@ impl Replay {
                     self.first_mismatch = Some(m);
                 }
                 self.resynced += 1;
-                engine.resync(b.height, b.native_diffs());
+                engine.resync_block(b, out);
                 self.resync_errors = engine.resync_errors();
             }
         }
@@ -501,6 +506,7 @@ impl Replay {
             seeded: self.seeded,
             seed_skipped: self.seed_skipped,
             end_state: end,
+            compared: self.compared,
             resynced: self.resynced,
             unsupported_blocks: self.blocks_with_unsupported,
         };

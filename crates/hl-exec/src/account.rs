@@ -682,7 +682,8 @@ impl Accounts {
     ///
     /// # Errors
     /// [`AcctError::Full`] at `u32::MAX - 1` users.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub fn user_id(&mut self, addr: User) -> Result<UserId, AcctError> {
         if let Some(&id) = self.ids.get(&addr) {
             return Ok(UserId(id));

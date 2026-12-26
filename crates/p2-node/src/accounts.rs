@@ -1,0 +1,130 @@
+//! What the answers need to know of an account beyond its orders: traded
+//! volume, for `scheduleCancel`. Read from native's state once, then kept up
+//! to date from fills. What is not certain is unknown and gives no answer.
+//!
+//! The rules were read from the 31,489 `scheduleCancel` answers of mainnet
+//! blocks 1232430001..=1232440000 and Hyperliquid's published API docs.
+
+use hl_exec::User;
+use serde::Deserialize;
+use std::collections::HashMap;
+
+/// Account facts of one height, addresses as text.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AccountSeed {
+    /// Height these facts are of.
+    pub height: u64,
+    /// `(user, builder, highest fee)` in the unit of an order's `builder.f`.
+    #[serde(default)]
+    pub approvals: Vec<(String, String, u64)>,
+    /// `(user, all-time traded volume in cents)`: perps of every dex and spot.
+    #[serde(default)]
+    pub volume_cents: Vec<(String, u64)>,
+    /// Users whose perp positions are all in `positions`.
+    #[serde(default)]
+    pub users: Vec<String>,
+    /// `(user, coin, lots)`, long above 0.
+    #[serde(default)]
+    pub positions: Vec<(String, String, i64)>,
+    /// Running TWAPs.
+    #[serde(default)]
+    pub twaps: Vec<crate::twap::TwapSeed>,
+}
+
+/// One side of a fill as native's fills file has it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeFill {
+    /// The account.
+    #[serde(skip)]
+    pub user: String,
+    /// Coin.
+    pub coin: String,
+    /// `B` or `A`.
+    pub side: String,
+    /// Size.
+    pub sz: String,
+    /// The position before it, signed.
+    pub start_position: String,
+    /// The TWAP whose slice it is.
+    #[serde(default)]
+    pub twap_id: Option<u64>,
+}
+
+/// Volume `scheduleCancel` asks for, in cents.
+const TIMER_VOLUME: u64 = 100_000_000;
+/// How far ahead a timer must be, in ms.
+const TIMER_LEAD_MS: u64 = 5_000;
+
+/// Traded volume of one account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Volume {
+    cents: u64,
+    /// `false` after a fill: the volume is then `cents` or more. How much a
+    /// fill adds is not settled (a tenth on some dexes).
+    exact: bool,
+}
+
+/// Account facts by user.
+#[derive(Debug, Default)]
+pub(crate) struct Accounts {
+    volume: HashMap<User, Volume>,
+    /// Native's fills of a corrected block are not known (yet).
+    traders_unknown: bool,
+}
+
+/// Native's answer to a `scheduleCancel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimerAnswer {
+    Set,
+    TooEarly,
+    /// The volume in cents that native prints.
+    TooLittleVolume(u64),
+    Unknown,
+}
+
+impl Accounts {
+    pub(crate) fn set_volume(&mut self, user: User, cents: u64) {
+        self.volume.insert(user, Volume { cents, exact: true });
+    }
+
+    /// `user` traded: its volume grew by an amount we do not know.
+    pub(crate) fn traded(&mut self, user: User) {
+        if let Some(v) = self.volume.get_mut(&user) {
+            v.exact = false;
+        }
+    }
+
+    /// A block was corrected: [`Accounts::traders`] has to say who traded.
+    pub(crate) fn corrected(&mut self) {
+        self.traders_unknown = true;
+    }
+
+    /// Who traded in the corrected block.
+    pub(crate) fn traders(&mut self, users: impl IntoIterator<Item = User>) {
+        self.traders_unknown = false;
+        users.into_iter().for_each(|u| self.traded(u));
+    }
+
+    /// Before a block: if nobody said who traded, it may have been anyone.
+    /// Returns whether that is so.
+    pub(crate) fn begin(&mut self) -> bool {
+        let unknown = std::mem::take(&mut self.traders_unknown);
+        if unknown {
+            self.volume.values_mut().for_each(|v| v.exact = false);
+        }
+        unknown
+    }
+
+    /// `time`: when the timer is due, `None` to remove it.
+    pub(crate) fn timer(&self, user: User, time: Option<u64>, now_ms: u64) -> TimerAnswer {
+        let early = time.is_some_and(|t| t < now_ms.saturating_add(TIMER_LEAD_MS));
+        match self.volume.get(&user) {
+            Some(v) if v.cents >= TIMER_VOLUME && early => TimerAnswer::TooEarly,
+            Some(v) if v.cents >= TIMER_VOLUME => TimerAnswer::Set,
+            // Too early as well: which of the two native says was not recorded.
+            Some(v) if v.exact && !early => TimerAnswer::TooLittleVolume(v.cents),
+            _ => TimerAnswer::Unknown,
+        }
+    }
+}

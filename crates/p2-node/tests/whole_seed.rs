@@ -1,0 +1,889 @@
+//! A seed that holds every resting order, and corrections after a miss that
+//! keep what native's own block says. Addresses and oids are made up.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use hl_block::decode_block;
+use hl_node_convert::node::{BookDiff, DiffKind};
+use hl_node_convert::snapshot::L4Snapshot;
+use p2_node::accounts::{AccountSeed, NativeFill};
+use p2_node::engine::{bundle_lens, ActionResult, BlockOutcome, Engine, UserAction};
+use p2_node::hl_exec_engine::{AssetGrid, HlExecEngine, NextOid};
+use p2_node::replay::ReplayBlock;
+use serde_json::{json, Value};
+
+const A: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const CLOID: &str = "0x0000000000000000000000000000abcd";
+
+fn seeded(bids: &Value, next: u64) -> HlExecEngine {
+    let grid = AssetGrid {
+        usdc_quote: false,
+        asset: 0,
+        coin: "BTC".into(),
+        px_decimals: 1,
+        sz_decimals: 1,
+    };
+    let snap = L4Snapshot::from_json(&json!([10, [["BTC", [bids, []]]]]).to_string()).unwrap();
+    let (e, rep) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(next)).unwrap();
+    assert_eq!(rep.skipped(), 0);
+    e
+}
+
+fn bid(user: &str, oid: u64, extra: &Value) -> Value {
+    let mut o = json!({"side":"B","limitPx":"100.0","sz":"1.0","oid":oid,"timestamp":1000});
+    for (k, v) in extra.as_object().unwrap() {
+        o[k] = v.clone();
+    }
+    json!([user, o])
+}
+
+fn order(b: bool, tif: &str, cloid: Option<&str>) -> Value {
+    json!({"a":0,"b":b,"p":"100","s":"1","r":false,"t":{"limit":{"tif":tif}},"c":cloid})
+}
+
+fn orders(legs: &[Value], grouping: &Value) -> Value {
+    json!({"type":"order","orders":legs,"grouping":grouping})
+}
+
+fn statuses(ty: &str, s: &Value) -> Value {
+    json!({"status":"ok","response":{"type":ty,"data":{"statuses":s}}})
+}
+
+fn block(h: u64, acts: &[(&str, Value, Value)], diffs: &Value) -> ReplayBlock {
+    let sig =
+        json!({"r":format!("0x{}", "1".repeat(64)),"s":format!("0x{}", "2".repeat(64)),"v":27});
+    let hash = format!("0x{}", "b4".repeat(32));
+    let addr = format!("0x{}", "07".repeat(20));
+    let signed: Vec<Value> = acts
+        .iter()
+        .map(|a| json!({"signature":sig,"action":a.1,"nonce":1_757_289_600_000_u64}))
+        .collect();
+    let resps: Vec<Value> = acts.iter().map(|a| json!({"user":a.0,"res":a.2})).collect();
+    let line = json!({"abci_block":{"time":"2025-09-08T00:00:01.000000000","round":2,"parent_round":1,
+        "proposer":addr,"hardfork":{"version":57,"round":1},
+        "signed_action_bundles":[[hash,{"signed_actions":signed,"broadcaster":addr,"broadcaster_nonce":1}]]},
+        "resps":{"Full":[[hash, resps]]}});
+    let b = decode_block(&line.to_string()).unwrap();
+    let ms = b.time_ns / 1_000_000;
+    let d: Vec<BookDiff> = serde_json::from_value(diffs.clone()).unwrap();
+    ReplayBlock::new(h, b, Some((ms, d))).unwrap()
+}
+
+fn run(e: &mut HlExecEngine, b: &ReplayBlock) -> BlockOutcome {
+    let acts: Vec<UserAction<'_>> = b.user_actions();
+    e.execute_block_bundled(b.block().time_ns, &acts, &bundle_lens(b.block()))
+}
+
+fn new_diff(user: &str, oid: u64, sz: &str) -> Value {
+    json!({"user":user,"oid":oid,"coin":"BTC","px":"100.0","side":"B","raw_book_diff":{"new":{"sz":sz}}})
+}
+
+fn by_cloid(cloid: &str) -> Value {
+    json!({"type":"cancelByCloid","cancels":[{"asset":0,"cloid":cloid}]})
+}
+
+#[test]
+fn a_seeded_reduce_only_order_is_on_the_book_and_can_be_cancelled() {
+    let mut e = seeded(&json!([bid(A, 1, &json!({"reduceOnly":true}))]), 5);
+    let ok = statuses("cancel", &json!(["success"]));
+    let gone =
+        json!([{"user":A,"oid":1,"coin":"BTC","px":"100.0","side":"B","raw_book_diff":"remove"}]);
+    let b = block(
+        11,
+        &[(
+            A,
+            json!({"type":"cancel","cancels":[{"a":0,"o":1}]}),
+            ok.clone(),
+        )],
+        &gone,
+    );
+    let out = run(&mut e, &b);
+    assert_eq!(out.results, [ActionResult::Response(ok)]);
+    assert_eq!(out.book_diffs, b.native_diffs());
+}
+
+/// A priority ALO goes in front of younger orders with a lower fee, so a
+/// seeded order's own fee decides who stays in front.
+#[test]
+fn a_seeded_priority_decides_the_queue_place() {
+    let t = 1_757_289_600_999_u64;
+    for (fee, before) in [(7, None), (1, Some(1))] {
+        let mut e = seeded(
+            &json!([bid(A, 1, &json!({"priority":fee,"timestamp":t}))]),
+            5,
+        );
+        let act = orders(&[order(true, "Alo", None)], &json!({"p":3}));
+        let b = block(
+            11,
+            &[(B, act, json!({"status":"err","response":"x"}))],
+            &json!([]),
+        );
+        let out = run(&mut e, &b);
+        let got = serde_json::to_string(&format!("{:?}", out.book_diffs[0].raw_book_diff)).unwrap();
+        assert!(got.contains(&format!("insert_before: {before:?}")), "{got}");
+    }
+}
+
+/// Native's block says which cloid each order it placed carries.
+#[test]
+fn a_correction_keeps_the_cloids_the_block_shows() {
+    let mut e = seeded(&json!([]), 5);
+    let placed = statuses("order", &json!([{"resting":{"oid":6,"cloid":CLOID}}]));
+    let act = orders(&[order(true, "Gtc", Some(CLOID))], &json!("na"));
+    let b = block(11, &[(A, act, placed)], &json!([new_diff(A, 6, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    assert_eq!((e.resync_errors(), &e.last_resync_error), (0, &None));
+    let ok = statuses("cancel", &json!(["success"]));
+    let err = "Order was never placed, already canceled, or filled. asset=0";
+    let no = statuses("cancel", &json!([{"error":err}]));
+    let c = block(
+        12,
+        &[
+            (A, by_cloid(CLOID), json!({"status":"err","response":"x"})),
+            (
+                A,
+                by_cloid("0x00000000000000000000000000000001"),
+                json!({"status":"err","response":"x"}),
+            ),
+        ],
+        &json!([]),
+    );
+    let want = [ActionResult::Response(ok), ActionResult::Response(no)];
+    assert_eq!(run(&mut e, &c).results, want);
+}
+
+/// `modify` answers `default` with no oid: the new order is found by its
+/// owner, side, price and size.
+#[test]
+fn a_correction_finds_the_order_of_a_single_modify() {
+    let mut e = seeded(&json!([bid(A, 1, &json!({}))]), 5);
+    let act = json!({"type":"modify","oid":1,"order":order(true, "Gtc", Some(CLOID))});
+    let gone =
+        json!({"user":A,"oid":1,"coin":"BTC","px":"100.0","side":"B","raw_book_diff":"remove"});
+    let ok = json!({"status":"ok","response":{"type":"default"}});
+    let b = block(11, &[(A, act, ok)], &json!([gone, new_diff(A, 8, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let c = block(
+        12,
+        &[(A, by_cloid(CLOID), json!({"status":"err","response":"x"}))],
+        &json!([]),
+    );
+    let ok = statuses("cancel", &json!(["success"]));
+    assert_eq!(run(&mut e, &c).results, [ActionResult::Response(ok)]);
+}
+
+/// Only the owner of an order nothing in the block explains is in doubt.
+#[test]
+fn an_unexplained_order_puts_only_its_owner_in_doubt() {
+    let mut e = seeded(&json!([]), 5);
+    let b = block(11, &[], &json!([new_diff(A, 6, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let c = block(
+        12,
+        &[
+            (A, by_cloid(CLOID), json!({"status":"err","response":"x"})),
+            (B, by_cloid(CLOID), json!({"status":"err","response":"x"})),
+        ],
+        &json!([]),
+    );
+    let r = run(&mut e, &c).results;
+    assert_eq!(r[0], ActionResult::Unsupported);
+    assert!(matches!(r[1], ActionResult::Response(_)));
+}
+
+/// The last leg took an oid and printed none: ours, moved by the distance
+/// between the last oid both sides printed, says what native assigns next.
+#[test]
+fn a_correction_counts_oids_that_native_does_not_print() {
+    let mut e = seeded(&json!([]), 5);
+    let err =
+        json!({"error":"Order could not immediately match against any resting orders. asset=0"});
+    let legs = [order(true, "Gtc", None), order(true, "Ioc", None)];
+    let native = statuses("order", &json!([{"resting":{"oid":50}}, err]));
+    let b = block(
+        11,
+        &[(A, orders(&legs, &json!("na")), native)],
+        &json!([new_diff(A, 50, "1.0")]),
+    );
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let c = block(
+        12,
+        &[(
+            A,
+            orders(&legs[..1], &json!("na")),
+            json!({"status":"err","response":"x"}),
+        )],
+        &json!([]),
+    );
+    assert_eq!(run(&mut e, &c).book_diffs[0].oid, 52);
+}
+
+/// Native prints the nearest double at 10 decimals.
+#[test]
+fn sizes_print_and_read_as_native_prints_them() {
+    let mut e = seeded(&json!([]), 5);
+    let mut leg = order(true, "Gtc", None);
+    leg["s"] = json!("3748301.7");
+    let placed = statuses("order", &json!([{"resting":{"oid":5}}]));
+    let d = json!([new_diff(A, 5, "3748301.7000000002")]);
+    let b = block(11, &[(A, orders(&[leg], &json!("na")), placed)], &d);
+    let out = run(&mut e, &b);
+    assert_eq!(out.book_diffs, b.native_diffs());
+    e.resync_block(&b, &out);
+    assert_eq!(e.resync_errors(), 0);
+}
+
+/// 966,255 whole sizes in blocks 1232430001..=1232440000, all with `.0`.
+#[test]
+fn a_whole_size_prints_with_a_zero_decimal() {
+    let mut e = seeded(&json!([]), 5);
+    let act = orders(&[order(true, "Gtc", None)], &json!("na"));
+    let b = block(
+        11,
+        &[(A, act, json!({"status":"err","response":"x"}))],
+        &json!([new_diff(A, 5, "1.0")]),
+    );
+    assert_eq!(run(&mut e, &b).book_diffs, b.native_diffs());
+}
+
+/// In blocks 1232430001..=1232432000, 991 legs under $10 on outcome markets
+/// rested or filled and none was refused for its value.
+#[test]
+fn an_outcome_market_has_no_minimum_value() {
+    let grid = AssetGrid {
+        usdc_quote: false,
+        asset: 100_000_010,
+        coin: "#10".into(),
+        px_decimals: 8,
+        sz_decimals: 0,
+    };
+    let snap = L4Snapshot::from_json(r##"[10,[["#10",[[],[]]]]]"##).unwrap();
+    let (mut e, _) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(5)).unwrap();
+    let leg =
+        json!({"a":100_000_010,"b":true,"p":"0.5","s":"3","r":false,"t":{"limit":{"tif":"Alo"}}});
+    let act = orders(&[leg], &json!("na"));
+    let b = block(
+        11,
+        &[(A, act, json!({"status":"err","response":"x"}))],
+        &json!([]),
+    );
+    let want = statuses("order", &json!([{"resting":{"oid":5}}]));
+    assert_eq!(run(&mut e, &b).results, [ActionResult::Response(want)]);
+}
+
+fn trigger(cloid: &str) -> Value {
+    json!({"a":0,"b":false,"p":"90","s":"1","r":false,"c":cloid,
+        "t":{"trigger":{"isMarket":true,"triggerPx":"91","tpsl":"sl"}}})
+}
+
+/// Native holds a waiting trigger order and we do not: "never placed" would
+/// be a guess, by cloid and by oid; another cloid, oid or user stays clear.
+#[test]
+fn a_waiting_trigger_order_is_never_called_unknown() {
+    let mut e = seeded(&json!([]), 5);
+    let waits = statuses("order", &json!(["waitingForTrigger"]));
+    let next = statuses("order", &json!([{"resting":{"oid":6}}]));
+    let b = block(
+        11,
+        &[
+            (A, orders(&[trigger(CLOID)], &json!("na")), waits),
+            (B, orders(&[order(true, "Gtc", None)], &json!("na")), next),
+        ],
+        &json!([new_diff(B, 6, "1.0")]),
+    );
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let refused = || json!({"status":"err","response":"x"});
+    let oid = |o: u64| json!({"type":"cancel","cancels":[{"a":0,"o":o}]});
+    let other = "0x00000000000000000000000000000001";
+    let later = block(
+        12,
+        &[
+            (A, by_cloid(CLOID), refused()),
+            (A, oid(5), refused()),
+            (A, by_cloid(other), refused()),
+            (A, oid(4), refused()),
+            (B, by_cloid(CLOID), refused()),
+        ],
+        &json!([]),
+    );
+    let r = run(&mut e, &later).results;
+    assert_eq!(r[0], ActionResult::Unsupported);
+    assert_eq!(r[1], ActionResult::Unsupported);
+    for clear in &r[2..] {
+        assert!(matches!(clear, ActionResult::Response(_)), "{clear:?}");
+    }
+}
+
+#[test]
+fn a_seeded_trigger_order_is_never_called_unknown() {
+    let grid = AssetGrid {
+        usdc_quote: false,
+        asset: 0,
+        coin: "BTC".into(),
+        px_decimals: 1,
+        sz_decimals: 1,
+    };
+    let t = bid(A, 3, &json!({"isTrigger":true,"cloid":CLOID}));
+    let snap = L4Snapshot::from_json(&json!([10, [["BTC", [[t], []]]]]).to_string()).unwrap();
+    let (mut e, _) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(5)).unwrap();
+    let c = block(
+        11,
+        &[(A, by_cloid(CLOID), json!({"status":"err","response":"x"}))],
+        &json!([]),
+    );
+    assert_eq!(run(&mut e, &c).results, [ActionResult::Unsupported]);
+}
+
+/// A too high estimate comes down again with the next block's oids.
+#[test]
+fn a_correction_can_lower_the_oid_counter() {
+    let mut e = seeded(&json!([]), 90);
+    let placed = statuses("order", &json!([{"resting":{"oid":50}}]));
+    let act = orders(&[order(true, "Gtc", None)], &json!("na"));
+    let b = block(
+        11,
+        &[(A, act.clone(), placed)],
+        &json!([new_diff(A, 50, "1.0")]),
+    );
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let c = block(
+        12,
+        &[(A, act, json!({"status":"err","response":"x"}))],
+        &json!([]),
+    );
+    assert_eq!(run(&mut e, &c).book_diffs[0].oid, 51);
+}
+
+/// Three look-alike modifies with different cloids: nothing says which order
+/// got which, so none may be cancelled by cloid.
+#[test]
+fn look_alike_modifies_leave_their_cloids_in_doubt() {
+    let mut e = seeded(&json!([bid(A, 1, &json!({})), bid(A, 2, &json!({}))]), 5);
+    let ok = json!({"status":"ok","response":{"type":"default"}});
+    let other = "0x00000000000000000000000000000001";
+    let modify =
+        |oid: u64, c: &str| json!({"type":"modify","oid":oid,"order":order(true, "Gtc", Some(c))});
+    let gone = |oid: u64| json!({"user":A,"oid":oid,"coin":"BTC","px":"100.0","side":"B","raw_book_diff":"remove"});
+    let b = block(
+        11,
+        &[(A, modify(1, CLOID), ok.clone()), (A, modify(2, other), ok)],
+        &json!([
+            gone(1),
+            new_diff(A, 8, "1.0"),
+            gone(2),
+            new_diff(A, 9, "1.0")
+        ]),
+    );
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let x = json!({"status":"err","response":"x"});
+    let later = block(12, &[(A, by_cloid(CLOID), x)], &json!([]));
+    assert_eq!(run(&mut e, &later).results, [ActionResult::Unsupported]);
+}
+
+/// Native refuses a modify that changes the flag; its text is not modelled.
+#[test]
+fn a_modify_that_changes_the_reduce_only_flag_is_unsupported() {
+    let mut e = seeded(&json!([bid(A, 1, &json!({"reduceOnly":true}))]), 5);
+    let act = json!({"type":"modify","oid":1,"order":order(true, "Gtc", None)});
+    let b = block(
+        11,
+        &[(A, act, json!({"status":"err","response":"x"}))],
+        &json!([]),
+    );
+    let out = run(&mut e, &b);
+    assert_eq!(out.results, [ActionResult::Unsupported]);
+    assert_eq!(out.book_diffs, []);
+}
+
+/// Native gives every leg past the static checks an oid. An order we do not
+/// answer must spend them too, or every later answer of the block is wrong.
+#[test]
+fn an_order_without_an_answer_still_spends_its_oids() {
+    let mut reduce_only = order(true, "Gtc", None);
+    reduce_only["r"] = true.into();
+    let mut zero = reduce_only.clone();
+    zero["s"] = "0".into();
+    let plain = order(true, "Gtc", None);
+    let mut with_builder = orders(&[plain.clone(), plain.clone()], &json!("na"));
+    with_builder["builder"] = json!({"b":B,"f":10});
+    let cases = [
+        (orders(&[reduce_only.clone()], &json!("na")), 1),
+        (orders(&[plain.clone(), reduce_only], &json!("na")), 2),
+        (orders(&[trigger(CLOID)], &json!("na")), 1),
+        (orders(&[zero], &json!("na")), 0),
+        (with_builder, 2),
+    ];
+    for (act, spent) in cases {
+        let mut e = seeded(&json!([]), 5);
+        let any = json!({"status":"err","response":"x"});
+        let next = orders(std::slice::from_ref(&plain), &json!("na"));
+        let b = block(
+            11,
+            &[(A, act.clone(), any.clone()), (B, next, any)],
+            &json!([]),
+        );
+        let out = run(&mut e, &b);
+        assert_eq!(out.results[0], ActionResult::Unsupported, "{act}");
+        let want = statuses("order", &json!([{"resting":{"oid":5 + spent}}]));
+        assert_eq!(out.results[1], ActionResult::Response(want), "{act}");
+    }
+}
+
+fn approve(rate: &str) -> Value {
+    json!({"type":"approveBuilderFee","builder":B,"maxFeeRate":rate})
+}
+
+/// Whether A's order that pays builder B the fee `f` gets an answer.
+fn builder_answered(e: &mut HlExecEngine, height: u64, f: u64) -> bool {
+    let mut act = orders(&[order(true, "Gtc", None)], &json!("na"));
+    act["builder"] = json!({"b":B,"f":f});
+    let any = json!({"status":"err","response":"x"});
+    let b = block(height, &[(A, act, any)], &json!([]));
+    let out = run(e, &b);
+    e.resync_block(&b, &out);
+    out.results[0] != ActionResult::Unsupported
+}
+
+/// Native's own answer says whether an approval counts: from the next block
+/// on it is known. `0.1%` is 100 in the unit of an order's fee.
+#[test]
+fn a_correction_learns_an_accepted_approval() {
+    let ok = json!({"status":"ok","response":{"type":"default"}});
+    let refused = json!({"status":"err","response":"x"});
+    let cases = [
+        (approve("0.1%"), ok.clone(), 100),
+        (approve("0.087%"), ok.clone(), 87),
+        (approve("1%"), ok.clone(), 1000),
+        // The approval from before stands.
+        (approve("1%"), refused, 50),
+        // An unreadable rate, or someone else's, says nothing: unknown.
+        (approve("lots"), ok, 0),
+    ];
+    for (act, answer, max) in cases {
+        let mut e = seeded(&json!([]), 5);
+        assert!(e.approve_builder(A, B, 50));
+        let b = block(11, &[(A, act.clone(), answer)], &json!([]));
+        let out = run(&mut e, &b);
+        assert_eq!(out.results, [ActionResult::Unsupported]);
+        e.resync_block(&b, &out);
+        assert!(max == 0 || builder_answered(&mut e, 12, max), "{act}");
+        assert!(!builder_answered(&mut e, 13, max + 1), "{act}");
+    }
+}
+
+fn cancel(oid: u64) -> Value {
+    json!({"type":"cancel","cancels":[{"a":0,"o":oid}]})
+}
+
+fn modify(oid: u64, order: &Value) -> Value {
+    json!({"type":"modify","oid":oid,"order":order})
+}
+
+fn refused() -> Value {
+    json!({"status":"err","response":"x"})
+}
+
+/// The next order's oid tells what an action without an answer spent.
+fn next_after(e: &mut HlExecEngine, act: &Value) -> Value {
+    let next = orders(&[order(true, "Gtc", None)], &json!("na"));
+    let b = block(
+        11,
+        &[(A, act.clone(), refused()), (B, next, refused())],
+        &json!([]),
+    );
+    let out = run(e, &b);
+    assert_eq!(out.results[0], ActionResult::Unsupported, "{act}");
+    let ActionResult::Response(r) = &out.results[1] else {
+        panic!("no answer to the plain order");
+    };
+    r["response"]["data"]["statuses"][0]["resting"]["oid"].clone()
+}
+
+/// Recorded triggers all come in one of these groups, and native spends an
+/// oid on each of their legs.
+#[test]
+fn a_grouped_order_spends_an_oid_per_leg() {
+    let plain = order(true, "Gtc", None);
+    for (legs, grouping, next) in [
+        (vec![trigger(CLOID)], "positionTpsl", 6),
+        (vec![plain, trigger(CLOID)], "normalTpsl", 7),
+    ] {
+        let act = orders(&legs, &json!(grouping));
+        assert_eq!(next_after(&mut seeded(&json!([]), 5), &act), next, "{act}");
+    }
+}
+
+/// The waiting trigger has the last oid of its block, and native prints none
+/// for it: a cancel of it stays without an answer until a later block prints
+/// an oid. Other oids stay clear.
+#[test]
+fn the_last_oid_of_a_block_may_be_a_waiting_trigger() {
+    let waits = statuses("order", &json!(["waitingForTrigger"]));
+    let tpsl = orders(&[trigger(CLOID)], &json!("positionTpsl"));
+    let multi = json!({"type":"multiSig","payload":{"multiSigUser":A,"action":tpsl}});
+    for act in [tpsl, multi] {
+        let mut e = seeded(&json!([]), 5);
+        let b = block(11, &[(A, act.clone(), waits.clone())], &json!([]));
+        let out = run(&mut e, &b);
+        e.resync_block(&b, &out);
+        let next = orders(&[order(true, "Gtc", None)], &json!("na"));
+        let placed = statuses("order", &json!([{"resting":{"oid":6}}]));
+        let b = block(
+            12,
+            &[
+                (A, cancel(5), refused()),
+                (A, by_cloid(CLOID), refused()),
+                (A, cancel(4), refused()),
+                (B, next, placed),
+            ],
+            &json!([new_diff(B, 6, "1.0")]),
+        );
+        let out = run(&mut e, &b);
+        assert_eq!(out.results[0], ActionResult::Unsupported, "{act}");
+        assert_eq!(out.results[1], ActionResult::Unsupported, "{act}");
+        assert_ne!(out.results[2], ActionResult::Unsupported, "{act}");
+        e.resync_block(&b, &out);
+        let b = block(13, &[(A, cancel(7), refused())], &json!([]));
+        assert_ne!(run(&mut e, &b).results[0], ActionResult::Unsupported);
+    }
+}
+
+/// The old order goes and the new leg takes an oid, though there is no answer.
+#[test]
+fn a_reduce_only_modify_spends_an_oid_and_cancels() {
+    let mut leg = order(true, "Gtc", None);
+    leg["r"] = true.into();
+    let batch = json!({"type":"batchModify","modifies":[{"oid":1,"order":leg}]});
+    for act in [modify(1, &leg), batch] {
+        let mut e = seeded(&json!([bid(A, 1, &json!({"reduceOnly":true}))]), 5);
+        assert_eq!(next_after(&mut e, &act), 6, "{act}");
+        let b = block(12, &[(A, cancel(1), refused())], &json!([]));
+        let gone = statuses(
+            "cancel",
+            &json!([{"error":"Order was never placed, already canceled, or filled. asset=0"}]),
+        );
+        assert_eq!(run(&mut e, &b).results, [ActionResult::Response(gone)]);
+    }
+}
+
+/// A fired trigger rests with no action to explain it: whether it is
+/// reduce-only is unknown, so a modify of it has no answer.
+#[test]
+fn an_unexplained_order_has_an_unknown_reduce_only_flag() {
+    let mut e = seeded(&json!([]), 5);
+    let b = block(11, &[], &json!([new_diff(A, 3, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let act = modify(3, &order(true, "Gtc", None));
+    let b = block(12, &[(A, act, refused())], &json!([]));
+    assert_eq!(run(&mut e, &b).results, [ActionResult::Unsupported]);
+}
+
+/// Its old oid says nothing about the next one either.
+#[test]
+fn an_old_oid_does_not_lower_the_counter() {
+    let mut e = seeded(&json!([]), 100);
+    let b = block(11, &[], &json!([new_diff(A, 40, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let act = orders(&[order(true, "Gtc", None)], &json!("na"));
+    let b = block(12, &[(B, act, refused())], &json!([]));
+    assert_eq!(run(&mut e, &b).book_diffs[0].oid, 100);
+}
+
+/// The end check compares what corrections have to keep, not only the rows,
+/// and a correction does keep it: flag, cloid and priority of native's legs.
+#[test]
+fn the_end_check_sees_flag_cloid_and_priority() {
+    let mut leg = order(true, "Alo", Some(CLOID));
+    leg["r"] = true.into();
+    let act = orders(&[leg], &json!({"p":7}));
+    let placed = statuses("order", &json!([{"resting":{"oid":5,"cloid":CLOID}}]));
+    let b = block(11, &[(A, act, placed)], &json!([new_diff(A, 5, "1.0")]));
+    let mut e = seeded(&json!([]), 5);
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let check = |extra: Value| {
+        let o = bid(A, 5, &extra);
+        let snap = json!([11, [["BTC", [[o], []]]]]).to_string();
+        let c = e.end_check(&L4Snapshot::from_json(&snap).unwrap(), Some(11));
+        c.difference
+    };
+    let right = json!({"reduceOnly":true,"cloid":CLOID,"priority":7});
+    assert_eq!(check(right.clone()), None);
+    for (key, wrong) in [
+        ("reduceOnly", json!(false)),
+        ("cloid", json!(null)),
+        ("priority", json!(3)),
+    ] {
+        let mut other = right.clone();
+        other[key] = wrong;
+        assert!(check(other).is_some(), "{key}");
+    }
+}
+
+/// 2^53 lots print like 2^53 + 1, so a correction must not take either.
+#[test]
+fn a_size_two_doubles_share_is_not_read() {
+    for (size, fails) in [("900719925474099.0", 0), ("900719925474099.2", 1)] {
+        let mut e = seeded(&json!([]), 5);
+        let b = block(11, &[], &json!([new_diff(A, 5, size)]));
+        let out = run(&mut e, &b);
+        e.resync_block(&b, &out);
+        assert_eq!(e.resync_errors, fails, "{size}");
+    }
+}
+
+fn fill(user: &str, start: &str, side: &str, sz: &str) -> NativeFill {
+    let f = json!({"coin":"BTC","side":side,"sz":sz,"startPosition":start});
+    let mut f: NativeFill = serde_json::from_value(f).unwrap();
+    f.user = user.into();
+    f
+}
+
+/// Answers to A's `scheduleCancel` of `lead` ms from now, with the volume
+/// `cents` in the seed.
+fn timer(e: &mut HlExecEngine, height: u64, lead: Option<u64>) -> ActionResult {
+    let mut act = json!({"type":"scheduleCancel"});
+    let mut b = block(height, &[(A, act.clone(), refused())], &json!([]));
+    if let Some(lead) = lead {
+        act["time"] = (b.block().time_ns / 1_000_000 + lead).into();
+        b = block(height, &[(A, act, refused())], &json!([]));
+    }
+    run(e, &b).results.remove(0)
+}
+
+fn with_volume(cents: u64) -> HlExecEngine {
+    let mut e = seeded(&json!([bid(A, 1, &json!({}))]), 5);
+    let seed = json!({"height":10,"volume_cents":[[A, cents]]});
+    let seed: AccountSeed = serde_json::from_value(seed).unwrap();
+    e.seed_accounts(&seed).unwrap();
+    e
+}
+
+fn error(text: &str) -> ActionResult {
+    ActionResult::Response(json!({"status":"err","response":text}))
+}
+
+/// The texts, the volume and its printing are recorded; users are made up.
+#[test]
+fn schedule_cancel_answers() {
+    let early = "Scheduled cancel time too early, must be at least 5 seconds from now.";
+    let volume = |v: &str| {
+        error(&format!(
+            "Cannot set scheduled cancel time until enough volume traded. \
+             Required: $1000000. Traded: ${v}."
+        ))
+    };
+    let done = ActionResult::Response(json!({"status":"ok","response":{"type":"default"}}));
+    let e = &mut with_volume(100_000_000);
+    assert_eq!(timer(e, 11, Some(5_000)), done);
+    assert_eq!(timer(e, 12, None), done);
+    assert_eq!(timer(e, 13, Some(4_999)), error(early));
+    for (cents, text) in [
+        (17_100_773, "171007.73"),
+        (120, "1.2"),
+        (99_999_900, "999999"),
+    ] {
+        let e = &mut with_volume(cents);
+        assert_eq!(timer(e, 11, Some(5_000)), volume(text));
+        assert_eq!(timer(e, 12, None), volume(text));
+        // Both reasons at once were never recorded.
+        assert_eq!(timer(e, 13, Some(10)), ActionResult::Unsupported);
+    }
+    // No volume in the seed.
+    let e = &mut seeded(&json!([]), 5);
+    assert_eq!(timer(e, 11, Some(60_000)), ActionResult::Unsupported);
+}
+
+/// A fill adds an unknown amount: enough volume stays enough, too little has
+/// no text to print any more.
+#[test]
+fn a_fill_makes_the_volume_a_lower_bound() {
+    for (cents, known) in [(100_000_000, true), (99_999_999, false)] {
+        let e = &mut with_volume(cents);
+        let sell = orders(&[order(false, "Gtc", None)], &json!("na"));
+        let b = block(11, &[(B, sell, refused())], &json!([]));
+        assert_eq!(run(e, &b).book_diffs.len(), 2);
+        let after = timer(e, 12, Some(60_000));
+        assert_eq!(after != ActionResult::Unsupported, known, "{cents}");
+    }
+}
+
+/// A correction takes native's fills, so who traded is known only when the
+/// caller passes them on.
+#[test]
+fn a_correction_needs_natives_fills_for_the_volume() {
+    for (traders, known) in [(None, false), (Some(vec![B]), true), (Some(vec![A]), false)] {
+        let e = &mut with_volume(5);
+        let b = block(11, &[], &json!([]));
+        let out = run(e, &b);
+        e.resync_block(&b, &out);
+        if let Some(t) = traders {
+            let fills: Vec<NativeFill> = t.iter().map(|u| fill(u, "0.0", "B", "1.0")).collect();
+            e.learn_fills(&fills);
+        }
+        let after = timer(e, 12, Some(60_000));
+        assert_eq!(after != ActionResult::Unsupported, known);
+    }
+}
+
+#[test]
+fn an_account_seed_of_another_height_is_refused() {
+    let mut e = seeded(&json!([]), 5);
+    let mut s = AccountSeed {
+        height: 9,
+        ..AccountSeed::default()
+    };
+    assert!(e.seed_accounts(&s).is_err());
+    s.height = 10;
+    assert!(e.seed_accounts(&s).is_ok());
+    s.volume_cents = vec![("no address".into(), 1)];
+    assert!(e.seed_accounts(&s).is_err());
+}
+
+/// A is short 3.0 (30 lots) unless `users` leaves it out.
+fn with_position(users: &Value) -> HlExecEngine {
+    let mut e = seeded(&json!([bid(B, 1, &json!({}))]), 5);
+    let seed = json!({"height":10,"users":users,"positions":[[A,"BTC",-30]]});
+    let seed: AccountSeed = serde_json::from_value(seed).unwrap();
+    e.seed_accounts(&seed).unwrap();
+    e
+}
+
+fn reduce(px: &str, sz: &str, tif: &str) -> Value {
+    let mut o = order(true, tif, None);
+    o["p"] = px.into();
+    o["s"] = sz.into();
+    o["r"] = true.into();
+    orders(&[o], &json!("na"))
+}
+
+fn answer(e: &mut HlExecEngine, height: u64, act: Value) -> (ActionResult, Vec<BookDiff>) {
+    let mut out = run(e, &block(height, &[(A, act, refused())], &json!([])));
+    (out.results.remove(0), out.book_diffs)
+}
+
+/// Cut to the position; the text of the refusal is recorded.
+#[test]
+fn a_reduce_only_order_follows_the_position() {
+    let e = &mut with_position(&json!([A]));
+    let (r, d) = answer(e, 11, reduce("99", "5", "Alo"));
+    assert!(matches!(r, ActionResult::Response(_)));
+    let native: Vec<BookDiff> = serde_json::from_value(json!([{"user":A,"oid":5,"coin":"BTC",
+        "px":"99.0","side":"B","raw_book_diff":{"new":{"sz":"3.0"}}}]))
+    .unwrap();
+    assert_eq!(d, native);
+    // The other way there is nothing to reduce.
+    let mut sell = reduce("101", "5", "Gtc");
+    sell["orders"][0]["b"] = false.into();
+    let text = "Reduce only order would increase position. asset=0";
+    let expect = ActionResult::Response(statuses("order", &json!([{"error":text}])));
+    assert_eq!(answer(e, 12, sell), (expect, vec![]));
+}
+
+/// No position known: no answer, whatever the rest of the state says.
+#[test]
+fn a_reduce_only_order_of_an_unknown_account_has_no_answer() {
+    let e = &mut with_position(&json!([]));
+    let (r, d) = answer(e, 11, reduce("99", "1", "Alo"));
+    assert_eq!((r, d), (ActionResult::Unsupported, vec![]));
+}
+
+/// After a correction the position is native's: the fill's start and size.
+/// Without the fills it is unknown, for everyone.
+#[test]
+fn a_correction_takes_the_position_from_natives_fills() {
+    for (fills, rests) in [
+        (Some(vec![fill(A, "-3.0", "B", "1.0")]), Some("2.0")),
+        (Some(vec![fill(A, "-3.0", "A", "1.0")]), Some("4.0")),
+        (Some(vec![fill(B, "0.0", "A", "1.0")]), Some("3.0")),
+        (Some(vec![fill(A, "what", "B", "1.0")]), None),
+        (None, None),
+    ] {
+        let e = &mut with_position(&json!([A]));
+        let b = block(11, &[], &json!([]));
+        let out = run(e, &b);
+        e.resync_block(&b, &out);
+        if let Some(f) = &fills {
+            e.learn_fills(f);
+        }
+        let (r, d) = answer(e, 12, reduce("99", "9", "Alo"));
+        assert_eq!(r != ActionResult::Unsupported, rests.is_some());
+        let sz = d.first().map(|d| match &d.raw_book_diff {
+            DiffKind::New { sz, .. } => sz.as_str(),
+            other => panic!("{other:?}"),
+        });
+        assert_eq!(sz, rests);
+    }
+}
+
+/// An order that rests without an action to explain it may be reduce-only,
+/// so what still fits the position is unknown.
+#[test]
+fn an_unexplained_order_makes_the_reduce_only_answer_unknown() {
+    let e = &mut with_position(&json!([A]));
+    let b = block(11, &[], &json!([new_diff(A, 3, "1.0")]));
+    let out = run(e, &b);
+    e.resync_block(&b, &out);
+    e.learn_fills(&[]);
+    let (r, _) = answer(e, 12, reduce("99", "1", "Alo"));
+    assert_eq!(r, ActionResult::Unsupported);
+}
+
+/// A trigger order sent on its own is answered `resting` with its oid, but it
+/// is not on the book. 1,260 recorded.
+#[test]
+fn a_resting_trigger_is_never_called_unknown() {
+    let e = &mut seeded(&json!([]), 5);
+    let act = orders(&[trigger(CLOID)], &json!("na"));
+    let placed = statuses("order", &json!([{"resting":{"oid":5}}]));
+    let b = block(11, &[(A, act, placed)], &json!([]));
+    let out = run(e, &b);
+    e.resync_block(&b, &out);
+    for (act, known) in [
+        (cancel(5), false),
+        (by_cloid(CLOID), false),
+        (cancel(4), true),
+    ] {
+        let r = answer(e, 12, act).0;
+        assert_eq!(r != ActionResult::Unsupported, known);
+    }
+}
+
+/// When a trigger we were told of fires, its order rests with what the
+/// trigger said: flag, cloid and priority are known.
+#[test]
+fn a_fired_trigger_is_explained_by_the_trigger() {
+    let extra = json!({"isTrigger":true,"reduceOnly":true,"cloid":CLOID,"priority":0});
+    let snap = json!([10, [["BTC", [[bid(A, 3, &extra)], []]]]]).to_string();
+    let grid = AssetGrid {
+        usdc_quote: false,
+        asset: 0,
+        coin: "BTC".into(),
+        px_decimals: 1,
+        sz_decimals: 1,
+    };
+    let snap = L4Snapshot::from_json(&snap).unwrap();
+    let (mut e, _) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(5)).unwrap();
+    let b = block(11, &[], &json!([new_diff(A, 3, "1.0")]));
+    let out = run(&mut e, &b);
+    e.resync_block(&b, &out);
+    let end = |extra: &Value| {
+        let s = json!([11, [["BTC", [[bid(A, 3, extra)], []]]]]).to_string();
+        e.end_check(&L4Snapshot::from_json(&s).unwrap(), Some(11))
+    };
+    let c = end(&json!({"reduceOnly":true,"cloid":CLOID,"priority":0}));
+    assert_eq!((c.difference, c.in_doubt), (None, 0));
+    assert!(end(&json!({"reduceOnly":false,"cloid":CLOID,"priority":0}))
+        .difference
+        .is_some());
+}

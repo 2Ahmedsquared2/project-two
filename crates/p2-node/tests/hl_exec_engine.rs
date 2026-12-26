@@ -30,6 +30,7 @@ fn run(e: &mut HlExecEngine, user: &str, action: &Value) -> (ActionResult, Vec<B
         user: Some(user),
         vault_address: None,
         expires_after: None,
+        signature: None,
     };
     let mut out = e.execute_block(1_000_000_000, &[ua]);
     (out.results.remove(0), out.book_diffs)
@@ -163,8 +164,9 @@ fn resync_knows_no_cloid_and_no_oid_that_did_not_rest() {
 
 /// After a resync the engine does not know the cloids of the orders native's
 /// diffs added, so a modify by cloid that it refuses may only mean "cloid
-/// unknown": the block is Unsupported, as for cancelByCloid. A modify by oid
-/// stays decided.
+/// unknown": the block is Unsupported, as for cancelByCloid. By oid the order
+/// is found, but the diffs alone do not say whether it is reduce-only, and
+/// native refuses a modify that changes that: Unsupported too.
 #[test]
 fn modify_by_cloid_after_a_resync_is_unsupported_not_refused() {
     let mut e = engine();
@@ -175,9 +177,8 @@ fn modify_by_cloid_after_a_resync_is_unsupported_not_refused() {
     e.resync(5, &native);
     let (r, _) = run(&mut e, A, &modify(&json!(cloid), "99000", "0.01", "Alo"));
     assert_eq!(r, ActionResult::Unsupported);
-    // By oid the order is known, so the same modify is answered.
     let (r, _) = run(&mut e, A, &modify(&json!(0), "99000", "0.01", "Alo"));
-    assert_eq!(r, ok_default());
+    assert_eq!(r, ActionResult::Unsupported);
 }
 
 #[test]
@@ -230,6 +231,7 @@ fn run_vault(
         user,
         vault_address: vault,
         expires_after: None,
+        signature: None,
     };
     let mut out = e.execute_block(1_000_000_000, &[ua]);
     (out.results.remove(0), out.book_diffs)
@@ -380,6 +382,7 @@ fn expired_action_is_rejected_like_native() {
         user: Some(A),
         vault_address: None,
         expires_after: Some(1),
+        signature: None,
     };
     let r = e.execute_block(1_000_000_000, &[ua]).results.remove(0);
     assert_eq!(
@@ -414,6 +417,7 @@ fn run_bundled(
             user: Some(u),
             vault_address: None,
             expires_after: None,
+            signature: None,
         })
         .collect();
     let out = e.execute_block_bundled(1_000_000_000, &uas, lens);
@@ -479,6 +483,7 @@ fn expiry_still_applies_in_bundles() {
         user: Some(A),
         vault_address: None,
         expires_after: Some(1),
+        signature: None,
     };
     let r = e
         .execute_block_bundled(1_000_000_000, &[ua], &[1])
@@ -544,6 +549,29 @@ fn a_builder_fee_order_runs_like_any_other() {
         o["builder"] = b;
         assert_eq!(run(&mut e, A, &o).0, ActionResult::Unsupported);
     }
+}
+
+/// The fee in `{"p": N}` reaches the engine: a later ALO bid that pays one
+/// stands in front of an earlier bid that pays none, so it is the maker.
+#[test]
+fn a_priority_fee_puts_a_later_alo_in_front() {
+    let mut e = engine();
+    let first = order(true, "100000", "0.01", "Alo");
+    let mut paid = order(true, "100000", "0.01", "Alo");
+    paid["grouping"] = json!({"p": 5});
+    let (r, d) = run_bundled(&mut e, &[(A, &first), (B, &paid)], &[2]);
+    assert_eq!((resting_oid(&r[0]), resting_oid(&r[1])), (0, 1));
+    assert_eq!(
+        d[1].raw_book_diff,
+        DiffKind::New {
+            sz: "0.01".into(),
+            insert_before: Some(0)
+        }
+    );
+    let (_, d) = run(&mut e, A, &order(false, "100000", "0.01", "Ioc"));
+    // A full fill prints an update to 0 and the remove, both of the maker.
+    assert_eq!(d.iter().map(|d| d.oid).collect::<Vec<_>>(), [1, 1]);
+    assert_eq!(d[1].raw_book_diff, DiffKind::Remove);
 }
 
 #[test]

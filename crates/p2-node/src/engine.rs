@@ -25,6 +25,8 @@ pub struct UserAction<'a> {
     pub vault_address: Option<&'a str>,
     /// `expiresAfter`, ms, when present.
     pub expires_after: Option<u64>,
+    /// The action's signature, to name a signer native does not know.
+    pub signature: Option<&'a hl_block::Signature>,
 }
 
 impl<'a> UserAction<'a> {
@@ -38,6 +40,7 @@ impl<'a> UserAction<'a> {
             user: a.user.as_deref(),
             vault_address: a.vault_address.as_deref(),
             expires_after: a.expires_after,
+            signature: Some(&a.signature),
         }
     }
 }
@@ -96,6 +99,13 @@ pub trait Engine {
     /// native's diffs for that block so later blocks are compared from
     /// native's state.
     fn resync(&mut self, height: u64, native_diffs: &[BookDiff]);
+    /// [`Engine::resync`] with the whole block and what this engine answered
+    /// to it: native's responses say more than its diffs (cloids, oids of
+    /// orders that did not rest). The default uses the diffs only.
+    fn resync_block(&mut self, b: &crate::replay::ReplayBlock, out: &BlockOutcome) {
+        let _ = out;
+        self.resync(b.height(), b.native_diffs());
+    }
     /// Blocks whose native diffs `resync` could not apply so far (0 if it
     /// never fails).
     fn resync_errors(&self) -> u64 {

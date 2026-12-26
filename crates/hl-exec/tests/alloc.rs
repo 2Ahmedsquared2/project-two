@@ -211,6 +211,7 @@ fn a_snapshot_leaves_room_for_as_many_new_users_as_it_holds() {
         cloid: None,
         t_ms: 0,
         prio: None,
+        reduce_only: false,
     });
     let mut e = Engine::from_l4_snapshot(&[0], orders, None, Capacity::default(), config).unwrap();
     let mut n = USERS;

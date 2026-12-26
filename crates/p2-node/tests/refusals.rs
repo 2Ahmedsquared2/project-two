@@ -55,6 +55,7 @@ fn run(e: &mut HlExecEngine, user: Option<&str>, action: &Value) -> (ActionResul
         user,
         vault_address: None,
         expires_after: None,
+        signature: None,
     };
     let mut out = e.execute_block(1_000_000_000, &[ua]);
     (out.results.remove(0), out.book_diffs)
@@ -519,6 +520,7 @@ fn an_approval_action_makes_the_table_unknown_again() {
         user: Some(A),
         vault_address: None,
         expires_after: None,
+        signature: None,
     };
     let block = [ua("order", &o), ua("approveBuilderFee", &approve)];
     let out = e.execute_block(1_000_000_000, &block);
@@ -541,6 +543,7 @@ fn a_vault_order_with_a_builder_is_undecided() {
         user: Some(A),
         vault_address: Some(A),
         expires_after: None,
+        signature: None,
     };
     let out = e.execute_block(1_000_000_000, &[ua]);
     assert_eq!(out.results, [ActionResult::Unsupported]);
@@ -561,6 +564,7 @@ fn the_refusals_hold_on_an_engine_built_from_a_snapshot() {
         cloid: None,
         timestamp_ms: Some(1),
         reduce_only: false,
+        priority: None,
     };
     let snap = L4Snapshot {
         height: 5,
@@ -606,4 +610,13 @@ fn the_refusals_hold_on_an_engine_built_from_a_snapshot() {
     assert!(builder_runs(&mut e, 10));
     let names: Vec<_> = e.undecided_legs().collect();
     assert_eq!(names, [(NO_APPROVAL, 1), (NO_REF, 1)]);
+}
+
+/// A fee of 0 needs no approval: 1,090 plain and 6,887 vault legs without any
+/// were accepted in blocks 1232430001..=1232440000.
+#[test]
+fn a_zero_builder_fee_needs_no_approval() {
+    let mut e = engine();
+    assert!(builder_runs(&mut e, 0));
+    assert!(!builder_runs(&mut e, 1));
 }

@@ -712,6 +712,11 @@ impl Book {
         &self.nodes[idx(slot)]
     }
 
+    /// Sets a resting order's reduce-only flag.
+    pub(crate) fn set_reduce_only(&mut self, slot: u32, on: bool) {
+        self.nodes[idx(slot)].reduce_only = on;
+    }
+
     /// Match a taker against the opposite side: best price first, FIFO
     /// within a level, each fill at the resting price, until the taker's
     /// price no longer crosses or its size is used up. Appends the makers'
@@ -784,9 +789,11 @@ impl Book {
                 let _ = self.resize(slot, new);
             }
         }
-        // Then the fully filled makers' removes, in fill order (no allocation:
-        // indexes into the diffs appended above).
-        for i in d0..diffs.len() {
+        // Then the fully filled makers' removes, in fill order, and after
+        // them those of the taker's own orders (no allocation: indexes into
+        // the diffs appended above).
+        let end = diffs.len();
+        for i in d0..end {
             let d = diffs[i];
             if matches!(d.kind, DiffKind::Update { new: Sz(0), .. }) {
                 diffs.push(BookDiff {
@@ -794,6 +801,19 @@ impl Book {
                     ..d
                 });
             }
+        }
+        if r.stp_cancels > 0 {
+            let mut updates = d0;
+            for i in d0..end {
+                let d = diffs[i];
+                if d.kind == DiffKind::Remove {
+                    diffs.push(d);
+                } else {
+                    diffs[updates] = d;
+                    updates += 1;
+                }
+            }
+            diffs.drain(updates..end);
         }
         r
     }

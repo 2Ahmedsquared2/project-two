@@ -245,3 +245,45 @@ fn the_file_reads_back_through_replay_grids() {
         .unwrap();
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
 }
+
+/// `--out` naming an input would replace a saved answer with the grid. The
+/// file decides, not how its path is written.
+#[test]
+fn an_output_that_is_an_input_is_refused_and_the_input_kept() {
+    let d = Dir::new("alias");
+    let mut a = d.inputs();
+    a.push("--check-snapshot".into());
+    a.push(d.put("snap.json", "[1,[]]"));
+    std::fs::create_dir(d.0.join("sub")).unwrap();
+    for f in ["meta", "spot", "dexs", "xyz", "snap"] {
+        let input = d.path(&format!("{f}.json"));
+        let before = std::fs::read(&input).unwrap();
+        let hard = d.path(&format!("{f}-hard"));
+        std::fs::hard_link(&input, &hard).unwrap();
+        let mut outs = vec![input.clone(), d.path(&format!("sub/../{f}.json")), hard];
+        #[cfg(unix)]
+        {
+            let soft = d.path(&format!("{f}-soft"));
+            std::os::unix::fs::symlink(&input, &soft).unwrap();
+            outs.push(soft);
+        }
+        for out in outs {
+            let o = grids(&with_value(&a, "--out", out.clone()));
+            assert_eq!(o.code, Some(1), "{out}: {}", o.stderr);
+            assert!(o.stderr.contains("is the input"), "{out}: {}", o.stderr);
+            assert_eq!(std::fs::read(&input).unwrap(), before, "{out}");
+        }
+    }
+}
+
+/// A grid file from an earlier run is not an input: it is replaced.
+#[test]
+fn an_older_output_is_replaced() {
+    let d = Dir::new("again");
+    let a = d.inputs();
+    d.put("grids.json", "old");
+    let o = grids(&a);
+    assert_eq!(o.code, Some(0), "{}", o.stderr);
+    let text = std::fs::read_to_string(d.path("grids.json")).unwrap();
+    assert!(text.contains("\"pxDecimals\""), "{text}");
+}
