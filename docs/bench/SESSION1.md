@@ -119,22 +119,35 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
 2. Run every command below on the machine in this form. `send-command` runs as
    root, so each command names the user. Output over 24,000 characters is cut.
 
+   Save one block of this page, with its placeholders filled in, as `<BLOCK_FILE>`.
+   Use an editor, not `echo`: a shell would change the quotes. The first command
+   makes the parameters file `<FILE>` from it. Never type a command into
+   `--parameters` itself, because the quotes in it break that form:
+
    ```
-   aws ssm send-command --instance-ids <INSTANCE> --region <REGION> --document-name AWS-RunShellScript --parameters '{"commands":["<COMMAND>"],"executionTimeout":["3600"]}'
+   python3 -c 'import json,sys; print(json.dumps({"commands": open(sys.argv[1]).read().splitlines(), "executionTimeout": ["3600"]}))' <BLOCK_FILE> > <FILE>
+   aws ssm send-command --instance-ids <INSTANCE> --region <REGION> --document-name AWS-RunShellScript --parameters file://<FILE>
    aws ssm get-command-invocation --command-id <COMMAND_ID> --instance-id <INSTANCE> --region <REGION>
    ```
+
+   The lines of a block run as one `sh` script. Only the exit of its last command
+   counts, unless it starts with `set -e`, which stops it at the first failure. Go on
+   only after `Success`. A bare `pgrep` named in the text is the exception: it exits 1,
+   shown as `Failed`, when it finds nothing.
 
    First stop native's own service and keep it off. An earlier session left it
    enabled, so it may have started at this boot. While it runs, it could start an
    `hl-visor` that nobody has verified yet:
 
    ```
+   set -e
    systemctl disable --now hl-visor.service
-   pgrep -a 'hl-visor|hl-node'
+   rc=0; pgrep -a 'hl-visor|hl-node' || rc=$?; [ "$rc" = 1 ] && echo NONE-RUNS
    ```
 
-   The second command must print nothing. `host/session1_post.sh` enables the
-   service again at the end.
+   It must end with `NONE-RUNS`: exit 1 of `pgrep` means that it found none, any
+   other exit is a failure. `host/session1_post.sh` enables the service again at the
+   end.
 
 3. Before the preflight, fetch the signature and the key as in `docs/NODE_SETUP.md`
    (Install): `hl-visor.asc` next to `hl-visor`, and `pub_key.asc` imported with
@@ -146,6 +159,7 @@ action moves that to 400 minutes after boot. It refuses to start if it cannot.
    fails with BAD signature although it is genuine:
 
    ```
+   set -e
    sudo -u <NODE_USER> -H curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor -o <NODE_HOME>/hl-visor
    sudo -u <NODE_USER> -H curl -sSf https://binaries.hyperliquid.xyz/Mainnet/hl-visor.asc -o <NODE_HOME>/hl-visor.asc
    sudo -u <NODE_USER> -H curl -sSf https://raw.githubusercontent.com/hyperliquid-dex/node/main/pub_key.asc -o <NODE_HOME>/pub_key.asc
@@ -223,6 +237,7 @@ remove the grant at a real boot, and the cause was never found. So before the on
 reboot, put a file there that grants nothing:
 
 ```
+set -e
 install -m 0644 <REPO_DIR>/host/p2-s1-sudoers-rm.service /etc/systemd/system/p2-s1-sudoers-rm.service
 systemctl daemon-reload
 systemctl enable p2-s1-sudoers-rm.service
@@ -253,15 +268,24 @@ test ! -e /etc/sudoers.d/90-session1 && test -e /run/p2-s1-sudoers-rm.done && ec
 
 If it does not, do not write the real grant: remove the file by hand, stop the
 machine and report it. If it does, write the real grant now, under the same name and
-with mode 0440. It is checked before it is put in place, and the last command must
-print `GRANTED`:
+with mode 0440. The block first wants `sudo -n true` refused (exit 1) for
+`<NODE_USER>`: if another grant let it through, `GRANTED` would prove nothing. The
+file is checked before it is put in place, and the last command must print `GRANTED`:
 
 ```
+set -e
+sudo -u <NODE_USER> -H sudo -V > /dev/null
+rc=0; sudo -u <NODE_USER> -H sudo -n true || rc=$?
+[ "$rc" = 1 ]
 echo '<NODE_USER> ALL=(ALL) NOPASSWD: ALL' > /root/90-session1
-visudo -cf /root/90-session1 && install -m 0440 /root/90-session1 /etc/sudoers.d/90-session1
+visudo -cf /root/90-session1
+install -m 0440 /root/90-session1 /etc/sudoers.d/90-session1
 rm /root/90-session1
 sudo -u <NODE_USER> -H sudo -n true && echo GRANTED
 ```
+
+Without `GRANTED` do not go on: remove `/etc/sudoers.d/90-session1` if it is there,
+stop the machine and report it. Neither removal would take another grant away.
 
 After a refusal, a death in step 1 or an end without `upload.conf` the script does
 not take the grant away: the `aws` agent removes the file then, before it stops the
@@ -275,33 +299,48 @@ then under one mount, which hard links need. The old node data underneath is hid
 not changed and not deleted. Native starts from an empty folder; in the session of
 2026-12-19 it was at the tip after 6 minutes that way.
 
-The volume must be encrypted: create it with `--encrypted`. This must print `True`:
+The volume must be encrypted: create it with `--encrypted`. Before it is attached, this
+must print `True`:
 
 ```
 aws ec2 describe-volumes --volume-ids <VOLUME> --region <REGION> --query 'Volumes[].Encrypted' --output text
 ```
 
+If it prints `False`, do not attach or format it: a volume cannot be encrypted
+afterwards. Make a new one with `--encrypted` and check that one the same way. The
+wrong one is billed until it is deleted.
+
 As root, after the last reboot. Look first, and read the answer before you go on.
 `<DEVICE>` is the disk whose `SERIAL` is the new volume's id without its dash.
-`blkid` must print nothing for it; anything else means that the volume is not empty:
-stop, because `mkfs` would erase it.
+`blkid` must print nothing for it and the block must end with `EMPTY`; anything else
+means that the volume is not empty or not there: stop, because `mkfs` would erase it.
 
 ```
+set -e
 lsblk -o NAME,SIZE,SERIAL,FSTYPE,MOUNTPOINTS
-blkid -p <DEVICE>
+[ -b <DEVICE> ]
+rc=0; blkid -p <DEVICE> || rc=$?; [ "$rc" = 2 ] && echo EMPTY
 ```
 
 Then `mkfs`, sent alone. With `send-command` it does not ask before it erases, so the
 command checks both points itself. Exit 2 of `blkid -p` means that nothing was found
-on the disk. It must end with `FORMATTED`; if not, stop and mount nothing:
+on the disk. It must end with `FORMATTED`:
 
 ```
 rc=0; blkid -p <DEVICE> || rc=$?; [ "$rc" = 2 ] && [ "$(lsblk -dno SERIAL <DEVICE>)" = "<VOLUME_ID_WITHOUT_DASH>" ] && mkfs.ext4 <DEVICE> && echo FORMATTED
 ```
 
-Then the mounts:
+If it does not, mount nothing. The machine stays on and billed, so remove the sudo
+grant and then stop the machine, from outside it:
 
 ```
+aws ec2 stop-instances --instance-ids <INSTANCE> --region <REGION>
+```
+
+After `FORMATTED`, the mounts:
+
+```
+set -e
 mkdir -p /mnt/s1
 mount -o noatime <DEVICE> /mnt/s1
 install -d -o <NODE_USER> /mnt/s1/hl /mnt/s1/hl/session1
@@ -318,9 +357,10 @@ sudo -u <NODE_USER> -H sh -c 'cd <NODE_HOME>/hl && touch t && ln t session1/t &&
 ```
 
 Then the speed, with 20 GB written and read past the page cache. Under 1,000 MB/s
-find out why; under 600 MB/s do not start:
+find out why; under 600 MB/s do not start. If it fails, remove `speed.tmp` by hand:
 
 ```
+set -e
 dd if=/dev/zero of=/mnt/s1/speed.tmp bs=4M count=5000 oflag=direct
 dd if=/mnt/s1/speed.tmp of=/dev/null bs=4M iflag=direct
 rm /mnt/s1/speed.tmp
@@ -330,13 +370,24 @@ Then write `upload.conf` into `<SESSION_DIR>`, readable by `<NODE_USER>`.
 
 The mounts do not survive a boot, and `host/session1_post.sh` left native's service
 enabled, so native starts by itself at the next boot, in the old folder. To look at the
-recording after a boot, in this order: turn the service off, wait until `pgrep` prints
-nothing, then mount the volume again, without `mkfs`:
+recording after a boot, in this order: turn the service off, and send this again until it
+ends with `NONE-RUNS`:
 
 ```
+set -e
 systemctl disable --now hl-visor.service
-pgrep -a 'hl-visor|hl-node'
-mount <DEVICE> /mnt/s1
+rc=0; pgrep -a 'hl-visor|hl-node' || rc=$?; [ "$rc" = 1 ] && echo NONE-RUNS
+```
+
+Only then, as a command of its own, mount the volume again, without `mkfs`. Sent
+together with the block above, it would mount even while a node still runs. The device
+name can be another one after a boot, so the disk is looked up again by its `SERIAL`:
+
+```
+set -e
+dev="$(lsblk -dnpo NAME,SERIAL | awk '$2 == "<VOLUME_ID_WITHOUT_DASH>" { print $1 }')"
+[ -b "$dev" ]
+mount "$dev" /mnt/s1
 mount --bind /mnt/s1/hl <NODE_HOME>/hl
 ```
 
