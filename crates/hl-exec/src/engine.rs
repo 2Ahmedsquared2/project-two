@@ -53,6 +53,7 @@ use crate::types::{
     ModifyReq, Oid, OrderRef, OrderReq, OrderStatus, RejectReason, RestingOrder, Side, Sz, Tif,
     Undecided, User, UserAction,
 };
+use crate::waiting::{Waiting, WaitingOrders};
 
 /// A small multiplicative hasher (`FxHash` constant): deterministic and fast
 /// for integer keys. Not DoS-resistant; keys come from consensus data.
@@ -96,7 +97,7 @@ impl Hasher for FxHasher {
     }
 }
 
-type Fx = BuildHasherDefault<FxHasher>;
+pub(crate) type Fx = BuildHasherDefault<FxHasher>;
 
 /// Engine settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +189,7 @@ pub struct Engine<H = Rules> {
     /// Block state: journaled, undone by `resync` with the books.
     accounts: Accounts,
     ro: ReduceOnly,
+    waiting: WaitingOrders,
     hook: H,
     out: BlockOutcome,
     touched: Vec<u32>,
@@ -345,6 +347,7 @@ impl<H: AccountHook> Engine<H> {
             touched_mark: vec![false; books.len()],
             min_value: vec![None; books.len()],
             ro: ReduceOnly::default(),
+            waiting: WaitingOrders::default(),
             clear_sz: vec![None; books.len()],
             // Sized on their own: users are not spread evenly over assets.
             accounts: Accounts::with_capacity(config.accounts, books.len(), cap.events_per_block),
@@ -529,6 +532,7 @@ impl<H: AccountHook> Engine<H> {
         self.cloid_journal.clear();
         self.accounts.begin();
         self.ro.begin();
+        self.waiting.begin();
         self.block_start_oid = self.next_oid;
         self.out.clear(block_time_ms);
     }
@@ -664,6 +668,10 @@ impl<H: AccountHook> Engine<H> {
         if let Some(r) = o.pre_reject {
             return Err(NotAdmitted::Refused(r));
         }
+        if o.tif == Tif::Trigger {
+            let b = self.by_asset.get(&o.asset).copied();
+            return b.ok_or(NotAdmitted::Unsupported);
+        }
         // Reduce-only of size 0 was not recorded.
         if o.tif == Tif::Other || o.reduce_only && o.sz.0 == 0 {
             return Err(NotAdmitted::Unsupported);
@@ -747,6 +755,16 @@ impl<H: AccountHook> Engine<H> {
             return OrderStatus::Rejected(RejectReason::DuplicateOid);
         }
         let user = who.user;
+        if o.tif == Tif::Trigger {
+            let w = Waiting {
+                user,
+                book: b,
+                cloid: o.cloid,
+                reduce_only: o.reduce_only,
+            };
+            self.waiting.add(oid, w);
+            return OrderStatus::Waiting { oid };
+        }
         let room = match who.uid.and_then(|uid| self.room(uid, b, o.side)) {
             _ if !o.reduce_only => None,
             None => return OrderStatus::Unsupported,
@@ -1140,16 +1158,63 @@ impl<H: AccountHook> Engine<H> {
         }
     }
 
-    fn cancel(&mut self, user: User, c: &CancelReq) -> OrderStatus {
-        if !self.by_asset.contains_key(&c.asset) {
-            return OrderStatus::Unsupported;
+    /// Adds a trigger order that waits, as a snapshot or native's block has
+    /// it. `false`: no such asset.
+    pub fn add_waiting(
+        &mut self,
+        oid: Oid,
+        user: User,
+        asset: Asset,
+        cloid: Option<Cloid>,
+        reduce_only: bool,
+    ) -> bool {
+        let Some(&book) = self.by_asset.get(&asset) else {
+            return false;
+        };
+        let w = Waiting {
+            user,
+            book,
+            cloid,
+            reduce_only,
+        };
+        self.waiting.add(oid, w);
+        true
+    }
+
+    /// Drops the waiting trigger order `target` names: native cancelled,
+    /// replaced or fired it. `false`: there is none.
+    pub fn remove_waiting(&mut self, user: User, asset: Option<Asset>, target: OrderRef) -> bool {
+        let book = asset.and_then(|a| self.by_asset.get(&a).copied());
+        let found = self.waiting.find(user, book, target);
+        if let Some((oid, _)) = found {
+            self.waiting.remove(oid);
         }
+        found.is_some()
+    }
+
+    /// Trigger orders that wait.
+    #[must_use]
+    pub fn waiting_count(&self) -> usize {
+        self.waiting.len()
+    }
+
+    fn cancel(&mut self, user: User, c: &CancelReq) -> OrderStatus {
+        let Some(&book) = self.by_asset.get(&c.asset) else {
+            return OrderStatus::Unsupported;
+        };
         match self.resolve(user, Some(c.asset), c.target) {
             Some((b, slot)) => {
                 self.remove_resting(b, slot);
                 OrderStatus::Cancelled
             }
-            None => OrderStatus::Rejected(RejectReason::UnknownOrder),
+            None => match self.waiting.find(user, Some(book), c.target) {
+                // In no book, so there is no diff.
+                Some((oid, _)) => {
+                    self.waiting.remove(oid);
+                    OrderStatus::Cancelled
+                }
+                None => OrderStatus::Rejected(RejectReason::UnknownOrder),
+            },
         }
     }
 
@@ -1177,6 +1242,10 @@ impl<H: AccountHook> Engine<H> {
         // A modify by cloid looks in the replacement's book.
         let asset = matches!(m.target, OrderRef::Cloid(_)).then_some(m.order.asset);
         let Some((b, slot)) = self.resolve(who.user, asset, m.target) else {
+            let book = asset.and_then(|a| self.by_asset.get(&a).copied());
+            if let Some((oid, w)) = self.waiting.find(who.user, book, m.target) {
+                return self.modify_waiting(who, m, now, oid, w);
+            }
             self.no_oid(m.order.oid_hint);
             return OrderStatus::Rejected(RejectReason::ModifyUnknownOrder);
         };
@@ -1187,6 +1256,27 @@ impl<H: AccountHook> Engine<H> {
         let admitted = self.admit(&m.order);
         if !matches!(admitted, Err(NotAdmitted::Refused(_))) {
             self.remove_resting(b, slot);
+        }
+        self.place_admitted(who, &m.order, now, admitted)
+    }
+
+    /// A trigger order replaced by another: all 458 recorded ones of a known old order were
+    /// accepted, with a new oid. Into another kind of order: not recorded.
+    fn modify_waiting(
+        &mut self,
+        who: Signer,
+        m: &ModifyReq,
+        now: u64,
+        oid: Oid,
+        w: Waiting,
+    ) -> OrderStatus {
+        if m.order.tif != Tif::Trigger || m.order.reduce_only != w.reduce_only {
+            self.no_oid(m.order.oid_hint);
+            return OrderStatus::Unsupported;
+        }
+        let admitted = self.admit(&m.order);
+        if admitted.is_ok() {
+            self.waiting.remove(oid);
         }
         self.place_admitted(who, &m.order, now, admitted)
     }
@@ -1255,6 +1345,7 @@ impl<H: AccountHook> Engine<H> {
         }
         self.accounts.undo();
         self.ro.undo();
+        self.waiting.undo();
         self.next_oid = self.block_start_oid;
     }
 

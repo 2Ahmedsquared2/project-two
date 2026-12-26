@@ -21,6 +21,7 @@ pub mod engine;
 pub mod hook;
 mod reduce_only;
 pub mod types;
+mod waiting;
 
 pub use engine::{Engine, EngineConfig, LoadError, ResyncError};
 pub use types::*;

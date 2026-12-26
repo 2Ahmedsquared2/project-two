@@ -320,8 +320,10 @@ fn a_waiting_trigger_order_is_never_called_unknown() {
     }
 }
 
+/// A trigger order of the snapshot is cancelled as native does it, once, and
+/// by its owner only: 2,139 recorded.
 #[test]
-fn a_seeded_trigger_order_is_never_called_unknown() {
+fn a_seeded_trigger_order_can_be_cancelled() {
     let grid = AssetGrid {
         usdc_quote: false,
         asset: 0,
@@ -334,10 +336,16 @@ fn a_seeded_trigger_order_is_never_called_unknown() {
     let (mut e, _) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(5)).unwrap();
     let c = block(
         11,
-        &[(A, by_cloid(CLOID), json!({"status":"err","response":"x"}))],
+        &[
+            (B, cancel(3), refused()),
+            (A, by_cloid(CLOID), refused()),
+            (A, cancel(3), refused()),
+        ],
         &json!([]),
     );
-    assert_eq!(run(&mut e, &c).results, [ActionResult::Unsupported]);
+    let out = run(&mut e, &c);
+    assert_eq!(out.results, [never_placed(), cancelled(), never_placed()]);
+    assert_eq!(out.book_diffs, []);
 }
 
 /// A too high estimate comes down again with the next block's oids.
@@ -417,7 +425,6 @@ fn an_order_without_an_answer_still_spends_its_oids() {
     let cases = [
         (orders(&[reduce_only.clone()], &json!("na")), 1),
         (orders(&[plain.clone(), reduce_only], &json!("na")), 2),
-        (orders(&[trigger(CLOID)], &json!("na")), 1),
         (orders(&[zero], &json!("na")), 0),
         (with_builder, 2),
     ];
@@ -512,18 +519,13 @@ fn next_after(e: &mut HlExecEngine, act: &Value) -> Value {
 #[test]
 fn a_grouped_order_spends_an_oid_per_leg() {
     let plain = order(true, "Gtc", None);
-    for (legs, grouping, next) in [
-        (vec![trigger(CLOID)], "positionTpsl", 6),
-        (vec![plain, trigger(CLOID)], "normalTpsl", 7),
-    ] {
-        let act = orders(&legs, &json!(grouping));
-        assert_eq!(next_after(&mut seeded(&json!([]), 5), &act), next, "{act}");
-    }
+    let act = orders(&[plain, trigger(CLOID)], &json!("normalTpsl"));
+    assert_eq!(next_after(&mut seeded(&json!([]), 5), &act), 7);
 }
 
 /// The waiting trigger has the last oid of its block, and native prints none
-/// for it: a cancel of it stays without an answer until a later block prints
-/// an oid. Other oids stay clear.
+/// for it: with no oid to compare ours with, a cancel of it stays without an
+/// answer until a later block prints one. Other oids stay clear.
 #[test]
 fn the_last_oid_of_a_block_may_be_a_waiting_trigger() {
     let waits = statuses("order", &json!(["waitingForTrigger"]));
@@ -839,24 +841,113 @@ fn an_unexplained_order_makes_the_reduce_only_answer_unknown() {
     assert_eq!(r, ActionResult::Unsupported);
 }
 
-/// A trigger order sent on its own is answered `resting` with its oid, but it
-/// is not on the book. 1,260 recorded.
+fn cancelled() -> ActionResult {
+    ActionResult::Response(statuses("cancel", &json!(["success"])))
+}
+
+fn never_placed() -> ActionResult {
+    let text = "Order was never placed, already canceled, or filled. asset=0";
+    ActionResult::Response(statuses("cancel", &json!([{ "error": text }])))
+}
+
+/// Our answer to one action after native placed oid 5 as `native` says.
+fn correct(e: &mut HlExecEngine, act: &Value, native: Value, diffs: &Value) -> ActionResult {
+    let b = block(11, &[(A, act.clone(), native)], diffs);
+    let mut out = run(e, &b);
+    e.resync_block(&b, &out);
+    out.results.remove(0)
+}
+
+/// A trigger order sent on its own is answered `resting` with its oid, though
+/// it is not on the book.
 #[test]
-fn a_resting_trigger_is_never_called_unknown() {
-    let e = &mut seeded(&json!([]), 5);
+fn a_trigger_on_its_own_rests_and_can_be_cancelled() {
     let act = orders(&[trigger(CLOID)], &json!("na"));
-    let placed = statuses("order", &json!([{"resting":{"oid":5}}]));
-    let b = block(11, &[(A, act, placed)], &json!([]));
+    for native in [5, 8] {
+        for (then, want) in [
+            (cancel(native), cancelled()),
+            (by_cloid(CLOID), cancelled()),
+            (cancel(4), never_placed()),
+        ] {
+            let e = &mut seeded(&json!([]), 5);
+            let rests = |o: u64| statuses("order", &json!([{"resting":{"oid":o,"cloid":CLOID}}]));
+            let ours = correct(e, &act, rests(native), &json!([]));
+            assert_eq!(ours, ActionResult::Response(rests(5)));
+            let (r, d) = answer(e, 12, then);
+            assert_eq!((r, d), (want, vec![]), "native's oid {native}");
+        }
+    }
+}
+
+/// `positionTpsl`: text and no oid, also with size 0 for the whole position.
+/// The order beside it says that native counts as we do.
+#[test]
+fn a_position_trigger_waits_and_the_oids_around_it_say_which_it_is() {
+    let mut whole = trigger(CLOID);
+    whole["s"] = "0".into();
+    let act = orders(
+        &[trigger("0x00000000000000000000000000000001"), whole],
+        &json!("positionTpsl"),
+    );
+    let waits = || statuses("order", &json!(["waitingForTrigger", "waitingForTrigger"]));
+    let next = orders(&[order(true, "Gtc", None)], &json!("na"));
+    for native in [7, 9] {
+        let e = &mut seeded(&json!([]), 5);
+        let placed = statuses("order", &json!([{"resting":{"oid":native}}]));
+        let b = block(
+            11,
+            &[(A, act.clone(), waits()), (B, next.clone(), placed)],
+            &json!([new_diff(B, native, "1.0")]),
+        );
+        let out = run(e, &b);
+        assert_eq!(out.results[0], ActionResult::Response(waits()));
+        e.resync_block(&b, &out);
+        assert_eq!(answer(e, 12, cancel(native - 1)).0, cancelled());
+        assert_eq!(answer(e, 13, by_cloid(CLOID)).0, never_placed());
+        assert_eq!(answer(e, 14, cancel(native - 2)).0, cancelled());
+        assert_eq!(answer(e, 15, cancel(native - 3)).0, never_placed());
+    }
+}
+
+/// The old one is gone and the new one waits, also where native says so.
+#[test]
+fn a_trigger_replaces_a_trigger() {
+    let t = json!({"isTrigger":true,"cloid":CLOID});
+    let snap = json!([10, [["BTC", [[bid(A, 3, &t)], []]]]]).to_string();
+    let grid = AssetGrid {
+        usdc_quote: false,
+        asset: 0,
+        coin: "BTC".into(),
+        px_decimals: 1,
+        sz_decimals: 1,
+    };
+    let snap = L4Snapshot::from_json(&snap).unwrap();
+    let batch = json!({"type":"batchModify","modifies":[{"oid":CLOID,"order":trigger(CLOID)}]});
+    let rests = statuses("order", &json!([{"resting":{"oid":5,"cloid":CLOID}}]));
+    let (mut e, _) = HlExecEngine::from_snapshot(&[grid], &snap, 10, &NextOid::given(5)).unwrap();
+    let r = correct(&mut e, &batch, rests.clone(), &json!([]));
+    assert_eq!(r, ActionResult::Response(rests));
+    assert_eq!(answer(&mut e, 12, cancel(3)).0, never_placed());
+    assert_eq!(answer(&mut e, 13, by_cloid(CLOID)).0, cancelled());
+}
+
+/// Fired: it rests or filled at once, and a cancel finds no waiting order.
+#[test]
+fn a_fired_trigger_waits_no_more() {
+    let act = orders(&[trigger(CLOID)], &json!("na"));
+    let rests = statuses("order", &json!([{"resting":{"oid":5,"cloid":CLOID}}]));
+    let e = &mut seeded(&json!([]), 5);
+    correct(e, &act, rests, &json!([]));
+    let b = block(12, &[], &json!([]));
     let out = run(e, &b);
     e.resync_block(&b, &out);
-    for (act, known) in [
-        (cancel(5), false),
-        (by_cloid(CLOID), false),
-        (cancel(4), true),
-    ] {
-        let r = answer(e, 12, act).0;
-        assert_eq!(r != ActionResult::Unsupported, known);
-    }
+    let fill = json!({"coin":"BTC","side":"A","sz":"1.0","startPosition":"1.0","oid":5});
+    let fill = NativeFill {
+        user: A.into(),
+        ..serde_json::from_value(fill).unwrap()
+    };
+    e.learn_fills(&[fill]);
+    assert_eq!(answer(e, 13, cancel(5)).0, never_placed());
 }
 
 /// When a trigger we were told of fires, its order rests with what the

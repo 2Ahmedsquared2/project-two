@@ -47,7 +47,8 @@
 //! After a miss, `resync_block` corrects the book from native's block. What the
 //! block does not show stays in doubt, and its answers Unsupported:
 //! - the cloid of an order that nothing in the block explains;
-//! - trigger orders that wait: native holds them, we do not.
+//! - trigger orders that wait and whose oid native did not print, in a block
+//!   with nothing to compare our oid with.
 //!
 //! The next oid is an estimate when native's last legs print none; the next
 //! block's oids then differ, which is a miss, never a false match.
@@ -164,9 +165,11 @@ pub struct HlExecEngine {
     /// Owners of an order a correction added without knowing its cloid: a
     /// refused `cancelByCloid` may only mean "cloid unknown".
     cloids_lossy: HashSet<User>,
-    /// Orders native holds and we do not: triggers that wait. A target that
-    /// may be one of them is never called "never placed".
+    /// Orders native holds and we do not: triggers that wait with an oid we do
+    /// not know. A target that may be one is never called "never placed".
     unheld: Unheld,
+    /// Our oids of the last block's waiting triggers, by action and leg.
+    waits: HashMap<(usize, usize), u64>,
     /// Resting orders no action explains (a trigger that fired): whether they
     /// are reduce-only, their cloid and their priority are unknown.
     unexplained: HashSet<u64>,
@@ -216,32 +219,14 @@ impl Unheld {
                 .is_some_and(|l| l.iter().any(|&(a, z)| (a..z).contains(&o.0))),
         }
     }
+}
 
-    /// Triggers native answered `resting` with their oid: those sent on their
-    /// own (1,260 in blocks 1232430001..=1232440000).
-    fn note_resting(&mut self, user: User, action: &Value, action_type: &str, native: &Value) {
-        let prio = match action_type {
-            "order" => priority_of(action.get("grouping")),
-            _ => Some(0),
-        };
-        for (leg, s) in order_legs(action).into_iter().zip(statuses(native)) {
-            let (Some(_), Some(oid)) = (leg["t"].get("trigger"), placed_oid(s)) else {
-                continue;
-            };
-            let cloid = leg["c"].as_str().and_then(parse_cloid);
-            let asset = leg["a"].as_u64().and_then(|x| u32::try_from(x).ok());
-            let key = asset.zip(cloid).map(|(asset, c)| (user, asset, c));
-            self.cloids.extend(key);
-            let spans = self.oids.entry(user).or_default();
-            spans.push((oid, oid.saturating_add(1)));
-            let of = Placed {
-                cloid,
-                prio,
-                reduce_only: leg["r"] == true,
-            };
-            self.known.insert(oid, of);
-        }
-    }
+/// What native's block says of waiting triggers.
+#[derive(Default)]
+struct WaitingNews {
+    /// Cancelled, replaced or fired.
+    gone: Vec<(User, Option<Asset>, OrderRef)>,
+    new: Vec<(Oid, User, Asset, Placed)>,
 }
 
 /// Legs of orders whose builder fee no known approval covers.
@@ -250,7 +235,8 @@ const BUILDER_UNKNOWN: &str = "builder-approval-unknown";
 const GROUPED: &str = "grouped-order";
 
 enum Plan {
-    Order(User, Vec<OrderReq>),
+    /// [`Ctx::Order`], or [`Ctx::Position`] for a `positionTpsl`.
+    Order(User, Vec<OrderReq>, Ctx),
     Cancel(User, Vec<CancelReq>, &'static str),
     /// `modify` (`false`) or `batchModify` (`true`).
     Modify(User, Vec<ModifyReq>, bool),
@@ -279,7 +265,7 @@ impl Plan {
                 legs: *legs,
                 taker: *taker,
             },
-            Plan::Order(u, l) => hl_exec::UserAction::Order {
+            Plan::Order(u, l, _) => hl_exec::UserAction::Order {
                 user: *u,
                 orders: l,
             },
@@ -310,6 +296,7 @@ impl HlExecEngine {
             last_resync_error: None,
             cloids_lossy: HashSet::new(),
             unheld: Unheld::default(),
+            waits: HashMap::new(),
             unexplained: HashSet::new(),
             prio_unknown: HashSet::new(),
             block_start_oid: 0,
@@ -566,6 +553,13 @@ impl HlExecEngine {
     /// Without this call every account may have traded.
     pub fn learn_fills(&mut self, fills: &[NativeFill]) {
         self.twaps.correct(&self.slice_fills(fills));
+        for f in fills {
+            // A trigger that fired and filled at once.
+            if let Some((oid, user)) = f.oid.zip(parse_user(&f.user)) {
+                let target = OrderRef::Oid(Oid(oid));
+                self.inner.remove_waiting(user, None, target);
+            }
+        }
         self.accounts
             .traders(fills.iter().filter_map(|f| parse_user(&f.user)));
         for f in fills {
@@ -746,9 +740,8 @@ impl HlExecEngine {
             },
         };
         let grouping = v.get("grouping");
-        let grouped = grouping
-            .and_then(Value::as_str)
-            .is_some_and(|g| matches!(g, "normalTpsl" | "positionTpsl"));
+        let group = grouping.and_then(Value::as_str);
+        let grouped = matches!(group, Some("normalTpsl" | "positionTpsl"));
         let priority = match priority_of(grouping) {
             Some(p) => p,
             None if grouped => 0,
@@ -757,20 +750,23 @@ impl HlExecEngine {
         let Some(legs) = v.get("orders").and_then(Value::as_array) else {
             return Plan::Unsupported;
         };
+        let waits = |o: &Value| o["t"].get("trigger").is_some();
+        let position = group == Some("positionTpsl") && legs.iter().all(waits);
         let mut out = Vec::with_capacity(legs.len());
         for o in legs {
             let read = self.leg(o, priority, Ctx::Order);
-            match read.or_else(|| self.oid_only_leg(o)) {
+            match read.or_else(|| self.oid_only_leg(o, position)) {
                 Some(l) => out.push(l),
                 None => return Plan::Unsupported,
             }
         }
-        let why = if grouped {
+        let why = if grouped && !position {
             GROUPED
         } else if fee.is_some_and(|f| !self.builder_approved(a, user, &f)) {
             BUILDER_UNKNOWN
         } else {
-            return Plan::Order(user, out);
+            let ctx = if position { Ctx::Position } else { Ctx::Order };
+            return Plan::Order(user, out, ctx);
         };
         // A leg off the grid takes none.
         let spent = out.iter().filter(|l| l.pre_reject.is_none());
@@ -826,23 +822,8 @@ impl HlExecEngine {
                 };
                 let mut out = Vec::with_capacity(cs.len());
                 for c in cs {
-                    let asset = c
-                        .get(if by_cloid { "asset" } else { "a" })
-                        .and_then(Value::as_u64);
-                    let target = if by_cloid {
-                        c.get("cloid")
-                            .and_then(Value::as_str)
-                            .and_then(parse_cloid)
-                            .map(OrderRef::Cloid)
-                    } else {
-                        c.get("o")
-                            .and_then(Value::as_u64)
-                            .map(|o| OrderRef::Oid(Oid(o)))
-                    };
-                    match (asset.and_then(|x| u32::try_from(x).ok()), target) {
-                        (Some(asset), Some(target)) if self.grid(asset).is_some() => {
-                            out.push(CancelReq { asset, target });
-                        }
+                    match cancel_of(c, by_cloid) {
+                        Some(c) if self.grid(c.asset).is_some() => out.push(c),
                         _ => return Plan::Unsupported,
                     }
                 }
@@ -861,7 +842,9 @@ impl HlExecEngine {
         st: &[OrderStatus],
     ) -> Option<Value> {
         match (legs.first(), st.first()) {
-            (Some(_), Some(OrderStatus::Placed { .. })) if legs.len() == 1 => {
+            (Some(_), Some(OrderStatus::Placed { .. } | OrderStatus::Waiting { .. }))
+                if legs.len() == 1 =>
+            {
                 Some(json!({"status": "ok", "response": {"type": "default"}}))
             }
             (Some(l), Some(OrderStatus::Rejected(r)))
@@ -901,7 +884,8 @@ impl HlExecEngine {
             target,
             order: {
                 let o = m.get("order")?;
-                self.leg(o, 0, ctx).or_else(|| self.oid_only_leg(o))?
+                self.leg(o, 0, ctx)
+                    .or_else(|| self.oid_only_leg(o, false))?
             },
         })
     }
@@ -965,12 +949,13 @@ impl HlExecEngine {
         })
     }
 
-    /// A reduce-only or trigger leg: no answer and nothing placed, but it
-    /// spends its oid as native's does (460 of 461 recorded gaps with refused
-    /// reduce-only legs, 358 of 362 with waiting triggers). `None` for a leg
-    /// we cannot read for another reason, or one off the grid or of size 0:
-    /// no recorded answer says what native does with those.
-    fn oid_only_leg(&self, o: &Value) -> Option<OrderReq> {
+    /// A trigger leg, which waits, or a reduce-only leg we cannot read, which
+    /// has no answer. Both spend their oid as native's do (460 of 461 recorded
+    /// gaps with refused reduce-only legs, 358 of 362 with waiting triggers).
+    /// `None` for a leg we cannot read for another reason, or one off the grid
+    /// or of size 0: no recorded answer says what native does with those.
+    /// `whole`: size 0 stands for the whole position.
+    fn oid_only_leg(&self, o: &Value, whole: bool) -> Option<OrderReq> {
         let mut plain = o.clone();
         let trigger = o.get("t")?.get("trigger").is_some();
         if !trigger && o.get("r")?.as_bool() != Some(true) {
@@ -980,10 +965,15 @@ impl HlExecEngine {
         if trigger {
             plain["t"] = json!({"limit": {"tif": "Gtc"}});
         }
+        let none = whole && fixed(o.get("s")?.as_str()?, 0).ok() == Some(0);
+        if none {
+            plain["s"] = "1".into();
+        }
         let leg = self.leg(&plain, 0, Ctx::Order)?;
         leg.pre_reject.is_none().then_some(OrderReq {
             reduce_only: o.get("r")?.as_bool()?,
-            tif: Tif::Other,
+            tif: if trigger { Tif::Trigger } else { Tif::Other },
+            sz: if none { Sz(0) } else { leg.sz },
             ..leg
         })
     }
@@ -1036,6 +1026,11 @@ impl HlExecEngine {
             ) if filled.0 == 0 && rested.0 > 0 => {
                 Some(json!({"resting": with_cloid(json!({"oid": oid.0}))}))
             }
+            // A trigger order: 3,248 legs `resting`, 437 `waitingForTrigger`.
+            (Ctx::Order | Ctx::BatchModify, OrderStatus::Waiting { oid }) => {
+                Some(json!({"resting": with_cloid(json!({"oid": oid.0}))}))
+            }
+            (Ctx::Position, OrderStatus::Waiting { .. }) => Some(json!("waitingForTrigger")),
             (Ctx::Cancel, OrderStatus::Cancelled) => Some(json!("success")),
             (Ctx::Order, OrderStatus::Rejected(RejectReason::AloWouldCross { bid, ask })) => {
                 let t = bbo_text(g, bid, ask)?;
@@ -1283,6 +1278,7 @@ impl HlExecEngine {
         };
         let mut orders = Vec::new();
         let mut unheld = Unheld::default();
+        let mut waiting = Vec::new();
         for book in &snap.books {
             let g = grids.iter().find(|g| g.coin == book.coin);
             for (listed, list) in [(Side::Bid, &book.bids), (Side::Ask, &book.asks)] {
@@ -1295,10 +1291,7 @@ impl HlExecEngine {
                         rep.trigger += 1;
                         if let Some(u) = parse_user(&o.user) {
                             let at = o.oid;
-                            let l = unheld.oids.entry(u).or_default();
-                            l.push((at, at.saturating_add(1)));
                             let c = o.cloid.as_deref().and_then(parse_cloid);
-                            unheld.cloids.extend(c.map(|c| (u, g.asset, c)));
                             // A cloid that does not parse: as if not known.
                             if c.is_some() == o.cloid.is_some() {
                                 let of = Placed {
@@ -1307,6 +1300,10 @@ impl HlExecEngine {
                                     reduce_only: o.reduce_only,
                                 };
                                 unheld.known.insert(at, of);
+                                waiting.push((Oid(at), u, g.asset, of));
+                            } else {
+                                let l = unheld.oids.entry(u).or_default();
+                                l.push((at, at.saturating_add(1)));
                             }
                         }
                     } else if let Some(r) = resting_of(g, o, listed) {
@@ -1336,6 +1333,7 @@ impl HlExecEngine {
             last_resync_error: None,
             cloids_lossy: HashSet::new(),
             unheld: Unheld::default(),
+            waits: HashMap::new(),
             unexplained: HashSet::new(),
             prio_unknown: HashSet::new(),
             block_start_oid: 0,
@@ -1348,6 +1346,11 @@ impl HlExecEngine {
             known: None,
         };
         e.unheld = unheld;
+        for (oid, user, asset, of) in waiting {
+            let _ = e
+                .inner
+                .add_waiting(oid, user, asset, of.cloid, of.reduce_only);
+        }
         e.set_rules();
         Ok((e, rep))
     }
@@ -1463,6 +1466,33 @@ impl HlExecEngine {
     }
 }
 
+/// One leg of a `cancel` or `cancelByCloid`.
+fn cancel_of(c: &Value, by_cloid: bool) -> Option<CancelReq> {
+    let (asset, target) = if by_cloid {
+        let cloid = parse_cloid(c.get("cloid")?.as_str()?)?;
+        (c.get("asset")?, OrderRef::Cloid(cloid))
+    } else {
+        (c.get("a")?, OrderRef::Oid(Oid(c.get("o")?.as_u64()?)))
+    };
+    let asset = u32::try_from(asset.as_u64()?).ok()?;
+    Some(CancelReq { asset, target })
+}
+
+/// The orders a `modify` or `batchModify` replaces; none if one cannot be read.
+fn targets(action: &Value) -> Vec<OrderRef> {
+    let read = |m: &Value| match m.get("oid")? {
+        Value::Number(n) => Some(OrderRef::Oid(Oid(n.as_u64()?))),
+        Value::String(c) => Some(OrderRef::Cloid(parse_cloid(c)?)),
+        _ => None,
+    };
+    let many = action["modifies"].as_array();
+    let all = many.map_or(std::slice::from_ref(action), Vec::as_slice);
+    all.iter()
+        .map(read)
+        .collect::<Option<_>>()
+        .unwrap_or_default()
+}
+
 /// Whether a part both sides know differs.
 fn differs(a: &Kept, b: &Kept) -> bool {
     fn part<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool {
@@ -1558,7 +1588,7 @@ impl Engine for HlExecEngine {
         self.accounts.corrected();
         let placed = self.placed(b);
         let next = self.native_next_oid(b, out, &placed);
-        self.note_unheld(b);
+        let waiting = self.note_waiting(b, out);
         self.learn_approvals(b);
         self.note_twaps(b);
         self.resync_diffs(b.native_diffs(), &placed);
@@ -1566,6 +1596,13 @@ impl Engine for HlExecEngine {
             for (&oid, _) in placed.iter().filter(|(_, p)| p.reduce_only) {
                 self.inner.set_reduce_only(Oid(oid));
             }
+        }
+        for (user, asset, target) in waiting.gone {
+            self.inner.remove_waiting(user, asset, target);
+        }
+        for (oid, user, asset, of) in waiting.new {
+            let (cloid, reduce_only) = (of.cloid, of.reduce_only);
+            self.inner.add_waiting(oid, user, asset, cloid, reduce_only);
         }
         // Outright, also downwards: an earlier estimate may have been high.
         self.inner.set_next_oid(Oid(next));
@@ -1657,6 +1694,7 @@ impl HlExecEngine {
                 *self.undecided.entry(u.name()).or_default() += 1;
             }
         }
+        self.waits.clear();
         let mut results = Vec::with_capacity(actions.len());
         for (i, p) in plans.iter().enumerate() {
             let r = out.responses.get(own + i).copied().unwrap_or_default();
@@ -1664,8 +1702,13 @@ impl HlExecEngine {
             if let (Plan::OidsOnly { legs, why, .. }, false) = (p, r.expired) {
                 *self.undecided.entry(why).or_default() += u64::from(*legs);
             }
+            for (leg, s) in st.iter().enumerate() {
+                if let OrderStatus::Waiting { oid } = s {
+                    self.waits.insert((i, leg), oid.0);
+                }
+            }
             let legs_n = match p {
-                Plan::Order(_, l) => l.len(),
+                Plan::Order(_, l, _) => l.len(),
                 Plan::Cancel(_, l, _) => l.len(),
                 Plan::Modify(_, l, _) => l.len(),
                 _ => st.len(),
@@ -1696,10 +1739,10 @@ impl HlExecEngine {
                     }),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_) | Plan::OidsOnly { .. } | Plan::Unsupported => None,
-                Plan::Order(_, legs) => legs
+                Plan::Order(_, legs, ctx) => legs
                     .iter()
                     .zip(st)
-                    .map(|(l, s)| self.leg_json(Some(l), l.asset, *s, Ctx::Order))
+                    .map(|(l, s)| self.leg_json(Some(l), l.asset, *s, *ctx))
                     .collect::<Option<Vec<_>>>()
                     .map(|s| json!({"status": "ok", "response": {"type": "order", "data": {"statuses": s}}})),
                 Plan::Cancel(user, legs, ty) => legs
@@ -1739,11 +1782,39 @@ impl HlExecEngine {
         }
     }
 
-    /// Remembers the trigger orders native accepted in `b`: a status that is
-    /// text (`waitingForTrigger`), or a single modify whose leg is a trigger.
-    /// Native prints no oid for them, so theirs may be any up to the next one
-    /// it prints, in this block or a later one.
-    fn note_unheld(&mut self, b: &ReplayBlock) {
+    /// Our oids and native's of the legs both printed, by ours.
+    fn printed_pairs(b: &ReplayBlock, out: &BlockOutcome) -> BTreeMap<u64, u64> {
+        let both = b.native_responses().iter().zip(&out.results);
+        both.filter_map(|(n, o)| match o {
+            ActionResult::Response(o) => Some((n, o)),
+            ActionResult::Unsupported => None,
+        })
+        .flat_map(|(n, o)| statuses(o).zip(statuses(n)))
+        .filter_map(|(o, n)| placed_oid(o).zip(placed_oid(n)))
+        .collect()
+    }
+
+    /// Native's oid for our `oid`: the legs around it must agree on the
+    /// distance, and one must be there.
+    fn native_oid(pairs: &BTreeMap<u64, u64>, oid: u64) -> Option<u64> {
+        let far = |(o, n): (&u64, &u64)| i128::from(*n) - i128::from(*o);
+        let before = pairs.range(..oid).next_back().map(far);
+        let after = pairs.range(oid..).next().map(far);
+        let d = before.or(after)?;
+        if after.is_some_and(|a| a != d) {
+            return None;
+        }
+        u64::try_from(i128::from(oid) + d).ok()
+    }
+
+    /// Remembers the trigger orders native accepted, cancelled or replaced in
+    /// `b`. A status that is text (`waitingForTrigger`), or a single modify,
+    /// prints no oid: if we gave the same answer the oids around ours say
+    /// which it is, else it may be any up to the next one native prints, in
+    /// this block or a later one.
+    fn note_waiting(&mut self, b: &ReplayBlock, out: &BlockOutcome) -> WaitingNews {
+        let mut news = WaitingNews::default();
+        let pairs = Self::printed_pairs(b, out);
         let printed = b.native_responses().iter().flat_map(statuses);
         let first = printed.filter_map(placed_oid).min();
         if let Some(first) = first {
@@ -1756,7 +1827,12 @@ impl HlExecEngine {
             }
         }
         let start = first.unwrap_or(u64::MAX).min(self.block_start_oid);
-        for (a, native) in b.user_actions().iter().zip(b.native_responses()) {
+        for (i, (a, native)) in b
+            .user_actions()
+            .iter()
+            .zip(b.native_responses())
+            .enumerate()
+        {
             let Some(user) = Self::owner(a) else { continue };
             // A `multiSig` carries the action of another account.
             let inner = a
@@ -1769,34 +1845,72 @@ impl HlExecEngine {
             };
             let of = inner.and_then(|p| p["multiSigUser"].as_str());
             let user = of.and_then(parse_user).unwrap_or(user);
+            if matches!(action_type, "cancel" | "cancelByCloid") {
+                let cancels = action["cancels"].as_array().into_iter().flatten();
+                for (c, s) in cancels.zip(statuses(native)) {
+                    if s == "success" {
+                        let c = cancel_of(c, action_type == "cancelByCloid");
+                        news.gone.extend(c.map(|c| (user, Some(c.asset), c.target)));
+                    }
+                }
+                continue;
+            }
             let legs = order_legs(action);
-            let mut any = false;
-            let mut note = |leg: Option<&&Value>| {
-                any = true;
-                let Some(leg) = leg else { return };
-                let asset = leg["a"].as_u64().and_then(|x| u32::try_from(x).ok());
-                let cloid = leg["c"].as_str().and_then(parse_cloid);
-                let known = asset.zip(cloid).map(|(asset, c)| (user, asset, c));
-                self.unheld.cloids.extend(known);
+            let single = action_type == "modify" && native["status"] == "ok";
+            let answers: Vec<Option<&Value>> = if single {
+                vec![None]
+            } else {
+                statuses(native).map(Some).collect()
             };
-            for (i, s) in statuses(native).enumerate() {
-                if !matches!(action_type, "cancel" | "cancelByCloid") && s.is_string() {
-                    note(legs.get(i));
+            let targets = targets(action);
+            let same = matches!(out.results.get(i), Some(ActionResult::Response(o)) if o == native);
+            let prio = match action_type {
+                "order" => priority_of(action.get("grouping")),
+                _ => Some(0),
+            };
+            let mut open = false;
+            for (l, s) in answers.into_iter().enumerate() {
+                let oid = s.and_then(placed_oid);
+                let text = s.is_some_and(Value::is_string);
+                let leg = legs.get(l);
+                let asset = leg.and_then(|o| u32::try_from(o["a"].as_u64()?).ok());
+                if let (Some(&t), true) = (targets.get(l), oid.is_some() || s.is_none()) {
+                    news.gone.push((user, asset, t));
+                }
+                let waits = leg.is_some_and(|o| o["t"].get("trigger").is_some());
+                if !(text || waits && (s.is_none() || oid.is_some())) {
+                    continue;
+                }
+                let cloid = leg.and_then(|o| parse_cloid(o["c"].as_str()?));
+                let ours = self.waits.get(&(i, l)).filter(|_| same);
+                let oid = oid.or_else(|| Self::native_oid(&pairs, *ours?));
+                if let (Some(oid), Some(asset), Some(leg)) = (oid, asset, leg) {
+                    let of = Placed {
+                        cloid,
+                        prio,
+                        reduce_only: leg["r"] == true,
+                    };
+                    self.unheld.known.insert(oid, of);
+                    news.new.push((Oid(oid), user, asset, of));
+                } else {
+                    open = true;
+                    let key = asset.zip(cloid).map(|(asset, c)| (user, asset, c));
+                    self.unheld.cloids.extend(key);
                 }
             }
-            if action_type == "modify"
-                && native["status"] == "ok"
-                && legs.iter().any(|l| l["t"].get("trigger").is_some())
-            {
-                note(legs.first());
-            }
-            if any {
+            if open {
                 let spans = self.unheld.oids.entry(user).or_default();
                 spans.push((start, u64::MAX));
                 self.unheld.open.insert(user);
             }
-            self.unheld.note_resting(user, action, action_type, native);
         }
+        for d in b.native_diffs() {
+            if matches!(d.raw_book_diff, DiffKind::New { .. }) {
+                let fired = parse_user(&d.user).map(|u| (u, None, OrderRef::Oid(Oid(d.oid))));
+                news.gone.extend(fired);
+            }
+        }
+        news
     }
 
     /// What native's block says of each order it placed, by oid. An order
@@ -2056,6 +2170,8 @@ fn placed_oid(status: &Value) -> Option<u64> {
 #[derive(Clone, Copy)]
 enum Ctx {
     Order,
+    /// A `positionTpsl`: all its legs are triggers.
+    Position,
     Cancel,
     Modify,
     BatchModify,

@@ -49,6 +49,9 @@ pub struct NativeFill {
     /// The TWAP whose slice it is.
     #[serde(default)]
     pub twap_id: Option<u64>,
+    /// The account's own order.
+    #[serde(default)]
+    pub oid: Option<u64>,
 }
 
 /// Volume `scheduleCancel` asks for, in cents.

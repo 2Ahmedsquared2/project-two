@@ -54,7 +54,9 @@ pub enum Tif {
     Alo,
     /// Immediate or cancel: match, drop the remainder.
     Ioc,
-    /// Any other order type (trigger, `FrontendMarket`, unknown): the leg is
+    /// A trigger order: it takes an oid and waits in no book.
+    Trigger,
+    /// Any other order type (`FrontendMarket`, unknown): the leg is
     /// answered [`OrderStatus::Unsupported`] and the book is untouched.
     Other,
 }
@@ -239,6 +241,11 @@ pub enum OrderStatus {
         notional: u128,
         /// Size that came to rest (0 for IOC and fully filled orders).
         rested: Sz,
+    },
+    /// A trigger order was accepted and waits.
+    Waiting {
+        /// Its oid.
+        oid: Oid,
     },
     /// A cancel succeeded (native `"success"`).
     Cancelled,

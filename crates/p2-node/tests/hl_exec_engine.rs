@@ -653,15 +653,26 @@ fn batch_modify_leg_that_fills_is_unsupported() {
 
 /// What the engine does not model stays Unsupported inside a modify.
 #[test]
-fn modify_reduce_only_or_trigger_is_unsupported() {
+fn modify_reduce_only_is_unsupported() {
     let mut e = engine();
     run(&mut e, A, &order(true, "100000", "0.01", "Gtc"));
     let mut m = modify(&json!(0), "99000", "0.01", "Alo");
     m["order"]["r"] = json!(true);
     assert_eq!(run(&mut e, A, &m).0, ActionResult::Unsupported);
+}
+
+/// All 165 recorded say `default`: the old order goes, the trigger
+/// waits in no book.
+#[test]
+fn a_modify_into_a_trigger_is_accepted_and_rests_nowhere() {
+    let mut e = engine();
+    run(&mut e, A, &order(true, "100000", "0.01", "Gtc"));
     let mut m = modify(&json!(0), "99000", "0.01", "Alo");
     m["order"]["t"] = json!({"trigger":{"isMarket":true,"triggerPx":"1","tpsl":"tp"}});
-    assert_eq!(run(&mut e, A, &m).0, ActionResult::Unsupported);
+    let (r, diffs) = run(&mut e, A, &m);
+    let ok = json!({"status":"ok","response":{"type":"default"}});
+    assert_eq!(r, ActionResult::Response(ok));
+    assert!(matches!(&diffs[..], [d] if d.raw_book_diff == DiffKind::Remove));
 }
 
 /// 70,264 post-only refusals in 400 recorded blocks, all with the asset suffix.
