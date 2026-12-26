@@ -668,7 +668,7 @@ Text has no `asset=`.
 ## 6. Build order
 
 Models follow the lead's rule: thinking and review on Fable, building on Opus, simple jobs on Sonnet.
-`cfo/routing.md` was not read for this page. Every step is one PR, test first, through the gate and
+Every step is one PR, test first, through the gate and
 the latency review (steps that touch `engine.rs` or the book slot are hot path: before and after
 numbers on a quiet machine, not on the Mac). Session 1 is AWS and needs Ahmed's yes; no step here
 runs AWS.
