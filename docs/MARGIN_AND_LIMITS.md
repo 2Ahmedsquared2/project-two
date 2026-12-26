@@ -70,7 +70,9 @@ curl -s -X POST https://api.hyperliquid.xyz/info -H 'Content-Type: application/j
 A leg is one order in an `order` action, one modify, one leg of a `batchModify`, one cancel or one
 `cancelByCloid`. When a whole action is refused (status `err`) every leg of it carries that text.
 Numbers, asset ids and hex strings are folded: `<n>`, `<asset>`, `<hex>`. Share = n divided by all
-legs of that kind in the same file. Both files: 10,000 blocks.
+legs of that kind in the same file. Both files: 10,000 blocks. An action of several legs that native
+answers with one error counts as one leg, the first; C1 prints how many there are and how many legs
+that leaves out.
 
 #### order
 

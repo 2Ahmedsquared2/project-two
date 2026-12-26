@@ -4,6 +4,7 @@
 Run: python3 -I scripts/test_vault_scan.py
 """
 
+import io
 import os
 import sys
 import unittest
@@ -70,6 +71,35 @@ class OwnerTest(unittest.TestCase):
         o = vs.owner([block([place_c]), block([by_cloid(V, V), by_cloid(U, None)])])
         self.assertEqual(o.by_cloid[("same user, placed vault, acts vault", "ok")], 1)
         self.assertEqual(sum(o.by_cloid.values()), 1)  # U never placed that cloid
+
+
+class UnevenTest(unittest.TestCase):
+    """A list of answers of another length than its actions is damaged input."""
+
+    def test_actions_and_answers_must_pair_up(self):
+        b = block([place(5, U), place(6, U)])
+        b["resps"]["Full"][0][1].pop()
+        with self.assertRaisesRegex(ValueError, "2 actions but 1 answers"):
+            list(vs.actions(b))
+        b = block([place(5, U)])
+        b["resps"]["Full"].append(["0xh", []])
+        with self.assertRaisesRegex(ValueError, "1 bundles but 2 answers"):
+            list(vs.actions(b))
+
+    def test_legs_and_answers_must_pair_up(self):
+        for action in (place(5, U), cancel(5, U)):
+            action[1]["response"]["data"]["statuses"].append("success")
+            with self.assertRaisesRegex(ValueError, "1 legs but 2 answers"):
+                vs.owner([block([action])])
+
+    def test_one_error_for_several_legs_is_judged_once_and_counted_apart(self):
+        act, res, user, extra = cancel(5, U, None, NEVER)
+        act["cancels"].append({"a": 1, "o": 6})
+        o = vs.owner([block([place(5, U), place(6, U)]), block([(act, res, user, extra)])])
+        self.assertEqual(o.by_oid, {("same user, placed no vault, acts no vault", "never-placed"): 1})
+        out = io.StringIO()
+        vs.print_owner(o, out)
+        self.assertIn("one error for several legs\tcancel\tactions=1\tlegs without an answer=1\n", out.getvalue())
 
 
 class CensusTest(unittest.TestCase):

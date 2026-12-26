@@ -73,6 +73,28 @@ class LegsTest(unittest.TestCase):
         self.assertEqual(legs[1].order["a"], 2)
         self.assertEqual(legs[0].time_ms, T0_MS)
 
+    def test_lists_of_another_length_are_an_error(self):
+        act = {"type": "order", "orders": [order(), order(a=2)], "grouping": "na"}
+        three = [{"error": "x"}] * 3
+        for statuses in ([{"resting": {"oid": 1}}], [], three):
+            with self.assertRaisesRegex(ValueError, f"2 legs but {len(statuses)} answers"):
+                list(ms.legs(block([(act, ok_orders(statuses), None)])))
+        b = block([(act, ok_orders(["x", "x"]), None)])
+        b["resps"]["Full"][0][1].append({"user": None, "res": None})
+        with self.assertRaisesRegex(ValueError, "1 actions but 2 answers"):
+            list(ms.legs(b))
+
+    def test_one_error_for_several_legs_is_one_leg_and_is_counted_apart(self):
+        act = {"type": "order", "orders": [order(a=n) for n in (1, 2, 3)], "grouping": "na"}
+        b = block([(act, ok_orders([{"error": "Order has zero size."}]), None)])
+        self.assertEqual([(l.order["a"], l.err, l.unanswered) for l in ms.legs(b)], [(1, "Order has zero size.", 2)])
+        c = ms.census([b])
+        self.assertEqual((c.total["order"], c.refused["order"]), (1, 1))
+        self.assertEqual((c.one_error["order"], c.unanswered["order"]), (1, 2))
+        b["height"], out = 1, io.StringIO()
+        ms.print_census(c, out)
+        self.assertIn("order\tone error for several legs: actions=1\tlegs without an answer, not in legs=2\n", out.getvalue())
+
     def test_action_level_error_refuses_every_leg(self):
         b = block(
             [
