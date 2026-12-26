@@ -9,6 +9,8 @@ use hl_exec::User;
 use serde::Deserialize;
 use std::collections::HashMap;
 
+use crate::system::SystemSeed;
+
 /// Account facts of one height, addresses as text.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AccountSeed {
@@ -35,6 +37,9 @@ pub struct AccountSeed {
     /// The `HyperEVM` side; without it no `evmRawTx` gets an answer.
     #[serde(default)]
     pub evm: Option<EvmSeed>,
+    /// What the answers to actions that are not orders need.
+    #[serde(default)]
+    pub system: SystemSeed,
 }
 
 /// What native's state says of the `HyperEVM` transaction pools.

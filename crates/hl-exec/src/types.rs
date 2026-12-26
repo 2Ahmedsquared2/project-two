@@ -138,8 +138,8 @@ pub enum UserAction<'a> {
         /// Legs.
         orders: &'a [OrderReq],
     },
-    /// An `order` and the triggers attached to it. When the first leg is not
-    /// placed, native answers with that alone and the others never exist.
+    /// An `order` and the triggers attached to it. When the first leg is
+    /// refused, native answers with that alone and the others never exist.
     Group {
         /// Signer.
         user: User,
@@ -170,8 +170,7 @@ pub enum UserAction<'a> {
     },
     /// New reference prices, for the minimum value of orders that fill at
     /// once: per asset the smallest size worth enough, `None` without a price.
-    /// Applied at the action's place in the block and answered unsupported:
-    /// the action does more than this.
+    /// Applied at the action's place in the block; it has no statuses.
     ReferencePrices(&'a [(Asset, Option<Sz>)]),
     /// Orders without an answer that take their oids all the same.
     SpendOids {

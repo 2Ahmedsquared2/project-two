@@ -3,11 +3,12 @@
 //! Translates decoded block actions into `hl-exec`'s typed legs, and its
 //! outcome back into native's response JSON and raw book diff schema.
 //!
-//! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
-//! or `{"p": N}`, with or without a builder fee), `modify`, `batchModify`, `cancel`,
+//! Modelled: `order` (limit Gtc/Alo/Ioc/FrontendMarket, reduce-only when the
+//! position is known, `grouping` `"na"` or `{"p": N}`, attached triggers, with
+//! or without a builder fee), TWAP slices, `modify`, `batchModify`, `cancel`,
 //! `cancelByCloid`, `noop` (also of a signer native does not know, see
 //! [`crate::signer`]), trigger orders while they wait, and from a seed
-//! `evmRawTx` (`evm_pool`). Everything else, and any action with a leg
+//! `evmRawTx` (`evm_pool`) and the actions of [`crate::system`]. Everything else, and any action with a leg
 //! the engine rejected for a reason whose native text is not recorded, is
 //! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
 //! block never counts as reproduced. Texts and shapes come from recorded
@@ -70,7 +71,8 @@ use serde_json::{json, Value};
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 use crate::evm_pool::EvmPool;
 use crate::replay::ReplayBlock;
-use crate::signer::{unknown_signer, KnownAddresses};
+use crate::signer::{signer_of, KnownAddresses, Signer};
+use crate::system::{self, Holdings, Quotes, System};
 use crate::twap::{SliceCheck, Twap, TwapSeed, Twaps};
 
 /// Static price and size grid of one asset (from the public `meta`).
@@ -190,6 +192,8 @@ pub struct HlExecEngine {
     accounts: Accounts,
     twaps: Twaps,
     evm: EvmPool,
+    /// Actions that are not orders.
+    system: System,
     /// Height of the snapshot, for [`Self::seed_accounts`].
     seed_height: Option<u64>,
     /// The approvals this block's approval actions made unknown; `None` when
@@ -226,12 +230,12 @@ impl Unheld {
     }
 }
 
-/// What native's block says of waiting triggers.
-#[derive(Default)]
-struct WaitingNews {
+/// What native's block says of a waiting trigger. The order matters: one
+/// block may place and cancel the same one.
+enum WaitingNews {
     /// Cancelled, replaced or fired.
-    gone: Vec<(User, Option<Asset>, OrderRef)>,
-    new: Vec<(Oid, User, Asset, Placed)>,
+    Gone(User, Option<Asset>, OrderRef),
+    New(Oid, User, Asset, Placed),
 }
 
 /// Legs of orders whose builder fee no known approval covers.
@@ -247,7 +251,7 @@ enum Plan {
     Cancel(User, Vec<CancelReq>, &'static str),
     /// `modify` (`false`) or `batchModify` (`true`).
     Modify(User, Vec<ModifyReq>, bool),
-    /// `SetGlobalAction`: only its reference prices are used.
+    /// `SetGlobalAction`: the book uses its reference prices.
     References(Vec<(Asset, Option<Sz>)>),
     /// An `order` with no answer for the reason named: its legs only spend
     /// their oids.
@@ -260,6 +264,8 @@ enum Plan {
     Timer(User, Option<u64>),
     /// `evmRawTx`: [`EvmPool`] answers it.
     Evm,
+    /// Answered by [`System`], with the quotes a `setOracle` needs.
+    System(Quotes),
     Noop,
     /// A `noop` native resolved no user for.
     NoUser,
@@ -291,7 +297,9 @@ impl Plan {
                 modifies: m,
             },
             Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
-            Plan::Noop | Plan::NoUser | Plan::Evm | Plan::Timer(..) => hl_exec::UserAction::Noop,
+            Plan::Noop | Plan::NoUser | Plan::Evm | Plan::Timer(..) | Plan::System(_) => {
+                hl_exec::UserAction::Noop
+            }
             Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
         }
     }
@@ -319,6 +327,7 @@ impl HlExecEngine {
             accounts: Accounts::default(),
             twaps: Twaps::default(),
             evm: EvmPool::default(),
+            system: System::default(),
             seed_height: None,
             forgotten: None,
             known: None,
@@ -413,6 +422,11 @@ impl HlExecEngine {
         if let Some(evm) = &seed.evm {
             self.evm.seed(evm, address)?;
         }
+        let perps = self.grids.iter().filter(|g| g.is_perp());
+        let perps: HashMap<&str, Asset> = perps.map(|g| (g.coin.as_str(), g.asset)).collect();
+        self.system = System::seed(&seed.system, &seed.users, seed.height, |coin| {
+            perps.get(coin).copied()
+        })?;
         self.seed_twaps(&seed.twaps)
     }
 
@@ -758,6 +772,67 @@ impl HlExecEngine {
         Plan::References(perps.map(|g| (g.asset, clear(g))).collect())
     }
 
+    /// Best prices of the dex whose prices a `setOracle` sends.
+    fn quotes(&self, action: &Value) -> Quotes {
+        let set = system::set_oracle(action);
+        let Some(dex) = set.and_then(|s| s.get("dex")?.as_str()) else {
+            return Quotes::new();
+        };
+        let of_dex = |g: &&AssetGrid| {
+            let rest = g.coin.strip_prefix(dex);
+            rest.is_some_and(|r| r.starts_with(':'))
+        };
+        let quote = |g: &AssetGrid| {
+            let unit = 10u128.checked_pow(system::SCALE.checked_sub(g.px_decimals)?)?;
+            let book = self.inner.book(g.asset)?;
+            let best = |side| book.best(side).map(|p| u128::from(p.0) * unit);
+            Some((g.coin.clone(), (best(Side::Bid), best(Side::Ask))))
+        };
+        self.grids.iter().filter(of_dex).filter_map(quote).collect()
+    }
+
+    /// The position at an action's place: unknown when the account trades the
+    /// asset in the block.
+    fn position_all_block(&self, user: User, asset: Asset) -> Option<i64> {
+        let mine = |f: &hl_exec::Fill| f.taker_user == user || f.maker_user == user;
+        let mut fills = self.inner.outcome().fills.iter();
+        let traded = fills.any(|f| f.asset == asset && mine(f));
+        self.inner.position(user, asset).filter(|_| !traded)
+    }
+
+    /// Whether the account has, or had in the block, an order on the book.
+    fn has_order(&self, user: User, asset: Asset) -> bool {
+        let mut diffs = self.inner.outcome().diffs.iter();
+        diffs.any(|d| d.asset == asset && d.user == user)
+            || self.inner.book(asset).is_some_and(|b| {
+                [Side::Bid, Side::Ask].into_iter().any(|side| {
+                    let mut queues = b.levels(side).map(|px| b.queue(side, px));
+                    queues.any(|mut q| q.any(|n| n.user == user))
+                })
+            })
+    }
+
+    fn system_answer(&mut self, a: &UserAction<'_>, quotes: &Quotes, ms: u64) -> Option<Value> {
+        let user = Self::owner(a)?;
+        // Taken out so that it can ask the engine.
+        let mut system = std::mem::take(&mut self.system);
+        let held = Holdings {
+            position: &|asset| self.position_all_block(user, asset),
+            resting: &|asset| self.has_order(user, asset),
+        };
+        let answer = system.answer(a, user, ms, quotes, &held);
+        self.system = system;
+        if a.action_type == "NetChildVaultPositionsAction" {
+            // Its effect on the children is not known.
+            let children = a.action["childVaultAddresses"].as_array();
+            let children = children.into_iter().flatten();
+            for child in children.filter_map(|c| parse_user(c.as_str()?)) {
+                self.inner.set_positions_known(child, false);
+            }
+        }
+        answer
+    }
+
     fn plan_order(&self, a: &UserAction<'_>, user: User) -> Plan {
         let v = a.action;
         let fee = match v.get("builder") {
@@ -824,6 +899,9 @@ impl HlExecEngine {
         // Its sender is in the transaction, not native's `user`.
         if a.action_type == "evmRawTx" {
             return Plan::Evm;
+        }
+        if system::handles(a.action_type) {
+            return Plan::System(self.quotes(a.action));
         }
         let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
@@ -1109,6 +1187,26 @@ impl HlExecEngine {
                 modify_refusal(g, r).map(|e| json!({"error": e}))
             }
             _ => None,
+        }
+    }
+
+    /// Decided by who signed, from our own table of addresses. Native's `user`
+    /// only withholds an answer: a known signer it resolved nobody for is a
+    /// case we have no rule for. Without the table the signer is not checked.
+    fn noop_json(&self, a: &UserAction<'_>, ms: u64) -> Option<Value> {
+        let resolved = a.user.is_some();
+        let signer = match &self.known {
+            Some(known) => signer_of(a, ms, known)?,
+            None => Signer::Known,
+        };
+        match signer {
+            Signer::Known => {
+                resolved.then(|| json!({"status": "ok", "response": {"type": "default"}}))
+            }
+            Signer::Unknown(s) => {
+                let text = format!("User or API Wallet {} does not exist.", fmt_user(User(s)));
+                Some(json!({"status": "err", "response": text}))
+            }
         }
     }
 
@@ -1408,15 +1506,17 @@ impl HlExecEngine {
             twaps: Twaps::default(),
             accounts: Accounts::default(),
             evm: EvmPool::default(),
+            system: System::default(),
             seed_height: Some(snap.height),
             forgotten: None,
             known: None,
         };
         e.unheld = unheld;
         for (oid, user, asset, of) in waiting {
-            let _ = e
-                .inner
-                .add_waiting(oid, user, asset, of.cloid, of.reduce_only);
+            let (cloid, reduce_only) = (of.cloid, of.reduce_only);
+            if !e.inner.add_waiting(oid, user, asset, cloid, reduce_only) {
+                return Err(format!("trigger order {}: no asset {asset}", oid.0));
+            }
         }
         e.set_rules();
         Ok((e, rep))
@@ -1660,18 +1760,25 @@ impl Engine for HlExecEngine {
         let waiting = self.note_waiting(b, out);
         self.learn_approvals(b);
         self.note_twaps(b);
+        let both = b.user_actions().into_iter().zip(b.native_responses());
+        let of = both.filter_map(|(a, native)| Some((Self::owner(&a)?, a.action, native)));
+        self.system.learn(of);
         self.resync_diffs(b.native_diffs(), &placed);
         if self.last_resync_error.is_none() {
             for (&oid, _) in placed.iter().filter(|(_, p)| p.reduce_only) {
                 self.inner.set_reduce_only(Oid(oid));
             }
         }
-        for (user, asset, target) in waiting.gone {
-            self.inner.remove_waiting(user, asset, target);
-        }
-        for (oid, user, asset, of) in waiting.new {
-            let (cloid, reduce_only) = (of.cloid, of.reduce_only);
-            self.inner.add_waiting(oid, user, asset, cloid, reduce_only);
+        for news in waiting {
+            match news {
+                WaitingNews::Gone(user, asset, target) => {
+                    self.inner.remove_waiting(user, asset, target);
+                }
+                WaitingNews::New(oid, user, asset, of) => {
+                    let (cloid, reduce_only) = (of.cloid, of.reduce_only);
+                    self.inner.add_waiting(oid, user, asset, cloid, reduce_only);
+                }
+            }
         }
         // Outright, also downwards: an earlier estimate may have been high.
         self.inner.set_next_oid(Oid(next));
@@ -1689,6 +1796,7 @@ impl HlExecEngine {
         if self.accounts.begin() {
             self.inner.forget_positions();
         }
+        self.system.begin();
         self.forgotten = Some(Vec::new());
         for a in actions {
             self.forget_approvals(a);
@@ -1800,18 +1908,12 @@ impl HlExecEngine {
                     None
                 }
                 Plan::Modify(_, legs, _) if self.flag_in_doubt(legs) => None,
-                Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
-                Plan::NoUser => self
-                    .known
-                    .as_ref()
-                    .and_then(|k| unknown_signer(&actions[i], ms, k))
-                    .map(|s| {
-                        let text = format!("User or API Wallet {} does not exist.", fmt_user(User(s)));
-                        json!({"status": "err", "response": text})
-                    }),
+                Plan::Noop | Plan::NoUser => self.noop_json(&actions[i], ms),
                 Plan::Evm => evm.get_mut(i).and_then(Option::take),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
-                Plan::References(_) | Plan::OidsOnly { .. } | Plan::Unsupported => None,
+                Plan::References(_) => self.system_answer(&actions[i], &Quotes::new(), ms),
+                Plan::System(quotes) => self.system_answer(&actions[i], quotes, ms),
+                Plan::OidsOnly { .. } | Plan::Unsupported => None,
                 Plan::Group(_, legs) => self.group_json(legs, st),
                 Plan::Order(_, legs, ctx) => legs
                     .iter()
@@ -1886,8 +1988,8 @@ impl HlExecEngine {
     /// prints no oid: if we gave the same answer the oids around ours say
     /// which it is, else it may be any up to the next one native prints, in
     /// this block or a later one.
-    fn note_waiting(&mut self, b: &ReplayBlock, out: &BlockOutcome) -> WaitingNews {
-        let mut news = WaitingNews::default();
+    fn note_waiting(&mut self, b: &ReplayBlock, out: &BlockOutcome) -> Vec<WaitingNews> {
+        let mut news = Vec::new();
         let pairs = Self::printed_pairs(b, out);
         let printed = b.native_responses().iter().flat_map(statuses);
         let first = printed.filter_map(placed_oid).min();
@@ -1924,7 +2026,7 @@ impl HlExecEngine {
                 for (c, s) in cancels.zip(statuses(native)) {
                     if s == "success" {
                         let c = cancel_of(c, action_type == "cancelByCloid");
-                        news.gone.extend(c.map(|c| (user, Some(c.asset), c.target)));
+                        news.extend(c.map(|c| WaitingNews::Gone(user, Some(c.asset), c.target)));
                     }
                 }
                 continue;
@@ -1949,7 +2051,7 @@ impl HlExecEngine {
                 let leg = legs.get(l);
                 let asset = leg.and_then(|o| u32::try_from(o["a"].as_u64()?).ok());
                 if let (Some(&t), true) = (targets.get(l), oid.is_some() || s.is_none()) {
-                    news.gone.push((user, asset, t));
+                    news.push(WaitingNews::Gone(user, asset, t));
                 }
                 let waits = leg.is_some_and(|o| o["t"].get("trigger").is_some());
                 if !(text || waits && (s.is_none() || oid.is_some())) {
@@ -1965,7 +2067,7 @@ impl HlExecEngine {
                         reduce_only: leg["r"] == true,
                     };
                     self.unheld.known.insert(oid, of);
-                    news.new.push((Oid(oid), user, asset, of));
+                    news.push(WaitingNews::New(Oid(oid), user, asset, of));
                 } else {
                     open = true;
                     let key = asset.zip(cloid).map(|(asset, c)| (user, asset, c));
@@ -1980,8 +2082,9 @@ impl HlExecEngine {
         }
         for d in b.native_diffs() {
             if matches!(d.raw_book_diff, DiffKind::New { .. }) {
-                let fired = parse_user(&d.user).map(|u| (u, None, OrderRef::Oid(Oid(d.oid))));
-                news.gone.extend(fired);
+                let fired = parse_user(&d.user);
+                let target = OrderRef::Oid(Oid(d.oid));
+                news.extend(fired.map(|u| WaitingNews::Gone(u, None, target)));
             }
         }
         news
@@ -2479,7 +2582,7 @@ fn address(s: &str) -> Option<[u8; 20]> {
     parse_user(s).map(|u| u.0)
 }
 
-fn parse_user(s: &str) -> Option<User> {
+pub(crate) fn parse_user(s: &str) -> Option<User> {
     let h = s.strip_prefix("0x")?;
     let mut b = [0u8; 20];
     if h.len() != 40 {

@@ -277,7 +277,7 @@ impl EvmPool {
         let waiting = match (new.get(&(a, n)), s.waiting.get(&n)) {
             (Some(None), _) => return None,
             (Some(Some(t)), _) => Some(*t),
-            (None, Some(w)) if w.maybe_mined => {
+            (None, Some(w)) if w.maybe_mined || w.tx.is_none() => {
                 new.insert((a, n), None);
                 return None;
             }
@@ -534,6 +534,15 @@ mod tests {
         block(p, second, &txs.iter().map(|t| t.0).collect::<Vec<_>>());
         let native: Vec<Value> = txs.iter().map(|t| t.1.clone()).collect();
         p.correct(&native);
+    }
+
+    /// What waits at the nonce is known to be there and not known itself.
+    #[test]
+    fn a_slot_of_unknown_content_keeps_having_no_answer() {
+        let mut p = pool();
+        p.put_unknown([A; 20], 0);
+        corrected(&mut p, 100, &[(plain(A, 0), &Answer::Underpriced.json(0))]);
+        assert_eq!(block(&mut p, 100, &[plain(A, 0)]), [None]);
     }
 
     fn ok() -> Value {
