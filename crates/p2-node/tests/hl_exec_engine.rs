@@ -30,6 +30,7 @@ fn run(e: &mut HlExecEngine, user: &str, action: &Value) -> (ActionResult, Vec<B
         user: Some(user),
         vault_address: None,
         expires_after: None,
+        signature: None,
     };
     let mut out = e.execute_block(1_000_000_000, &[ua]);
     (out.results.remove(0), out.book_diffs)
@@ -230,6 +231,7 @@ fn run_vault(
         user,
         vault_address: vault,
         expires_after: None,
+        signature: None,
     };
     let mut out = e.execute_block(1_000_000_000, &[ua]);
     (out.results.remove(0), out.book_diffs)
@@ -380,6 +382,7 @@ fn expired_action_is_rejected_like_native() {
         user: Some(A),
         vault_address: None,
         expires_after: Some(1),
+        signature: None,
     };
     let r = e.execute_block(1_000_000_000, &[ua]).results.remove(0);
     assert_eq!(
@@ -414,6 +417,7 @@ fn run_bundled(
             user: Some(u),
             vault_address: None,
             expires_after: None,
+            signature: None,
         })
         .collect();
     let out = e.execute_block_bundled(1_000_000_000, &uas, lens);
@@ -479,6 +483,7 @@ fn expiry_still_applies_in_bundles() {
         user: Some(A),
         vault_address: None,
         expires_after: Some(1),
+        signature: None,
     };
     let r = e
         .execute_block_bundled(1_000_000_000, &[ua], &[1])

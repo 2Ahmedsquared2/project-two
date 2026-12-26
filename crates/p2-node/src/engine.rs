@@ -25,6 +25,8 @@ pub struct UserAction<'a> {
     pub vault_address: Option<&'a str>,
     /// `expiresAfter`, ms, when present.
     pub expires_after: Option<u64>,
+    /// The action's signature, to name a signer native does not know.
+    pub signature: Option<&'a hl_block::Signature>,
 }
 
 impl<'a> UserAction<'a> {
@@ -38,6 +40,7 @@ impl<'a> UserAction<'a> {
             user: a.user.as_deref(),
             vault_address: a.vault_address.as_deref(),
             expires_after: a.expires_after,
+            signature: Some(&a.signature),
         }
     }
 }

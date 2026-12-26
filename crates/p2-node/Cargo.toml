@@ -15,6 +15,8 @@ hl-warm = { path = "../hl-warm" }
 hl-node-convert = { path = "../hl-node-convert" }
 hl-book-ref = { workspace = true }
 hl-exec = { path = "../hl-exec" }
+# Recovers the address behind a signature; nothing here signs.
+hl-order = { path = "../hl-order" }
 serde_json = { workspace = true, features = ["raw_value"] }
 serde.workspace = true
 # MessagePack markers for the state-file reader; exact pin, already in the lockfile.

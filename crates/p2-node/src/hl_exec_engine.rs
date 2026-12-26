@@ -5,7 +5,8 @@
 //!
 //! Modelled: `order` (limit Gtc/Alo/Ioc, not reduce-only, `grouping` `"na"`
 //! or `{"p": N}`, with or without a builder fee), `modify`, `batchModify`, `cancel`,
-//! `cancelByCloid`, `noop`. Everything else, and any action with a leg the
+//! `cancelByCloid`, `noop` (also of a signer native does not know, see
+//! [`crate::signer`]). Everything else, and any action with a leg the
 //! engine rejected for a reason whose native text is not recorded, is
 //! [`ActionResult::Unsupported`]: no rejection string is guessed, so such a
 //! block never counts as reproduced. Texts and shapes come from recorded
@@ -39,8 +40,8 @@
 //! recorded for other users.
 //!
 //! Other gaps (each makes blocks Unsupported or divergent, never falsely
-//! reproduced): without `from_snapshot` no seed book (callers resync from native diffs), no signer
-//! recovery (native's `user` is used), and translation allocates per block
+//! reproduced): without `from_snapshot` no seed book (callers resync from native diffs), signer
+//! recovery only for a `noop` without a user (else native's `user` is used), and translation allocates per block
 //! (timing here is not a speed claim).
 //!
 //! After a miss, `resync_block` corrects the book from native's block. What the
@@ -66,6 +67,7 @@ use serde_json::{json, Value};
 
 use crate::engine::{ActionResult, BlockOutcome, Engine, UserAction};
 use crate::replay::ReplayBlock;
+use crate::signer::{unknown_signer, KnownAddresses};
 use crate::twap::{SliceCheck, Twap, TwapSeed, Twaps};
 
 /// Static price and size grid of one asset (from the public `meta`).
@@ -185,6 +187,8 @@ pub struct HlExecEngine {
     /// The approvals this block's approval actions made unknown; `None` when
     /// it cannot be said whose they changed.
     forgotten: Option<Vec<((User, User), u64)>>,
+    /// Who has an account or an API wallet, to know who has none.
+    known: Option<KnownAddresses>,
 }
 
 /// Waiting trigger orders. Native's answer to one gives no oid, so all oids of
@@ -262,6 +266,8 @@ enum Plan {
     /// `scheduleCancel`, with the time it is due.
     Timer(User, Option<u64>),
     Noop,
+    /// A `noop` native resolved no user for.
+    NoUser,
     Unsupported,
 }
 
@@ -286,7 +292,7 @@ impl Plan {
                 modifies: m,
             },
             Plan::References(l) => hl_exec::UserAction::ReferencePrices(l),
-            Plan::Noop | Plan::Timer(..) => hl_exec::UserAction::Noop,
+            Plan::Noop | Plan::NoUser | Plan::Timer(..) => hl_exec::UserAction::Noop,
             Plan::Unsupported => hl_exec::UserAction::Unsupported("unsupported"),
         }
     }
@@ -313,6 +319,7 @@ impl HlExecEngine {
             twaps: Twaps::default(),
             seed_height: None,
             forgotten: None,
+            known: None,
         };
         e.set_rules();
         e
@@ -539,6 +546,22 @@ impl HlExecEngine {
         self.twaps.compare(&self.slice_fills(fills))
     }
 
+    /// Adds every address native's state holds at the snapshot's height.
+    /// Without it an action whose signer is not known has no answer.
+    ///
+    /// # Errors
+    /// Another height than the snapshot's.
+    pub fn seed_addresses(&mut self, known: KnownAddresses) -> Result<(), String> {
+        if self.seed_height != Some(known.height) {
+            return Err(format!(
+                "addresses are of height {}, the snapshot of {:?}",
+                known.height, self.seed_height
+            ));
+        }
+        self.known = Some(known);
+        Ok(())
+    }
+
     /// Native's fills of the block, in order, after [`Engine::resync_block`].
     /// Without this call every account may have traded.
     pub fn learn_fills(&mut self, fills: &[NativeFill]) {
@@ -762,6 +785,9 @@ impl HlExecEngine {
         // Sent by the chain itself, so there is no user.
         if a.action_type == "SetGlobalAction" {
             return self.references(a.action);
+        }
+        if a.action_type == "noop" && a.user.is_none() {
+            return Plan::NoUser;
         }
         let Some(user) = Self::owner(a) else {
             return Plan::Unsupported;
@@ -1319,6 +1345,7 @@ impl HlExecEngine {
             accounts: Accounts::default(),
             seed_height: Some(snap.height),
             forgotten: None,
+            known: None,
         };
         e.unheld = unheld;
         e.set_rules();
@@ -1559,8 +1586,43 @@ impl HlExecEngine {
         self.forgotten = Some(Vec::new());
         for a in actions {
             self.forget_approvals(a);
+            if let Some(known) = &mut self.known {
+                known.note(a);
+            }
         }
         actions.iter().map(|a| self.plan(a)).collect()
+    }
+
+    /// Runs `slices` as a bundle of their own, then the actions `plans` stand for.
+    fn execute(
+        &mut self,
+        ms: u64,
+        slices: &[(u64, User, OrderReq)],
+        plans: &[Plan],
+        actions: &[UserAction<'_>],
+        bundle_lens: Option<&[u32]>,
+    ) -> hl_exec::BlockOutcome {
+        let own = slices.len();
+        let slice = |(_, user, order): &(u64, User, OrderReq)| (*user, *order);
+        let sent: Vec<(User, OrderReq)> = slices.iter().map(slice).collect();
+        let typed: Vec<hl_exec::UserAction<'_>> = sent
+            .iter()
+            .map(|(user, order)| hl_exec::UserAction::Slice { user: *user, order })
+            .chain(plans.iter().map(Plan::typed))
+            .collect();
+        let expiry: Vec<Option<u64>> = std::iter::repeat_n(None, own)
+            .chain(actions.iter().map(|a| a.expires_after))
+            .collect();
+        match bundle_lens {
+            None => self.inner.execute_block_with_expiry(ms, &typed, &expiry),
+            Some(l) if own == 0 => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
+            Some(l) => {
+                let first = u32::try_from(own).unwrap_or(u32::MAX);
+                let lens: Vec<u32> = std::iter::once(first).chain(l.iter().copied()).collect();
+                self.inner.execute_block_bundled(ms, &typed, &expiry, &lens)
+            }
+        }
+        .clone()
     }
 
     /// Books what the TWAP orders `slices`, the first actions of `out`, filled.
@@ -1585,30 +1647,10 @@ impl HlExecEngine {
         bundle_lens: Option<&[u32]>,
     ) -> BlockOutcome {
         let plans = self.begin(actions);
-        // They run first, as a bundle of their own.
         let slices = self.slices(block_time_ns);
         let own = slices.len();
-        let slice = |(_, user, order): &'_ (u64, User, OrderReq)| (*user, *order);
-        let sent: Vec<(User, OrderReq)> = slices.iter().map(slice).collect();
-        let typed: Vec<hl_exec::UserAction<'_>> = sent
-            .iter()
-            .map(|(user, order)| hl_exec::UserAction::Slice { user: *user, order })
-            .chain(plans.iter().map(Plan::typed))
-            .collect();
-        let expiry: Vec<Option<u64>> = std::iter::repeat_n(None, own)
-            .chain(actions.iter().map(|a| a.expires_after))
-            .collect();
         let ms = block_time_ns / 1_000_000;
-        let out = match bundle_lens {
-            None => self.inner.execute_block_with_expiry(ms, &typed, &expiry),
-            Some(l) if own == 0 => self.inner.execute_block_bundled(ms, &typed, &expiry, l),
-            Some(l) => {
-                let first = u32::try_from(own).unwrap_or(u32::MAX);
-                let lens: Vec<u32> = std::iter::once(first).chain(l.iter().copied()).collect();
-                self.inner.execute_block_bundled(ms, &typed, &expiry, &lens)
-            }
-        }
-        .clone();
+        let out = self.execute(ms, &slices, &plans, actions, bundle_lens);
         self.slices_sent(&slices, &out);
         for s in &out.statuses {
             if let OrderStatus::Undecided(u) = s {
@@ -1629,6 +1671,8 @@ impl HlExecEngine {
                 _ => st.len(),
             };
             let res = match p {
+                // Which of the two refusals native gives is not recorded.
+                Plan::NoUser if r.expired => None,
                 _ if r.expired => Some(json!({"status": "err", "response": "Action already expired"})),
                 _ if r.unsupported => None,
                 _ if st.len() != legs_n => None,
@@ -1642,6 +1686,14 @@ impl HlExecEngine {
                 }
                 Plan::Modify(_, legs, _) if self.flag_in_doubt(legs) => None,
                 Plan::Noop => Some(json!({"status": "ok", "response": {"type": "default"}})),
+                Plan::NoUser => self
+                    .known
+                    .as_ref()
+                    .and_then(|k| unknown_signer(&actions[i], ms, k))
+                    .map(|s| {
+                        let text = format!("User or API Wallet {} does not exist.", fmt_user(User(s)));
+                        json!({"status": "err", "response": text})
+                    }),
                 Plan::Timer(user, time) => self.timer_json(*user, *time, ms, &out.fills),
                 Plan::References(_) | Plan::OidsOnly { .. } | Plan::Unsupported => None,
                 Plan::Order(_, legs) => legs
